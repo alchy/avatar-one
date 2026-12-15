@@ -1,15 +1,22 @@
-"""`avatar_one.sdk.nn` – neurální návrh pózy (FitNet), diferencovatelná FK, IK doladění a inferenční API."""
+"""`avatar_one.sdk.nn` – FitNet, diferencovatelná FK, DQS mesh, IK doladění, ztrátové funkce a trénink."""
 
+from avatar_one.sdk.nn.head_helper import (
+    CANON_IOD_M, HEAD_TO_NECK_OFFSET_M, HeadHelperNet, estimate_head_scale_from_iod, head_helper_loss,
+)
 from avatar_one.sdk.nn.infer import predict_clip
 from avatar_one.sdk.nn.kin import Kin, rot6d_to_R, rotvec_to_R
+from avatar_one.sdk.nn.losses import gauss_nll, huber, pose_kp, synth_loss, teacher_loss
+from avatar_one.sdk.nn.mesh import Mesh, SECTIONS, dqs
 from avatar_one.sdk.nn.model import (
     BODY, BONES, CONTACT_MODEL, CONTACT_TO_CANONICAL, DEFAULT, K_HYP, N_DOF, N_KP, VITERBI_WR,
     build_model, fuse_shape, load_checkpoint, unpack, viterbi,
 )
 from avatar_one.sdk.nn.refine import clean_detections, refine_segment, solve_root_ls
+from avatar_one.sdk.nn.train import prepare_clip_inputs, train_step_teacher
 
 __all__ = [
-    "BODY", "BONES", "CONTACT_MODEL", "CONTACT_TO_CANONICAL", "DEFAULT", "K_HYP", "N_DOF", "N_KP", "VITERBI_WR",
-    "Kin", "build_model", "clean_detections", "fuse_shape", "load_checkpoint", "predict_clip",
-    "refine_segment", "rot6d_to_R", "rotvec_to_R", "solve_root_ls", "unpack", "viterbi",
+    "BODY", "BONES", "CONTACT_MODEL", "CONTACT_TO_CANONICAL", "DEFAULT", "K_HYP", "N_DOF", "N_KP", "SECTIONS",
+    "VITERBI_WR", "Kin", "Mesh", "build_model", "clean_detections", "dqs", "fuse_shape", "gauss_nll", "huber",
+    "load_checkpoint", "pose_kp", "predict_clip", "prepare_clip_inputs", "refine_segment", "rot6d_to_R",
+    "rotvec_to_R", "solve_root_ls", "synth_loss", "teacher_loss", "train_step_teacher", "unpack", "viterbi",
 ]

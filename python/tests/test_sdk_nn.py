@@ -8,9 +8,10 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 
-from avatar_one.sdk.core import Pose, keypoint_positions, load_template
+from avatar_one.sdk.core import MotionClip, Pose, keypoint_positions, load_template
 from avatar_one.sdk.nn import (
-    Kin, build_model, clean_detections, predict_clip, refine_segment, rotvec_to_R, solve_root_ls, viterbi,
+    Kin, Mesh, build_model, clean_detections, predict_clip, prepare_clip_inputs,
+    refine_segment, rotvec_to_R, solve_root_ls, teacher_loss, train_step_teacher, viterbi,
 )
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -96,3 +97,74 @@ def test_refine_and_predict_clip_returns_motion_clip():
     assert mc.contact_pts.shape == (T, 4)
     assert mc.contact_feet.shape == (T, 2)
     assert mc.solver == "fitnet/1+refine"
+
+
+def test_mesh_dqs_and_reshape_standalone():
+    kin = Kin(TPL)
+    n_v, n_s = 12, kin.nseg
+    rng = np.random.default_rng(3)
+    V0 = rng.normal(scale=0.2, size=(n_v, 3)).astype(np.float32)
+    W = np.zeros((n_v, n_s), dtype=np.float32)
+    W[np.arange(n_v), np.arange(n_v) % n_s] = 1.0
+    F = np.array([[0, 1, 2], [3, 4, 5], [6, 7, 8], [9, 10, 11]], dtype=np.int64)
+    me = Mesh.from_arrays(V0, W, F, np.zeros(40, np.float32), 1.70, kin)
+    R = torch.eye(3)[None]
+    p = torch.zeros(1, 3)
+    q = torch.zeros(1, 40)
+    H = torch.tensor([1.70])
+    V_rest = me.vertices(R, p, q, H)
+    assert V_rest.shape == (1, n_v, 3)
+    assert torch.allclose(V_rest[0], torch.tensor(V0), atol=1e-5)
+    # translace kořene posune celý mesh o přesně t
+    t_shift = torch.tensor([[0.3, -0.2, 1.5]])
+    V_shifted = me.vertices(R, t_shift, q, H)
+    assert torch.allclose(V_shifted - V_rest, t_shift[:, None, :], atol=1e-5)
+    N = me.normals(V_rest)
+    assert N.shape == (1, n_v, 3) and torch.isfinite(N).all()
+
+
+def test_teacher_loss_and_train_step():
+    torch.set_num_threads(1)
+    kin = Kin(TPL)
+    m = build_model("gru", "vec")
+    opt = torch.optim.Adam(m.parameters(), lr=1e-3)
+    T = 10
+    kp2d = np.full((T, 25, 2), [960.0, 540.0], dtype=np.float32)
+    kp2d[:, :, 1] += np.linspace(-150, 150, 25)[None, :]
+    sc = np.ones((T, 25), dtype=np.float32)
+    inp = prepare_clip_inputs(kp2d, sc, np.full(T, 1200.0), np.full(T, 960.0), np.full(T, 540.0), kin)
+    mc = MotionClip(
+        frames=np.arange(T), fps=30.0, q=np.zeros((T, 40)),
+        root_pos=np.zeros((T, 3)), root_rot=np.zeros((T, 3)),
+        contact_pts=np.ones((T, 4), dtype=np.uint8),
+        contact_feet=np.ones((T, 2), dtype=np.uint8),
+        solver="spacetime/1",
+    )
+    l1 = train_step_teacher(m, opt, inp, mc, kin)
+    l2 = train_step_teacher(m, opt, inp, mc, kin)
+    assert np.isfinite(l1["total"]) and np.isfinite(l2["total"])
+    assert l2["total"] < l1["total"]
+
+
+def test_head_helper_matches_head_deform_basis():
+    from avatar_one.sdk.fit.head import build_default_head_basis
+    from avatar_one.sdk.nn.head_helper import HeadHelperNet, estimate_head_scale_from_iod, head_helper_loss
+
+    torch.set_num_threads(1)
+    rng = np.random.default_rng(5)
+    verts = rng.uniform(-0.1, 0.1, (64, 3))
+    tris = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    basis = build_default_head_basis(verts, tris)
+    net = HeadHelperNet.from_basis(basis)
+    crops = torch.zeros(2, 4, 4, 128, 128)
+    pose = torch.zeros(2, 4, 6)
+    cam = torch.tensor([[[1500.0, 1500.0, 960.0, 540.0]] * 4] * 2)
+    out = net(crops, pose, cam)
+    assert out["theta"].shape == (2, len(basis.param_names))
+    assert out["delta_pose"].shape == (2, 4, 6)
+    assert (out["theta"] >= torch.tensor(basis.bounds_lo) - 1e-6).all()
+    assert (out["theta"] <= torch.tensor(basis.bounds_hi) + 1e-6).all()
+    ld = head_helper_loss(out, torch.zeros_like(out["theta"]), torch.zeros_like(out["delta_pose"]))
+    assert torch.isfinite(ld["total"])
+    sc, h_real = estimate_head_scale_from_iod(0.0618)
+    assert 0.95 < sc < 0.97 and 1.75 < h_real < 1.79
