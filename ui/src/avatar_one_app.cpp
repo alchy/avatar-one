@@ -8,6 +8,8 @@
 #include <ithaca/view/grid.h>
 
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <utility>
 
 namespace avatar_one::ui {
@@ -73,9 +75,23 @@ void AvatarOneApp::drawGestureController(Ui& ui, Box box) {
     ui.sliderFloat("sl_gpitch", "Gaze pitch (rad)", controls_.gaze_pitch, SliderSpec{-0.4f, 0.4f, 0.f, "%.2f"});
     y += 32.f;
 
-    ui.place({box.x, y, 140.f, 28.f});
+    ui.place({box.x, y, 130.f, 28.f});
     if (ui.button("btn_reset_expr", "Reset Face").clicked) {
         controls_.resetExpression();
+    }
+    ui.place({box.x + 140.f, y, 195.f, 28.f});
+    if (ui.button("btn_export_beh", "Export & Run Behavior JSON").clicked && !runner_.running()) {
+        std::filesystem::path out_dir = std::filesystem::path("out");
+        std::error_code ec;
+        std::filesystem::create_directories(out_dir, ec);
+        const std::filesystem::path out_file = out_dir / "editor_behavior.json";
+        std::ofstream ofs(out_file);
+        if (ofs) {
+            ofs << controls_.toBehaviorJson("Interactive cue from avatar-one-gui");
+            ofs.close();
+            controls_.behavior_path = out_file.string();
+            (void)runner_.startAsync({"run-behavior", "--program", controls_.behavior_path});
+        }
     }
 }
 

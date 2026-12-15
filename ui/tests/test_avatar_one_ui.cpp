@@ -9,6 +9,8 @@
 #include "avatar_one/workflow_runner.h"
 
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 
 using namespace avatar_one::ui;
 
@@ -111,6 +113,7 @@ TEST_CASE("FaceGestureState animates gestures, resets expression, and exports it
 
     const std::string json = fg.toBehaviorJson("Test pozdrav");
     CHECK(json.find("\"ithaca-behavior/1\"") != std::string::npos);
+    CHECK(json.find("\"cues\"") != std::string::npos);
     CHECK(json.find("\"shrug\"") != std::string::npos);
     CHECK(json.find("Test pozdrav") != std::string::npos);
 
@@ -122,4 +125,47 @@ TEST_CASE("FaceGestureState animates gestures, resets expression, and exports it
     fg.resetExpression();
     CHECK(fg.jaw_open == doctest::Approx(0.0f));
     CHECK(fg.blink == doctest::Approx(0.0f));
+}
+
+TEST_CASE("WorkflowRunner invokes list-actions and returns ithaca-actions/1") {
+    WorkflowConfig cfg;
+#ifdef AVATAR_ONE_REPO_ROOT
+    cfg.repo_root = AVATAR_ONE_REPO_ROOT;
+#endif
+    WorkflowRunner runner(cfg);
+    WorkflowState st;
+    const auto res = runner.runSync({"list-actions"}, &st);
+    CHECK(res.exit_code == 0);
+    std::string joined;
+    for (const auto& l : res.stdout_lines) joined += l;
+    CHECK(joined.find("ithaca-actions/1") != std::string::npos);
+    CHECK(joined.find("fit-head") != std::string::npos);
+    CHECK(joined.find("run-behavior") != std::string::npos);
+}
+
+TEST_CASE("WorkflowRunner invokes run-behavior on exported FaceGestureState JSON") {
+    WorkflowConfig cfg;
+#ifdef AVATAR_ONE_REPO_ROOT
+    cfg.repo_root = AVATAR_ONE_REPO_ROOT;
+#endif
+    FaceGestureState fg;
+    fg.smile = 0.6f;
+    fg.jaw_open = 0.5f;
+    fg.triggerGesture("nod");
+    const auto tmp_path = std::filesystem::temp_directory_path() / "avatar_one_ui_test_behavior.json";
+    {
+        std::ofstream ofs(tmp_path);
+        REQUIRE(ofs.good());
+        ofs << fg.toBehaviorJson("Test C++ roundtrip");
+    }
+
+    WorkflowRunner runner(cfg);
+    WorkflowState st;
+    const auto res = runner.runSync({"run-behavior", "--program", tmp_path.string(), "--fps", "10"}, &st);
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+
+    CHECK(res.exit_code == 0);
+    CHECK(st.hasIntent());
+    CHECK(st.lastIntent().gesture_hint == "nod");
 }

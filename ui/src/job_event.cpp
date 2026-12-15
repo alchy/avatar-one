@@ -18,6 +18,20 @@ std::string trimLine(const std::string& s) {
     return s.substr(first, last - first + 1);
 }
 
+std::string readString(const nlohmann::json& j, const char* key) {
+    if (auto it = j.find(key); it != j.end() && it->is_string()) {
+        return it->get<std::string>();
+    }
+    return {};
+}
+
+double readDouble(const nlohmann::json& j, const char* key, double fallback = 0.0) {
+    if (auto it = j.find(key); it != j.end() && it->is_number()) {
+        return it->get<double>();
+    }
+    return fallback;
+}
+
 }  // namespace
 
 bool parseJobEventLine(const std::string& line, JobEvent& out) {
@@ -65,12 +79,12 @@ bool parseAvatarIntentLine(const std::string& line, AvatarIntentSummary& out) {
                 out.turn_id = std::to_string(j["turn_id"].get<long long>());
             }
         }
-        out.ts_s = j.value("ts_s", 0.0);
-        out.phase = j.value("phase", std::string{});
-        out.spoken_text = j.value("spoken_text", std::string{});
-        out.gesture_hint = j.value("gesture_hint", std::string{});
-        out.gaze_hint = j.value("gaze_hint", std::string{});
-        out.confidence = j.value("confidence", 0.0);
+        out.ts_s = readDouble(j, "ts_s", 0.0);
+        out.phase = readString(j, "phase");
+        out.spoken_text = readString(j, "spoken_text");
+        out.gesture_hint = readString(j, "gesture_hint");
+        out.gaze_hint = readString(j, "gaze_hint");
+        out.confidence = readDouble(j, "confidence", 0.0);
         return true;
     } catch (...) {
         return false;

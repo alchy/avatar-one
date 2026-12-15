@@ -75,22 +75,29 @@ std::string FaceGestureState::toBehaviorJson(const std::string& spoken_text) con
     nlohmann::json j;
     j["format"] = "ithaca-behavior/1";
     j["name"] = "editor_interactive_program";
-    j["fps"] = 30.0;
-    j["steps"] = nlohmann::json::array({
+    j["description"] = "Interactive gesture and expression program exported from avatar-one-gui";
+    const double brow = static_cast<double>(std::clamp(brow_raise, -1.0f, 1.0f));
+    const double jaw = static_cast<double>(std::clamp(jaw_open, 0.0f, 1.0f));
+    j["cues"] = nlohmann::json::array({
         {
             {"t_s", 0.0},
             {"duration_s", static_cast<double>(gesture_duration_s)},
-            {"phase", "speaking"},
+            {"kind", "speak"},
             {"spoken_text", spoken_text},
             {"gesture", active_gesture == "none" ? "nod" : active_gesture},
-            {"face", {
-                {"jaw_open", static_cast<double>(jaw_open)},
+            {"gaze_hint", gaze_yaw > 0.25f ? "right" : (gaze_yaw < -0.25f ? "left" : "user")},
+            {"mood", {
+                {"valence", static_cast<double>(smile)},
                 {"smile", static_cast<double>(smile)},
-                {"brow_raise", static_cast<double>(brow_raise)},
-                {"blink", static_cast<double>(blink)},
-                {"gaze_yaw_rad", static_cast<double>(gaze_yaw)},
-                {"gaze_pitch_rad", static_cast<double>(gaze_pitch)},
+                {"brow_raise_l", std::max(0.0, brow)},
+                {"brow_raise_r", std::max(0.0, brow)},
+                {"brow_furrow", std::max(0.0, -brow)},
+                {"blink_trigger", static_cast<double>(blink)},
             }},
+            {"visemes", nlohmann::json::array({
+                {{"t", 0.0}, {"viseme", "AA"}, {"weight", jaw > 0.05 ? jaw : 0.6}},
+                {{"t", static_cast<double>(gesture_duration_s) * 0.85}, {"viseme", "REST"}, {"weight", 0.0}},
+            })},
         }
     });
     return j.dump(2);
