@@ -43,9 +43,18 @@ struct PreviewFaceFrame {
     bool has_face_channels = false;
 };
 
+struct Capsule3D {
+    float ax = 0.0f, ay = 0.0f, az = 0.0f;
+    float bx = 0.0f, by = 0.0f, bz = 0.0f;
+    float r = 0.05f;
+};
+
 struct PreviewFrame {
     float t_s = 0.0f;
     std::vector<std::array<float, 3>> joints;  // meters, +Y up, +Z forward
+    std::vector<Capsule3D> capsules;           // volumetric 3D body capsules
+    std::string overlay_image;                 // path to real video frame with 3D outline overlay
+    std::vector<std::array<float, 2>> outline_2d;  // normalized [0..1] 2D silhouette points
     PreviewFaceFrame face;
 };
 

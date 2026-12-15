@@ -198,7 +198,14 @@ TEST_CASE("ClipCatalog, PreviewClip (ithaca-preview/1), PlaybackState, and multi
         "keypoint_names": ["pelvis", "head"],
         "edges": [[0, 1]],
         "frames": [
-            {"frame": 0, "kp": [[0.0, 0.9, 0.0], [0.0, 1.7, 0.0]], "face": {"jaw_open": 0.2, "smile": 0.5}},
+            {
+                "frame": 0,
+                "kp": [[0.0, 0.9, 0.0], [0.0, 1.7, 0.0]],
+                "capsules": [[0.0, 0.9, 0.0, 0.0, 1.4, 0.0, 0.14]],
+                "overlay_image": "data/derived/editor/overlay_frames/f_0000.jpg",
+                "outline_2d": [[0.4, 0.2], [0.6, 0.2], [0.6, 0.8], [0.4, 0.8]],
+                "face": {"jaw_open": 0.2, "smile": 0.5}
+            },
             {"frame": 1, "kp": [[0.0, 0.9, 0.0], [0.02, 1.7, 0.0]], "face": {"jaw_open": 0.6, "smile": 0.7}},
             {"frame": 2, "kp": [[0.0, 0.9, 0.0], [0.04, 1.7, 0.0]], "face": {"jaw_open": 0.1, "smile": 0.4}}
         ],
@@ -207,6 +214,10 @@ TEST_CASE("ClipCatalog, PreviewClip (ithaca-preview/1), PlaybackState, and multi
     REQUIRE(clip.parseFromJson(prev_json));
     CHECK(clip.frameCount() == 3);
     CHECK(clip.head_joint_index == 1);
+    REQUIRE(clip.frames[0].capsules.size() == 1);
+    CHECK(clip.frames[0].capsules[0].r == doctest::Approx(0.14f));
+    CHECK(clip.frames[0].overlay_image == "data/derived/editor/overlay_frames/f_0000.jpg");
+    CHECK(clip.frames[0].outline_2d.size() == 4);
     REQUIRE(clip.gestures.size() == 1);
     CHECK(clip.gestures[0].start_frame == 1);
 
