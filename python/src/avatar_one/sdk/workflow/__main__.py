@@ -18,6 +18,20 @@ REPO = pathlib.Path(__file__).resolve().parents[5]
 
 EDITOR_ACTIONS: list[dict] = [
     {
+        "id": "scan-clips",
+        "label": "Najít reálné klipy a videa",
+        "tab": "workflow",
+        "description": "Prohledá pracovní složky a vypíše seznam dostupných reálných .arrays.npz klipů a videí.",
+        "args": ["--root", "--out"],
+    },
+    {
+        "id": "export-preview",
+        "label": "Export 3D náhledu",
+        "tab": "motion",
+        "description": "Vyexportuje reálnou 3D trajektorii 25 kloubů a mimiky (ithaca-preview/1) pro 3D přehrávač v editoru.",
+        "args": ["--arrays", "--program", "--out"],
+    },
+    {
         "id": "fit-motion",
         "label": "Fit pohybu (spacetime/1)",
         "tab": "motion",
@@ -230,11 +244,22 @@ def _cmd_fit_motion(args) -> int:
         solver=np.array("spacetime/1"),
     )
 
+    from avatar_one.sdk.core import MotionClip
+    from avatar_one.sdk.runtime.preview import export_clip_preview
+    fitted_clip = MotionClip(
+        frames=clip.frames, fps=clip.fps, q=res["q"],
+        root_pos=res["root_pos"], root_rot=res["root_rot"],
+        height=clip.height, solver="spacetime/1",
+    )
+    prev_path = REPO / "data" / "derived" / "editor" / "preview_frames.json"
+    export_clip_preview(tpl, fitted_clip, prev_path, label=npz_path.stem if npz_path else "spacetime_demo")
+
     emit_event(
         "fit.done", "ok", 1.0,
         f"spacetime/1 hotov: iters={res['iters']} cost {res['cost_init']:.2f} -> {res['cost_final']:.2f}",
         {
             "out": str(out_path),
+            "preview_file": str(prev_path),
             "frames": int(clip.T),
             "iters": int(res["iters"]),
             "cost_init": round(float(res["cost_init"]), 4),
@@ -281,12 +306,18 @@ def _cmd_fit_body(args) -> int:
                                     ensure_ascii=False, indent=2), encoding="utf-8")
     gest_file.write_text(json.dumps(gestures, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    from avatar_one.sdk.runtime.preview import export_clip_preview
+    prev_path = REPO / "data" / "derived" / "editor" / "preview_frames.json"
+    export_clip_preview(tpl, clip, prev_path, gestures=gestures["gestures"],
+                        label=npz_path.stem if npz_path else "body_demo")
+
     emit_event(
         "body.done", "ok", 1.0,
         f"nalezeno {len(gestures['gestures'])} gest, uloženo do {out_dir.name}",
         {
             "proportions_file": str(prop_file),
             "gestures_file": str(gest_file),
+            "preview_file": str(prev_path),
             "gesture_count": len(gestures["gestures"]),
             "proportions": {k: round(float(v), 4) for k, v in proportions.items()},
         },
@@ -487,7 +518,7 @@ def _cmd_run_behavior(args) -> int:
     dt = 1.0 / fps
     n_frames = max(1, int(np.ceil(prog.duration_s() * fps)))
     cue_idx = 0
-    qs, jaws, blinks = [], [], []
+    qs, rps, rrs, jaws, blinks, face_seq = [], [], [], [], [], []
     report_every = max(1, n_frames // 6)
 
     for i in range(n_frames):
@@ -498,8 +529,19 @@ def _cmd_run_behavior(args) -> int:
             cue_idx += 1
         rf = rt.step(dt)
         qs.append(rf.pose.q)
+        rps.append(rf.pose.root_pos)
+        rrs.append(rf.pose.root_rot)
         jaws.append(rf.face.jaw_open)
         blinks.append(rf.face.blink)
+        smile = 0.5 * (rf.face.smile_l + rf.face.smile_r)
+        face_seq.append({
+            "jaw_open": rf.face.jaw_open,
+            "smile": smile,
+            "brow_raise": 0.5 * (rf.face.brow_raise_l + rf.face.brow_raise_r),
+            "blink": rf.face.blink,
+            "gaze_yaw": rf.face.gaze_yaw_rad,
+            "gaze_pitch": rf.face.gaze_pitch_rad,
+        })
         for ev in rf.events:
             print(json.dumps(ev.to_dict(), ensure_ascii=False), file=sys.stdout, flush=True)
         if i == 0 or i == n_frames - 1 or (i % report_every == 0):
@@ -531,9 +573,66 @@ def _cmd_run_behavior(args) -> int:
             fps=np.array(fps, dtype=np.float32),
         )
 
+    from avatar_one.sdk.core import MotionClip
+    from avatar_one.sdk.runtime.preview import export_clip_preview
+    beh_clip = MotionClip(
+        frames=np.arange(n_frames, dtype=int), fps=fps,
+        q=np.asarray(qs, dtype=float),
+        root_pos=np.asarray(rps, dtype=float),
+        root_rot=np.asarray(rrs, dtype=float),
+        solver="behavior/1",
+    )
+    prev_path = REPO / "data" / "derived" / "editor" / "preview_frames.json"
+    export_clip_preview(tpl, beh_clip, prev_path, face_seq=face_seq, label=f"behavior:{prog.name}")
+
     emit_event("behavior.done", "ok", 1.0,
                f"scénář '{prog.name}' dokončen ({n_frames} snímků, max_jaw={max(jaws):.2f})",
-               {"program": prog.name, "frames": n_frames, "max_jaw": round(float(max(jaws)), 3)})
+               {"program": prog.name, "frames": n_frames, "max_jaw": round(float(max(jaws)), 3),
+                "preview_file": str(prev_path)})
+    return 0
+
+
+# --------------------------------------------------------------------------- 7) scan-clips & export-preview
+
+def _cmd_scan_clips(args) -> int:
+    from avatar_one.sdk.runtime.preview import scan_available_clips
+
+    roots = []
+    if args.root:
+        roots.append(pathlib.Path(args.root))
+    else:
+        roots.extend([
+            REPO / "data" / "derived",
+            REPO.parent / "ithaca-avatar3" / "data" / "derived" / "avatar" / "meta",
+        ])
+    index = scan_available_clips(roots)
+    if args.out:
+        out_p = pathlib.Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+    else:
+        default_out = REPO / "data" / "derived" / "editor" / "clips_index.json"
+        default_out.parent.mkdir(parents=True, exist_ok=True)
+        default_out.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(index, ensure_ascii=False), file=sys.stdout, flush=True)
+    emit_event("clips.done", "ok", 1.0, f"nalezeno {index['count']} reálných klipů",
+               {"count": index["count"], "index_file": str(args.out or (REPO / "data" / "derived" / "editor" / "clips_index.json"))})
+    return 0
+
+
+def _cmd_export_preview(args) -> int:
+    from avatar_one.sdk.runtime.behavior import extract_gestures_from_clip
+    from avatar_one.sdk.runtime.preview import export_clip_preview
+
+    tpl = _default_template()
+    npz_path = pathlib.Path(args.arrays) if args.arrays else None
+    clip = _load_clip_from_arrays_npz(npz_path) if (npz_path and npz_path.is_file()) else _make_demo_clip(tpl, n_frames=24)
+    gestures = extract_gestures_from_clip(tpl, clip)["gestures"]
+    out_p = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "preview_frames.json")
+    export_clip_preview(tpl, clip, out_p, gestures=gestures, label=npz_path.stem if npz_path else "demo")
+    emit_event("preview.done", "ok", 1.0,
+               f"vyexportován 3D náhled ({clip.T} snímků, {len(gestures)} gest) -> {out_p.name}",
+               {"preview_file": str(out_p), "frames": int(clip.T), "gesture_count": len(gestures)})
     return 0
 
 
@@ -593,6 +692,15 @@ def main() -> None:
 
     sub.add_parser("list-actions", help="Vypíše JSON seznam všech podporovaných akcí editoru")
 
+    p_sc = sub.add_parser("scan-clips", help="Najde dostupné reálné .arrays.npz klipy a videa")
+    p_sc.add_argument("--root", type=str, default="", help="Volitelná kořenová složka k prohledání")
+    p_sc.add_argument("--out", type=str, default="", help="Volitelná cesta k uložení clips_index.json")
+
+    p_ep = sub.add_parser("export-preview", help="Vyexportuje 3D trajektorii 25 kloubů do preview_frames.json")
+    p_ep.add_argument("--arrays", type=str, default="", help="Cesta k .arrays.npz")
+    p_ep.add_argument("--program", type=str, default="", help="Volitelný scénář chování JSON")
+    p_ep.add_argument("--out", type=str, default="", help="Výstupní JSON (výchozí preview_frames.json)")
+
     p_fm = sub.add_parser("fit-motion", help="Časoprostorový fit pohybu (spacetime/1)")
     p_fm.add_argument("--arrays", type=str, default="", help="Cesta ke vstupnímu .arrays.npz")
     p_fm.add_argument("--warm-start", type=str, default="", help="Volitelný FitNet .nn.npz warm-start")
@@ -637,6 +745,8 @@ def main() -> None:
         return
     dispatch = {
         "list-actions": _cmd_list_actions,
+        "scan-clips": _cmd_scan_clips,
+        "export-preview": _cmd_export_preview,
         "fit-motion": _cmd_fit_motion,
         "fit-body": _cmd_fit_body,
         "train-nn": _cmd_train_nn,

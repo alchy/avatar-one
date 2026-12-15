@@ -136,3 +136,22 @@ def test_cli_train_nn_and_fit_head_and_behavior(tmp_path: pathlib.Path):
     evs_bh = _parse_ndjson_lines(p_bh.stdout)
     assert any(e.get("format") == "ithaca-avatar-intent/1" for e in evs_bh)
     assert any(e.get("stage") == "behavior.done" and e.get("status") == "ok" for e in evs_bh)
+
+
+def test_cli_scan_clips_and_export_preview(tmp_path: pathlib.Path):
+    idx_out = tmp_path / "clips.json"
+    p_sc = _run_cli(["scan-clips", "--out", str(idx_out)])
+    assert p_sc.returncode == 0, p_sc.stderr
+    assert idx_out.is_file()
+    idx_data = json.loads(idx_out.read_text(encoding="utf-8"))
+    assert idx_data["format"] == "ithaca-clips/1"
+
+    prev_out = tmp_path / "preview.json"
+    p_ep = _run_cli(["export-preview", "--out", str(prev_out)])
+    assert p_ep.returncode == 0, p_ep.stderr
+    assert prev_out.is_file()
+    prev_data = json.loads(prev_out.read_text(encoding="utf-8"))
+    assert prev_data["format"] == "ithaca-preview/1"
+    assert prev_data["n_frames"] == 24
+    assert len(prev_data["edges"]) >= 18
+    assert len(prev_data["frames"][0]["kp"]) == 25
