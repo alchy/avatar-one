@@ -58,7 +58,13 @@ bool parseAvatarIntentLine(const std::string& line, AvatarIntentSummary& out) {
         if (fmt != "ithaca-avatar-intent/1") return false;
         out = AvatarIntentSummary{};
         out.format = fmt;
-        out.turn_id = j.value("turn_id", std::string{});
+        if (j.contains("turn_id")) {
+            if (j["turn_id"].is_string()) {
+                out.turn_id = j["turn_id"].get<std::string>();
+            } else if (j["turn_id"].is_number_integer()) {
+                out.turn_id = std::to_string(j["turn_id"].get<long long>());
+            }
+        }
         out.ts_s = j.value("ts_s", 0.0);
         out.phase = j.value("phase", std::string{});
         out.spoken_text = j.value("spoken_text", std::string{});
