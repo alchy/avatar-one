@@ -27,6 +27,7 @@ ithaca_lib_require(VERSION 0.1)
 # Headless core: JSONL ithaca-job-events/1 & AvatarIntent/1 parser + workflow subprocess runner.
 add_library(avatar_one_ui_core STATIC
     src/job_event.cpp
+    src/editor_controls.cpp
     src/workflow_runner.cpp)
 ithaca_target_defaults(avatar_one_ui_core)
 target_include_directories(avatar_one_ui_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -38,6 +39,7 @@ target_compile_definitions(avatar_one_ui_core PRIVATE
 ithaca_add_executable(avatar-one-gui
     SOURCES
         src/avatar_one_app.cpp
+        src/preview_3d.cpp
         src/main.cpp
     DEPS
         avatar_one_ui_core
