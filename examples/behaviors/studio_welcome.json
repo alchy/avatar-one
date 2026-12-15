@@ -1,0 +1,53 @@
+{
+  "format": "ithaca-behavior/1",
+  "name": "studio_welcome",
+  "description": "Ukázkový scénář přivítání ve virtuálním hudebním studiu (řeč + visemy + gesta + výrazy)",
+  "cues": [
+    {
+      "t_s": 0.0,
+      "duration_s": 1.1,
+      "kind": "speak",
+      "spoken_text": "Ahoj, vítám tě ve virtuálním studiu.",
+      "gesture": "nod",
+      "gaze_hint": "user",
+      "polarity": "yes",
+      "mood": {"valence": 0.65, "smile": 0.45, "brow_raise_l": 0.25, "brow_raise_r": 0.25, "blink_trigger": 1.0},
+      "visemes": [
+        {"t": 0.0, "viseme": "AA", "weight": 0.85},
+        {"t": 0.2, "viseme": "OH", "weight": 0.75},
+        {"t": 0.4, "viseme": "EE", "weight": 0.70},
+        {"t": 0.65, "viseme": "AA", "weight": 0.80},
+        {"t": 0.95, "viseme": "REST", "weight": 0.0}
+      ]
+    },
+    {
+      "t_s": 1.2,
+      "duration_s": 0.9,
+      "kind": "gesture",
+      "spoken_text": "",
+      "gesture": "open_hands",
+      "gaze_hint": "up_think",
+      "mood": {"qud_question": 0.7, "brow_raise_l": 0.35, "brow_raise_r": 0.35}
+    },
+    {
+      "t_s": 2.1,
+      "duration_s": 0.9,
+      "kind": "speak",
+      "spoken_text": "Co dnes budeme nahrávat?",
+      "gesture": "tilt",
+      "gaze_hint": "user",
+      "mood": {"qud_question": 0.85, "valence": 0.5, "smile": 0.35},
+      "visemes": [
+        {"t": 0.0, "viseme": "OH", "weight": 0.75},
+        {"t": 0.25, "viseme": "EE", "weight": 0.65},
+        {"t": 0.5, "viseme": "AA", "weight": 0.85},
+        {"t": 0.8, "viseme": "REST", "weight": 0.0}
+      ]
+    }
+  ],
+  "rules": [
+    {"when": "question", "gesture": "tilt", "gaze_hint": "user", "mood": {"qud_question": 0.8}},
+    {"when": "affirmation", "gesture": "nod", "gaze_hint": "user", "mood": {"valence": 0.6}},
+    {"when": "negation", "gesture": "shake", "gaze_hint": "user", "mood": {"brow_furrow": 0.3}}
+  ]
+}

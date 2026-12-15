@@ -1,0 +1,138 @@
+"""Testy programovatelného chování (`ithaca-behavior/1`), extrakce gest a všech 6 CLI akcí editoru."""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import subprocess
+import sys
+
+import numpy as np
+
+from avatar_one.sdk.core import MotionClip, load_template
+from avatar_one.sdk.runtime import AvatarRuntime
+from avatar_one.sdk.runtime.behavior import (
+    BEHAVIOR_FORMAT,
+    GESTURE_LIB_FORMAT,
+    BehaviorProgram,
+    extract_gestures_from_clip,
+)
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+TPL_PATH = REPO / "templates" / "species" / "human-ragdoll.json"
+WELCOME_PATH = REPO / "examples" / "behaviors" / "studio_welcome.json"
+
+
+def _run_cli(args: list[str]) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO / "python" / "src")
+    env["ITHACA_THREADS"] = "4"
+    env["OMP_NUM_THREADS"] = "4"
+    return subprocess.run(
+        [sys.executable, "-m", "avatar_one.sdk.workflow", *args],
+        cwd=str(REPO),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+def _parse_ndjson_lines(stdout: str) -> list[dict]:
+    out = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            out.append(json.loads(line))
+    return out
+
+
+def test_behavior_program_roundtrip_and_execute():
+    tpl = load_template(TPL_PATH)
+    prog = BehaviorProgram.load(WELCOME_PATH)
+    assert prog.name == "studio_welcome"
+    assert len(prog.cues) >= 3
+    assert len(prog.rules) >= 2
+
+    d = prog.to_dict()
+    assert d["format"] == BEHAVIOR_FORMAT
+    prog2 = BehaviorProgram.from_dict(d)
+    assert len(prog2.cues) == len(prog.cues)
+
+    rt = AvatarRuntime(tpl)
+    frames = prog.execute(rt, fps=20.0)
+    assert len(frames) >= 40
+    assert max(f.face.jaw_open for f in frames) > 0.25
+    assert max(0.5 * (f.face.smile_l + f.face.smile_r) for f in frames) > 0.15
+
+
+def test_extract_gestures_from_clip():
+    tpl = load_template(TPL_PATH)
+    T = 24
+    t = np.linspace(0.0, 1.0, T)
+    q = np.zeros((T, len(tpl.dofs)), dtype=float)
+    q[:, tpl.dof_index("shoulder_flexion_r")] = 0.9 * np.sin(np.pi * t)
+    q[:, tpl.dof_index("elbow_flexion_r")] = 0.6 * np.sin(np.pi * t)
+    q[:, tpl.dof_index("cervical_flexion")] = 0.35 * np.sin(2.0 * np.pi * t)
+    rp = np.zeros((T, 3), dtype=float)
+    rp[:, 1] = 0.92
+    rp[:, 2] = 0.5 * t  # lokomoce > 0.35 m
+    clip = MotionClip(frames=np.arange(T), fps=30.0, q=q, root_pos=rp, root_rot=np.zeros((T, 3)))
+
+    lib = extract_gestures_from_clip(tpl, clip)
+    assert lib["format"] == GESTURE_LIB_FORMAT
+    kinds = {g["kind"] for g in lib["gestures"]}
+    assert "arm_gesture_r" in kinds
+    assert "locomotion" in kinds
+
+
+def test_cli_list_actions():
+    p = _run_cli(["list-actions"])
+    assert p.returncode == 0, p.stderr
+    data = json.loads(p.stdout.strip())
+    assert data["format"] == "ithaca-actions/1"
+    ids = {a["id"] for a in data["actions"]}
+    assert {"fit-motion", "fit-body", "train-nn", "fit-head", "run-behavior", "runtime-demo"} <= ids
+
+
+def test_cli_fit_motion_and_body_demo(tmp_path: pathlib.Path):
+    out_npz = tmp_path / "fit.npz"
+    p1 = _run_cli(["fit-motion", "--max-iters", "5", "--out", str(out_npz)])
+    assert p1.returncode == 0, p1.stderr
+    assert out_npz.is_file()
+    evs1 = _parse_ndjson_lines(p1.stdout)
+    assert any(e.get("stage") == "fit.done" and e.get("status") == "ok" for e in evs1)
+
+    body_dir = tmp_path / "body"
+    p2 = _run_cli(["fit-body", "--arrays", str(out_npz), "--out-dir", str(body_dir)])
+    assert p2.returncode == 0, p2.stderr
+    assert (body_dir / "proportions.json").is_file()
+    assert (body_dir / "gestures.json").is_file()
+    evs2 = _parse_ndjson_lines(p2.stdout)
+    assert any(e.get("stage") == "body.done" and e.get("status") == "ok" for e in evs2)
+
+
+def test_cli_train_nn_and_fit_head_and_behavior(tmp_path: pathlib.Path):
+    ckpt = tmp_path / "fitnet.pt"
+    p_nn = _run_cli(["train-nn", "--steps", "3", "--out", str(ckpt)])
+    assert p_nn.returncode == 0, p_nn.stderr
+    assert ckpt.is_file()
+    evs_nn = _parse_ndjson_lines(p_nn.stdout)
+    assert any(e.get("stage") == "nn.done" and e.get("status") == "ok" for e in evs_nn)
+
+    head_dir = tmp_path / "head"
+    p_hd = _run_cli(["fit-head", "--out-dir", str(head_dir)])
+    assert p_hd.returncode == 0, p_hd.stderr
+    assert (head_dir / "head_fit_summary.json").is_file()
+    evs_hd = _parse_ndjson_lines(p_hd.stdout)
+    assert any(e.get("stage") == "head.done" and e.get("status") == "ok" for e in evs_hd)
+
+    beh_out = tmp_path / "beh.npz"
+    p_bh = _run_cli(["run-behavior", "--program", str(WELCOME_PATH), "--fps", "20", "--out", str(beh_out)])
+    assert p_bh.returncode == 0, p_bh.stderr
+    assert beh_out.is_file()
+    evs_bh = _parse_ndjson_lines(p_bh.stdout)
+    assert any(e.get("format") == "ithaca-avatar-intent/1" for e in evs_bh)
+    assert any(e.get("stage") == "behavior.done" and e.get("status") == "ok" for e in evs_bh)
