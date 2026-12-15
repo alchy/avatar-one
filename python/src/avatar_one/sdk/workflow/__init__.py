@@ -8,6 +8,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
+from .targets import TARGETS, MetricSpec, evaluate_metrics, rate_metric
+
 
 @dataclass
 class Review:

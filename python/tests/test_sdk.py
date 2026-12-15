@@ -14,7 +14,7 @@ from avatar_one.sdk.core import (
 )
 from avatar_one.sdk.events import AvatarIntent, AvatarPerception
 from avatar_one.sdk.fit import spacetime as st
-from avatar_one.sdk.workflow import Pipeline, Review, Stage, emit_event
+from avatar_one.sdk.workflow import Pipeline, Review, Stage, emit_event, evaluate_metrics, rate_metric
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 TPL = load_template(REPO / "templates" / "species" / "human-ragdoll.json")
@@ -157,3 +157,9 @@ def test_pipeline_and_brain_events():
     assert intent2.gesture_hint == "nod" and intent2.mood["smile"] == 0.5
     perc = AvatarPerception(playback_event="speaking_started", turn_id=1, speaking=True)
     assert perc.to_dict()["format"] == "ithaca-avatar-perception/1" and perc.speaking is True
+    assert rate_metric("kp_pct", 0.85) == "ok"
+    assert rate_metric("iou_cap", 0.80) == "ok"
+    v_ok, _ = evaluate_metrics({"kp_pct": 0.9, "iou_cap": 0.80, "anat": 0.005, "com_teeth": 0})
+    assert v_ok == "ok"
+    v_rej, _ = evaluate_metrics({"kp_pct": 5.5, "anat": 0.05, "com_teeth": 5})
+    assert v_rej == "reject"
