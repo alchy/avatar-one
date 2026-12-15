@@ -1,5 +1,8 @@
 """`avatar_one.sdk.nn` – FitNet, diferencovatelná FK, DQS mesh, IK doladění, ztrátové funkce a trénink."""
 
+from avatar_one.sdk.nn.head_helper import (
+    CANON_IOD_M, HEAD_TO_NECK_OFFSET_M, HeadHelperNet, estimate_head_scale_from_iod, head_helper_loss,
+)
 from avatar_one.sdk.nn.infer import predict_clip
 from avatar_one.sdk.nn.kin import Kin, rot6d_to_R, rotvec_to_R
 from avatar_one.sdk.nn.losses import gauss_nll, huber, pose_kp, synth_loss, teacher_loss

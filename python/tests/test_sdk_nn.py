@@ -144,3 +144,27 @@ def test_teacher_loss_and_train_step():
     l2 = train_step_teacher(m, opt, inp, mc, kin)
     assert np.isfinite(l1["total"]) and np.isfinite(l2["total"])
     assert l2["total"] < l1["total"]
+
+
+def test_head_helper_matches_head_deform_basis():
+    from avatar_one.sdk.fit.head import build_default_head_basis
+    from avatar_one.sdk.nn.head_helper import HeadHelperNet, estimate_head_scale_from_iod, head_helper_loss
+
+    torch.set_num_threads(1)
+    rng = np.random.default_rng(5)
+    verts = rng.uniform(-0.1, 0.1, (64, 3))
+    tris = np.array([[0, 1, 2], [3, 4, 5]], dtype=np.int32)
+    basis = build_default_head_basis(verts, tris)
+    net = HeadHelperNet.from_basis(basis)
+    crops = torch.zeros(2, 4, 4, 128, 128)
+    pose = torch.zeros(2, 4, 6)
+    cam = torch.tensor([[[1500.0, 1500.0, 960.0, 540.0]] * 4] * 2)
+    out = net(crops, pose, cam)
+    assert out["theta"].shape == (2, len(basis.param_names))
+    assert out["delta_pose"].shape == (2, 4, 6)
+    assert (out["theta"] >= torch.tensor(basis.bounds_lo) - 1e-6).all()
+    assert (out["theta"] <= torch.tensor(basis.bounds_hi) + 1e-6).all()
+    ld = head_helper_loss(out, torch.zeros_like(out["theta"]), torch.zeros_like(out["delta_pose"]))
+    assert torch.isfinite(ld["total"])
+    sc, h_real = estimate_head_scale_from_iod(0.0618)
+    assert 0.95 < sc < 0.97 and 1.75 < h_real < 1.79
