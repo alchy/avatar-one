@@ -16,6 +16,7 @@ from avatar_one.sdk.fit.head.turnaround_fit import (
     build_default_head_basis,
     load_head_template_obj,
     load_turnaround_clip,
+    render_head_preview_sheet,
     resolve_default_head_template,
     run_turnaround_head_fit_and_bake,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "fit_head_multiview",
     "load_head_template_obj",
     "load_turnaround_clip",
+    "render_head_preview_sheet",
     "resolve_default_head_template",
     "run_turnaround_head_fit_and_bake",
     "wendland_c2",
