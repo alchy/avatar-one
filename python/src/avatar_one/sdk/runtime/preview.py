@@ -393,6 +393,8 @@ def export_clip_preview(
     overlay_paths: list[str] = []
     textured_paths: list[str] = []
     outlines_2d: list[list[list[float]]] = [[] for _ in range(T)]
+    R_cw_seq: np.ndarray | None = None
+    t_cw_seq: np.ndarray | None = None
     vp_resolved = pathlib.Path(video_path) if video_path else None
     if vp_resolved is None and arrays_npz is not None and arrays_npz.is_file():
         meta_dir = arrays_npz.parent.parent if arrays_npz.parent.name == "segments" else arrays_npz.parent
@@ -406,7 +408,6 @@ def export_clip_preview(
         with np.load(arrays_npz, allow_pickle=False) as d:
             files = set(d.files)
             if "cam_fx" in files and "cam_cx" in files and "cam_cy" in files:
-                R_cw_seq, t_cw_seq = None, None
                 if {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= files:
                     R_hw = Rotation.from_rotvec(np.asarray(d["head_rot_world"], float)).as_matrix()
                     R_hc = Rotation.from_rotvec(np.asarray(d["head_rot_cam"], float)).as_matrix()
@@ -450,17 +451,30 @@ def export_clip_preview(
                     dqs_F=dqs_F,
                 )
 
-    # 3) Vycentrování pro 3D náhled (počáteční XZ -> 0, podlaha Y -> 0)
-    center_xz = pts_world[0, :, [0, 2]].mean(axis=0)
-    min_y = float(np.nanmin(pts_world[:, :, 1]))
-    offset = np.array([center_xz[0], min_y, center_xz[1]], dtype=float)
-    pts = pts_world - offset[None, None, :]
-    Aw = Aw_world - offset[None, None, :]
-    Bw = Bw_world - offset[None, None, :]
+    # 3) Zarovnání 3D pohledu 1:1 se směrem a orientací kamery videa (doprava ve videu = doprava ve 3D!)
+    # V OpenCV kameře je +X doprava, +Y dolů, +Z od kamery -> v 3D náhledu je +X doprava, +Y nahoru, +Z ke kameře.
+    S_cv_to_gl = np.diag([1.0, -1.0, -1.0])
+    if R_cw_seq is not None and len(R_cw_seq) > 0:
+        M_view = S_cv_to_gl @ R_cw_seq[0]
+    else:
+        M_view = S_cv_to_gl @ np.diag([-1.0, -1.0, 1.0])  # diag(-1, +1, -1)
 
-    # 4) Kontakty chodidel (ukotvení na pásu) + horizontální rychlost kořene (pro nekonečný pás s mřížkou)
+    pts_v = np.einsum("ij,tkj->tki", M_view, pts_world)
+    Aw_v = np.einsum("ij,tcj->tci", M_view, Aw_world)
+    Bw_v = np.einsum("ij,tcj->tci", M_view, Bw_world)
+
+    # Vycentrování na střed klipu v (X, Z) a podlahu Y = 0 (zachová přesný směr a rozsah pohybu!)
+    center_xz = pts_v[:, :, [0, 2]].mean(axis=(0, 1))
+    min_y = float(np.nanmin(pts_v[:, :, 1]))
+    offset = np.array([center_xz[0], min_y, center_xz[1]], dtype=float)
+    pts = pts_v - offset[None, None, :]
+    Aw = Aw_v - offset[None, None, :]
+    Bw = Bw_v - offset[None, None, :]
+
+    # 4) Kontakty chodidel (ukotvení na pásu) + horizontální rychlost kořene v pohledovém rámu (pro nekonečný pás!)
     dt = 1.0 / max(float(clip.fps), 1.0)
-    root_xz = clip.root_pos[:, [0, 2]]
+    root_v = np.einsum("ij,tj->ti", M_view, clip.root_pos)
+    root_xz = root_v[:, [0, 2]]
     root_vel_xz = np.zeros((T, 2), dtype=float)
     if T > 1:
         root_vel_xz[:-1] = np.diff(root_xz, axis=0) / dt
