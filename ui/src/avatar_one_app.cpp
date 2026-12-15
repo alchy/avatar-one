@@ -28,13 +28,18 @@ std::string resolveOutPath(const std::string& repo_root, const std::string& rel)
 }  // namespace
 
 AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig config)
-    : services_(services), config_(config), runner_(std::move(config)) {
+    : services_(services),
+      config_(config),
+      runner_(std::move(config)),
+      ctl_(resolveOutPath(config_.repo_root, "data/derived/editor/ctl.ndjson"),
+           resolveOutPath(config_.repo_root, "data/derived/editor/ctl_state.json")) {
     clips_index_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/clips_index.json");
     preview_json_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/preview_frames.json");
     gestures_json_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/gestures.json");
     head_summary_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/head_fit_summary.json");
     head_texture_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/head_texture.png");
     reloadOutputsFromDisk();
+    writeControlState();
 }
 
 AvatarOneApp::~AvatarOneApp() {
@@ -47,6 +52,11 @@ void AvatarOneApp::releaseImages() {
         overlay_image_id_ = {};
         loaded_overlay_path_.clear();
     }
+    if (textured_image_id_.valid()) {
+        services_.images().release(textured_image_id_);
+        textured_image_id_ = {};
+        loaded_textured_path_.clear();
+    }
     if (head_texture_id_.valid()) {
         services_.images().release(head_texture_id_);
         head_texture_id_ = {};
@@ -56,12 +66,17 @@ void AvatarOneApp::releaseImages() {
 
 void AvatarOneApp::syncOverlayImage() {
     std::string want_overlay;
-    if (show_video_compare_ && !preview_clip_.empty()) {
+    std::string want_textured;
+    if (!preview_clip_.empty()) {
         const int idx = std::clamp(playback_.frame_index, 0, preview_clip_.frameCount() - 1);
-        const std::string& raw = preview_clip_.frames[static_cast<size_t>(idx)].overlay_image;
-        if (!raw.empty()) {
-            const std::filesystem::path p(raw);
-            want_overlay = p.is_absolute() ? raw : resolveOutPath(config_.repo_root, raw);
+        const auto& fr = preview_clip_.frames[static_cast<size_t>(idx)];
+        if ((view_mode_ == ViewMode::VideoCompare || view_mode_ == ViewMode::Outline) && !fr.overlay_image.empty()) {
+            const std::filesystem::path p(fr.overlay_image);
+            want_overlay = p.is_absolute() ? fr.overlay_image : resolveOutPath(config_.repo_root, fr.overlay_image);
+        }
+        if (view_mode_ == ViewMode::Textured && !fr.textured_image.empty()) {
+            const std::filesystem::path p(fr.textured_image);
+            want_textured = p.is_absolute() ? fr.textured_image : resolveOutPath(config_.repo_root, fr.textured_image);
         }
     }
     if (want_overlay != loaded_overlay_path_) {
@@ -74,6 +89,19 @@ void AvatarOneApp::syncOverlayImage() {
             auto res = services_.images().load(want_overlay);
             if (res.ok()) {
                 overlay_image_id_ = res.value();
+            }
+        }
+    }
+    if (want_textured != loaded_textured_path_) {
+        if (textured_image_id_.valid()) {
+            services_.images().release(textured_image_id_);
+            textured_image_id_ = {};
+        }
+        loaded_textured_path_ = want_textured;
+        if (!want_textured.empty() && std::filesystem::exists(want_textured)) {
+            auto res = services_.images().load(want_textured);
+            if (res.ok()) {
+                textured_image_id_ = res.value();
             }
         }
     }
@@ -165,6 +193,95 @@ void AvatarOneApp::onJobFinished() {
     active_action_tag_.clear();
 }
 
+void AvatarOneApp::writeControlState() {
+    EditorCtlStateSnapshot snap;
+    snap.tab_index = selected_tab_;
+    if (const ClipEntry* sel = catalog_.selected(); sel != nullptr) {
+        snap.selected_clip_id = sel->id;
+    }
+    snap.view_mode = view_mode_;
+    snap.treadmill = controls_.treadmill_mode;
+    snap.playing = playback_.playing;
+    snap.frame_index = playback_.frame_index;
+    snap.frame_count = preview_clip_.frameCount();
+    snap.job_running = runner_.running();
+    snap.active_gesture = controls_.active_gesture;
+    snap.walk_speed = controls_.walk_speed;
+    snap.arm_l_lift = controls_.arm_l_lift;
+    snap.arm_r_lift = controls_.arm_r_lift;
+    snap.smile = controls_.smile;
+    snap.cam_yaw = controls_.cam_yaw_deg;
+    snap.commands_processed = ctl_commands_processed_;
+    (void)ctl_.writeState(snap);
+}
+
+void AvatarOneApp::pollControlApi() {
+    const auto cmds = ctl_.pollCommands();
+    if (cmds.empty()) return;
+    for (const auto& c : cmds) {
+        ++ctl_commands_processed_;
+        if (c.cmd == "tab" && c.tab_index >= 0 && c.tab_index < 5) {
+            selected_tab_ = c.tab_index;
+        } else if (c.cmd == "select_clip" && !c.id.empty()) {
+            for (int i = 0; i < static_cast<int>(catalog_.clips.size()); ++i) {
+                const auto& entry = catalog_.clips[static_cast<size_t>(i)];
+                if (entry.id == c.id || entry.name == c.id) {
+                    catalog_.selected_index = i;
+                    controls_.clip_path = entry.arrays_path;
+                    if (!runner_.running() && !entry.arrays_path.empty()) {
+                        startAction("export-preview", {"export-preview", "--arrays", entry.arrays_path, "--out", preview_json_path_});
+                    }
+                    break;
+                }
+            }
+        } else if (c.cmd == "view_mode") {
+            ViewMode parsed;
+            if (parseViewMode(c.mode, parsed)) {
+                view_mode_ = parsed;
+                show_video_compare_ = (view_mode_ == ViewMode::VideoCompare || view_mode_ == ViewMode::Outline);
+            }
+        } else if (c.cmd == "set") {
+            if (c.has_treadmill) controls_.treadmill_mode = c.treadmill;
+            if (c.has_play) playback_.playing = c.play;
+            if (c.has_walk_speed) controls_.walk_speed = std::clamp(c.walk_speed, 0.f, 2.5f);
+            if (c.has_arm_l_lift) controls_.arm_l_lift = std::clamp(c.arm_l_lift, -0.5f, 1.f);
+            if (c.has_arm_r_lift) controls_.arm_r_lift = std::clamp(c.arm_r_lift, -0.5f, 1.f);
+            if (c.has_arm_spread) controls_.arm_spread = std::clamp(c.arm_spread, -0.4f, 0.8f);
+            if (c.has_smile) controls_.smile = std::clamp(c.smile, 0.f, 1.f);
+            if (c.has_jaw_open) controls_.jaw_open = std::clamp(c.jaw_open, 0.f, 1.f);
+            if (c.has_cam_yaw) controls_.cam_yaw_deg = std::clamp(c.cam_yaw, -180.f, 180.f);
+            if (c.has_cam_pitch) controls_.cam_pitch_deg = std::clamp(c.cam_pitch, -45.f, 45.f);
+        } else if (c.cmd == "gesture" && !c.name.empty()) {
+            controls_.triggerGesture(c.name);
+        } else if (c.cmd == "action" && !c.id.empty() && !runner_.running()) {
+            const ClipEntry* sel = catalog_.selected();
+            std::vector<std::string> args = {c.id};
+            if ((c.id == "fit-motion" || c.id == "fit-body" || c.id == "train-nn" || c.id == "infer-nn") &&
+                sel != nullptr && !sel->arrays_path.empty()) {
+                args.push_back("--arrays");
+                args.push_back(sel->arrays_path);
+            }
+            if (c.id == "infer-nn") {
+                args.push_back("--out");
+                args.push_back(preview_json_path_);
+            } else if (c.id == "run-behavior") {
+                args.push_back("--program");
+                args.push_back(resolveOutPath(config_.repo_root, "examples/behaviors/studio_welcome.json"));
+                args.push_back("--out");
+                args.push_back(preview_json_path_);
+            }
+            startAction(c.id, args);
+        } else if (c.cmd == "screenshot" && !c.path.empty()) {
+            services_.requestScreenshot(c.path);
+        } else if (c.cmd == "quit") {
+            writeControlState();
+            services_.requestQuit();
+            return;
+        }
+    }
+    writeControlState();
+}
+
 void AvatarOneApp::onFrameBegin(const FrameInfo& frame) {
     float dt_s = 0.0f;
     if (last_time_ > 0.0) {
@@ -182,8 +299,15 @@ void AvatarOneApp::onFrameBegin(const FrameInfo& frame) {
     const bool running_now = runner_.running();
     if (was_running_ && !running_now) {
         onJobFinished();
+        writeControlState();
     }
     was_running_ = running_now;
+
+    pollControlApi();
+    if (frame.time - last_state_write_time_ >= 0.25) {
+        last_state_write_time_ = frame.time;
+        writeControlState();
+    }
 }
 
 void AvatarOneApp::onShutdown() {
@@ -436,26 +560,36 @@ void AvatarOneApp::drawPlaybackBar(Ui& ui, Box box) {
     ui.sliderFloat("sl_cam_pitch", "Pitch", controls_.cam_pitch_deg, SliderSpec{-45.f, 45.f, -6.f, "%.0f deg"});
     y += 26.f;
 
-    // Transport + view mode buttons
-    ui.place({box.x, y, 66.f, 24.f});
+    // Transport + 3D view mode buttons (Rag-doll / Outline / Textured / Video)
+    ui.place({box.x, y, 56.f, 24.f});
     if (ui.button("btn_play_pause", playback_.playing ? "Pause" : "Play").clicked) {
         playback_.playing = !playback_.playing;
     }
-    ui.place({box.x + 70.f, y, 68.f, 24.f});
+    ui.place({box.x + 60.f, y, 54.f, 24.f});
     if (ui.button("btn_loop", playback_.loop ? "Loop" : "Once").clicked) {
         playback_.loop = !playback_.loop;
     }
-    ui.place({box.x + 142.f, y, 76.f, 24.f});
-    if (ui.button("btn_body_mode", show_capsules_ ? "3D Body" : "Wire").clicked) {
-        show_capsules_ = !show_capsules_;
+    ui.place({box.x + 118.f, y, 66.f, 24.f});
+    if (ui.button("btn_vm_rag", "Rag-doll").clicked) {
+        view_mode_ = ViewMode::Ragdoll;
+        show_capsules_ = true;
+        show_video_compare_ = false;
     }
-    ui.place({box.x + 222.f, y, 86.f, 24.f});
-    if (ui.button("btn_vid_cmp", show_video_compare_ ? "Video: ON" : "Face Rig").clicked) {
-        show_video_compare_ = !show_video_compare_;
+    ui.place({box.x + 188.f, y, 60.f, 24.f});
+    if (ui.button("btn_vm_out", "Outline").clicked) {
+        view_mode_ = ViewMode::Outline;
+        show_video_compare_ = true;
     }
-    ui.place({box.x + 312.f, y, 62.f, 24.f});
-    if (ui.button("btn_full_rng", "Full").clicked && !preview_clip_.empty()) {
-        playback_.resetForClip(preview_clip_);
+    ui.place({box.x + 252.f, y, 68.f, 24.f});
+    if (ui.button("btn_vm_tex", "Textured").clicked) {
+        view_mode_ = ViewMode::Textured;
+        show_video_compare_ = false;
+    }
+    ui.place({box.x + 324.f, y, 56.f, 24.f});
+    if (ui.button("btn_vm_vid", "Video").clicked) {
+        view_mode_ = ViewMode::VideoCompare;
+        show_capsules_ = true;
+        show_video_compare_ = true;
     }
     y += 28.f;
 
@@ -612,10 +746,12 @@ void AvatarOneApp::draw(Ui& ui) {
     const float pb_h = 84.f;
     drawPlaybackBar(ui, {right_col.x, right_col.y + 2.f, right_col.w, pb_h});
     PreviewRenderOptions ropts;
+    ropts.view_mode = view_mode_;
     ropts.show_capsules = show_capsules_;
     ropts.show_video_compare = show_video_compare_;
     ropts.show_head_texture = (selected_tab_ == 2 && head_texture_id_.valid());
     ropts.overlay_image_id = overlay_image_id_;
+    ropts.textured_image_id = textured_image_id_;
     ropts.head_texture_id = head_texture_id_;
     drawAvatarPreview3D(
         ui,

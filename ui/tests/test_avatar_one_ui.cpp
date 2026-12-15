@@ -5,6 +5,7 @@
 #include <doctest.h>
 
 #include "avatar_one/editor_controls.h"
+#include "avatar_one/editor_ctl.h"
 #include "avatar_one/job_event.h"
 #include "avatar_one/preview_data.h"
 #include "avatar_one/workflow_runner.h"
@@ -312,4 +313,56 @@ TEST_CASE("Milestone 3: category filter, multi-select, treadmill scroll, contact
     const PreviewFrame mid = pb.sampleFrame(clip);
     CHECK(mid.joints[0][1] == doctest::Approx(1.5f).epsilon(0.05));
     CHECK(pb.treadmill_z > 0.1f);
+}
+
+TEST_CASE("Milestone 3.5: EditorCtl NDJSON file-tail commands, ViewMode parsing, and ctl_state.json writer") {
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const auto ctl_path = tmp_dir / "avatar_one_test_ctl.ndjson";
+    const auto st_path = tmp_dir / "avatar_one_test_ctl_state.json";
+    std::error_code ec;
+    std::filesystem::remove(ctl_path, ec);
+    std::filesystem::remove(st_path, ec);
+
+    EditorCtl ctl(ctl_path.string(), st_path.string());
+    CHECK(ctl.pollCommands().empty());
+
+    {
+        std::ofstream ofs(ctl_path, std::ios::app);
+        ofs << R"({"cmd":"tab","index":4})" << "\n";
+        ofs << R"({"cmd":"view_mode","mode":"textured"})" << "\n";
+        ofs << R"({"cmd":"set","treadmill":true,"walk_speed":1.25,"arm_l_lift":0.5,"cam_yaw":25.0})" << "\n";
+    }
+    const auto cmds1 = ctl.pollCommands();
+    REQUIRE(cmds1.size() == 3);
+    CHECK(cmds1[0].cmd == "tab");
+    CHECK(cmds1[0].tab_index == 4);
+    ViewMode vm = ViewMode::Ragdoll;
+    REQUIRE(parseViewMode(cmds1[1].mode, vm));
+    CHECK(vm == ViewMode::Textured);
+    CHECK(cmds1[2].has_walk_speed);
+    CHECK(cmds1[2].walk_speed == doctest::Approx(1.25f));
+    CHECK(cmds1[2].arm_l_lift == doctest::Approx(0.5f));
+
+    // Polling again with no new bytes returns empty
+    CHECK(ctl.pollCommands().empty());
+
+    // Appending one more command returns only the new command
+    {
+        std::ofstream ofs(ctl_path, std::ios::app);
+        ofs << R"({"cmd":"gesture","name":"nod"})" << "\n";
+    }
+    const auto cmds2 = ctl.pollCommands();
+    REQUIRE(cmds2.size() == 1);
+    CHECK(cmds2[0].cmd == "gesture");
+    CHECK(cmds2[0].name == "nod");
+
+    EditorCtlStateSnapshot snap;
+    snap.tab_index = 4;
+    snap.view_mode = ViewMode::Textured;
+    snap.commands_processed = 4;
+    REQUIRE(ctl.writeState(snap));
+    REQUIRE(std::filesystem::exists(st_path));
+
+    std::filesystem::remove(ctl_path, ec);
+    std::filesystem::remove(st_path, ec);
 }

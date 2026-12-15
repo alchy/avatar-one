@@ -4,6 +4,7 @@
 #pragma once
 
 #include "avatar_one/editor_controls.h"
+#include "avatar_one/editor_ctl.h"
 #include "avatar_one/preview_data.h"
 
 #include <ithaca/view/ui.h>
@@ -11,10 +12,12 @@
 namespace avatar_one::ui {
 
 struct PreviewRenderOptions {
+    ViewMode view_mode = ViewMode::VideoCompare;
     bool show_capsules = true;
     bool show_video_compare = true;
     bool show_head_texture = false;
     ithaca::view::ImageId overlay_image_id{};
+    ithaca::view::ImageId textured_image_id{};
     ithaca::view::ImageId head_texture_id{};
 };
 

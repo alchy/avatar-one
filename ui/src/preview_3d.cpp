@@ -168,11 +168,19 @@ void drawAvatarPreview3D(
     const Box bottom_box{box.x + pad, box.y + body_h + 4.f, box.w - 2.f * pad, box.h - body_h - pad - 4.f};
 
     const bool draw_head_tex = opts.show_head_texture && opts.head_texture_id.valid();
-    const bool draw_overlay_img = !draw_head_tex && opts.show_video_compare && opts.overlay_image_id.valid();
+    const bool draw_textured_full = (opts.view_mode == ViewMode::Textured) && opts.textured_image_id.valid();
+    const bool draw_overlay_img = !draw_head_tex && !draw_textured_full &&
+        (opts.view_mode == ViewMode::VideoCompare || opts.view_mode == ViewMode::Outline) &&
+        opts.overlay_image_id.valid();
+    const bool draw_outline_only = (opts.view_mode == ViewMode::Outline);
 
     Canvas& c = ui.canvas("avatar_preview_3d", box);
     c.rect(box, Ink::Panel, 6.f);
     c.frame(box, Ink::Line, 6.f, 1.f);
+    if (draw_textured_full) {
+        ui.image(opts.textured_image_id, box.inset(pad), ithaca::view::ImageFit::Contain);
+        return;
+    }
     c.frame(body_box, Ink::LineSoft, 4.f, 1.f);
     c.frame(bottom_box, Ink::LineSoft, 4.f, 1.f);
 
@@ -247,7 +255,7 @@ void drawAvatarPreview3D(
         drawFootAnchor(clip->right_foot_index, pf.contact_feet[1]);
 
         // Volumetric 3D body capsules (depth-sorted back-to-front)
-        if (opts.show_capsules && !pf.capsules.empty()) {
+        if (!draw_outline_only && opts.show_capsules && !pf.capsules.empty()) {
             struct DrawCap {
                 Proj3D a;
                 Proj3D b;
@@ -377,7 +385,8 @@ void drawAvatarPreview3D(
         ui.image(opts.head_texture_id, bottom_box.inset(4.f), ithaca::view::ImageFit::Contain);
     } else if (draw_overlay_img) {
         ui.image(opts.overlay_image_id, bottom_box.inset(4.f), ithaca::view::ImageFit::Contain);
-    } else if (opts.show_video_compare && active_pf != nullptr && !active_pf->outline_2d.empty()) {
+    } else if ((opts.view_mode == ViewMode::Outline || opts.view_mode == ViewMode::VideoCompare) &&
+               active_pf != nullptr && !active_pf->outline_2d.empty()) {
         // Pure vector 2D body outline fallback when overlay image is absent
         std::vector<Pt> pts;
         pts.reserve(active_pf->outline_2d.size());

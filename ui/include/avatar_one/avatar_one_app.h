@@ -4,6 +4,7 @@
 #pragma once
 
 #include "avatar_one/editor_controls.h"
+#include "avatar_one/editor_ctl.h"
 #include "avatar_one/preview_data.h"
 #include "avatar_one/workflow_runner.h"
 
@@ -30,6 +31,8 @@ private:
     void reloadOutputsFromDisk();
     void syncOverlayImage();
     void releaseImages();
+    void pollControlApi();
+    void writeControlState();
     void drawClipSelector(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
     void drawTabControls(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
     void drawGestureController(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
@@ -44,9 +47,12 @@ private:
     PlaybackState playback_;
     ExtractedGestureList gestures_;
     HeadFitSummary head_summary_;
+    EditorCtl ctl_;
 
-    int selected_tab_ = 0;  // 0=Workflow, 1=Motion&Body, 2=Train NN, 3=Head&4K, 4=Behavior&Gestures
+    int selected_tab_ = 0;  // 0=Import, 1=Body&Motion, 2=Head&Mimic, 3=TrainNN, 4=3DStudio
     double last_time_ = 0.0;
+    double last_state_write_time_ = -1.0;
+    int ctl_commands_processed_ = 0;
     bool initial_scan_done_ = false;
     bool was_running_ = false;
     std::string active_action_tag_;
@@ -56,10 +62,13 @@ private:
     std::string head_summary_path_ = "data/derived/editor/head_fit_summary.json";
     std::string head_texture_path_ = "data/derived/editor/head_texture.png";
 
+    ViewMode view_mode_ = ViewMode::VideoCompare;
     bool show_capsules_ = true;
     bool show_video_compare_ = true;
     std::string loaded_overlay_path_;
     ithaca::view::ImageId overlay_image_id_{};
+    std::string loaded_textured_path_;
+    ithaca::view::ImageId textured_image_id_{};
     std::string loaded_head_tex_path_;
     ithaca::view::ImageId head_texture_id_{};
 };
