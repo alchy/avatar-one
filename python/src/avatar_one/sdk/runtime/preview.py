@@ -245,8 +245,11 @@ def _render_video_overlays(
                 uv = np.stack([fx * pc[:, 0] / z + cx, fy * pc[:, 1] / z + cy], axis=-1)
                 return uv, pc[:, 2]
 
-            # 1) Skutečný 3D DQS lidský mesh (5061 vrcholů) pokud je dostupný, jinak fallback na kapsle
-            from avatar_one.sdk.fit.body_shape import extract_clean_silhouette
+            # 1) Skutecny 3D DQS lidsky mesh (5061 vrcholu) pokud je dostupny, jinak fallback na kapsle
+            try:
+                from avatar_one.sdk.fit.body_shape import extract_clean_silhouette
+            except ImportError:
+                extract_clean_silhouette = None
 
             clay_img = None
             smooth_shade = None
@@ -269,11 +272,16 @@ def _render_video_overlays(
                     cv2.circle(mask, pa, rad_px, 255, -1, lineType=cv2.LINE_AA)
                     cv2.circle(mask, pb, rad_px, 255, -1, lineType=cv2.LINE_AA)
 
-            # Přesný obrys postavy z videa (ground truth) + výpočet IoU
-            gt_mask, gt_spline = extract_clean_silhouette(src_img, hint_mask=mask)
-            inter = float(np.logical_and(mask > 0, gt_mask > 0).sum())
-            union = float(np.logical_or(mask > 0, gt_mask > 0).sum())
-            iou_pct = (100.0 * inter / union) if union > 50.0 else 0.0
+            # Presny obrys postavy z videa (ground truth) + vypocet IoU
+            if extract_clean_silhouette is not None:
+                gt_mask, gt_spline = extract_clean_silhouette(src_img, hint_mask=mask)
+                inter = float(np.logical_and(mask > 0, gt_mask > 0).sum())
+                union = float(np.logical_or(mask > 0, gt_mask > 0).sum())
+                iou_pct = (100.0 * inter / union) if union > 50.0 else 0.0
+            else:
+                gt_mask = mask
+                gt_spline = np.zeros((0, 2), dtype=np.int32)
+                iou_pct = 0.0
 
             # Průhledný stínovaný 3D mesh přes video + MODRÝ přesný obrys videa + ZELENÝ obrys DQS meshe
             tint = img.copy()

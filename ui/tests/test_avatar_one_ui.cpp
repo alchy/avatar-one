@@ -289,15 +289,22 @@ TEST_CASE("Milestone 3: category filter, multi-select, treadmill scroll, contact
     const std::string pjson = R"({
         "format": "ithaca-preview/1",
         "label": "walk",
+        "solver": "spacetime/1",
+        "mean_iou_pct": 83.4,
+        "mean_kp_err_px": 6.9,
         "fps": 30.0,
         "keypoint_names": ["pelvis", "ankle_l", "ankle_r"],
         "edges": [[0, 1], [0, 2]],
         "frames": [
-            {"frame": 0, "kp": [[0.0, 1.0, 0.0], [0.1, 0.05, 0.0], [-0.1, 0.05, 0.0]], "contact_feet": [1.0, 0.0], "root_vel_xz": [0.0, 1.2]},
-            {"frame": 1, "kp": [[0.0, 1.0, 0.04], [0.1, 0.05, 0.0], [-0.1, 0.10, 0.05]], "contact_feet": [1.0, 0.0], "root_vel_xz": [0.0, 1.2]}
+            {"frame": 0, "kp": [[-0.4, 1.0, 0.0], [0.1, 0.05, 0.0], [-0.1, 0.05, 0.0]], "contact_feet": [1.0, 0.0], "root_vel_xz": [0.0, 1.2]},
+            {"frame": 1, "kp": [[0.4, 1.0, 0.04], [0.1, 0.05, 0.0], [-0.1, 0.10, 0.05]], "contact_feet": [1.0, 0.0], "root_vel_xz": [0.0, 1.2]}
         ]
     })";
     REQUIRE(clip.parseFromJson(pjson));
+    CHECK(clip.solver == "spacetime/1");
+    CHECK(clip.mean_iou_pct == doctest::Approx(83.4f));
+    CHECK(clip.mean_kp_err_px == doctest::Approx(6.9f));
+    CHECK(clip.center_x == doctest::Approx(0.0f));
     CHECK(clip.left_foot_index == 1);
     CHECK(clip.right_foot_index == 2);
     CHECK(clip.frames[0].contact_feet[0] == doctest::Approx(1.0f));

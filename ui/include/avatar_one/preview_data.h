@@ -83,7 +83,12 @@ struct ExtractedGesture {
 
 struct PreviewClip {
     std::string source_name;
+    std::string solver;
     float fps = 30.0f;
+    float mean_iou_pct = 0.0f;
+    float mean_kp_err_px = 0.0f;
+    float center_x = 0.0f;
+    float center_z = 0.0f;
     std::vector<std::string> joint_names;
     std::vector<std::pair<int, int>> edges;
     std::vector<PreviewFrame> frames;
