@@ -373,21 +373,65 @@ def _cmd_fit_body(args) -> int:
                                     ensure_ascii=False, indent=2), encoding="utf-8")
     gest_file.write_text(json.dumps(gestures, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    from avatar_one.sdk.runtime.preview import export_clip_preview
+    # Fit 3D tvaru DQS meshe (`bone` + `girth`) proti Přesnému obrysu z reálného videa
+    bone_opt, girth_opt, shape_metrics = None, None, {}
+    from avatar_one.sdk.runtime.preview import _find_base_rig, _find_video_for_meta, export_clip_preview
+    rig_p = _find_base_rig()
+    v_found = ""
+    if npz_path is not None and npz_path.is_file():
+        meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
+        v_found = _find_video_for_meta(meta_dir, meta_dir.name)
+    if rig_p is not None and v_found and pathlib.Path(v_found).is_file():
+        import cv2
+        from avatar_one.sdk.fit.body_shape import fit_dqs_body_shape
+        from avatar_one.sdk.nn.mesh import Mesh
+
+        emit_event("body.shape", "running", 0.72, "fituji 3D tvar DQS meshe proti přesnému obrysu videa...")
+        cap = cv2.VideoCapture(v_found)
+        frames_bgr = []
+        if cap.isOpened():
+            for fn in clip.frames:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(fn))
+                ok, bgr = cap.read()
+                if ok and bgr is not None:
+                    H0, W0 = bgr.shape[:2]
+                    sc_im = min(1.0, 480.0 / max(W0, 1))
+                    frames_bgr.append(cv2.resize(bgr, (int(round(W0 * sc_im)), int(round(H0 * sc_im))),
+                                                 interpolation=cv2.INTER_AREA) if sc_im < 1.0 else bgr)
+                else:
+                    frames_bgr.append(np.zeros((480, 270, 3), dtype=np.uint8))
+            cap.release()
+        if len(frames_bgr) == clip.T:
+            mesh = Mesh.from_rig(rig_p, coarse=True, device="cpu")
+            bs_res = fit_dqs_body_shape(mesh, clip, cams, frames_bgr, n_views=6, steps=35)
+            bone_opt, girth_opt = bs_res.bone, bs_res.girth
+            bs_dict = {"video": pathlib.Path(v_found).stem, **bs_res.to_dict()}
+            (out_dir / "body_shape.json").write_text(json.dumps(bs_dict, ensure_ascii=False, indent=2), encoding="utf-8")
+            shape_metrics = {
+                "iou_before": round(bs_res.iou_before, 4),
+                "iou_after": round(bs_res.iou_after, 4),
+                "outline_err_before_px": round(bs_res.outline_err_before_px, 2),
+                "outline_err_after_px": round(bs_res.outline_err_after_px, 2),
+            }
+
     prev_path = REPO / "data" / "derived" / "editor" / "preview_frames.json"
     export_clip_preview(tpl, clip, prev_path, gestures=gestures["gestures"],
                         label=npz_path.stem if npz_path else "body_demo",
-                        arrays_npz=npz_path)
+                        arrays_npz=npz_path, bone_shape=bone_opt, girth_shape=girth_opt)
 
+    shape_txt = (f" | DQS IoU {shape_metrics['iou_before']*100:.1f}% -> {shape_metrics['iou_after']*100:.1f}% "
+                 f"(outline {shape_metrics['outline_err_before_px']:.1f} -> {shape_metrics['outline_err_after_px']:.1f} px)"
+                 if shape_metrics else "")
     emit_event(
         "body.done", "ok", 1.0,
-        f"nalezeno {len(gestures['gestures'])} gest, uloženo do {out_dir.name}",
+        f"nalezeno {len(gestures['gestures'])} gest{shape_txt}",
         {
             "proportions_file": str(prop_file),
             "gestures_file": str(gest_file),
             "preview_file": str(prev_path),
             "gesture_count": len(gestures["gestures"]),
             "proportions": {k: round(float(v), 4) for k, v in proportions.items()},
+            **shape_metrics,
         },
     )
     return 0
