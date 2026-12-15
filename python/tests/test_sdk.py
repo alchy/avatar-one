@@ -149,8 +149,11 @@ def test_pipeline_and_brain_events():
     assert seen == ["s1", "s2:42"]
     assert out["fit.motion"].verdict == "ok" and out["fit.head"].verdict == "ok"
 
-    intent = AvatarIntent(kind="speak", text="Ahoj", mood={"smile": 0.5})
-    d = intent.to_dict()
-    assert d["schema"] == "ithaca-avatar-intent/1" and d["mood"]["smile"] == 0.5
-    perc = AvatarPerception(speaking=True)
-    assert perc.speaking is True
+    intent = AvatarIntent(turn_id=1, phase="speaking", spoken_text="Ahoj", stance="confident",
+                          polarity="yes", gesture_hint="nod", gaze_hint="user", mood={"smile": 0.5})
+    line = intent.to_ndjson()
+    intent2 = AvatarIntent.from_ndjson(line)
+    assert intent2.to_dict()["format"] == "ithaca-avatar-intent/1"
+    assert intent2.gesture_hint == "nod" and intent2.mood["smile"] == 0.5
+    perc = AvatarPerception(playback_event="speaking_started", turn_id=1, speaking=True)
+    assert perc.to_dict()["format"] == "ithaca-avatar-perception/1" and perc.speaking is True
