@@ -170,3 +170,31 @@ def test_head_helper_matches_head_deform_basis():
     assert torch.isfinite(ld["total"])
     sc, h_real = estimate_head_scale_from_iod(0.0618)
     assert 0.95 < sc < 0.97 and 1.75 < h_real < 1.79
+
+
+def test_train_on_clips_saves_checkpoint_and_callbacks(tmp_path):
+    from avatar_one.sdk.nn import load_checkpoint, train_on_clips
+
+    T = 10
+    kp2d = np.full((T, 25, 2), [960.0, 540.0], dtype=np.float32)
+    kp2d[:, :, 1] += np.linspace(-150, 150, 25)[None, :]
+    arr_p = tmp_path / "seg.arrays.npz"
+    np.savez_compressed(
+        arr_p, frame=np.arange(T), q_fit=np.zeros((T, 40), np.float32),
+        root_pos_fit=np.zeros((T, 3), np.float32), root_rot_fit=np.zeros((T, 3), np.float32),
+        contact_pts=np.ones((T, 4), np.uint8), contact_feet=np.ones((T, 2), np.uint8),
+        kp2d_det=kp2d, kp2d_det_score=np.ones((T, 25), np.float32),
+        cam_fx=np.full(T, 1200.0, np.float32), cam_cx=np.full(T, 960.0, np.float32), cam_cy=np.full(T, 540.0, np.float32),
+    )
+    ckpt_p = tmp_path / "m2_test.pt"
+    seen = []
+    res = train_on_clips(
+        [arr_p], steps=4, lr=1e-3, ckpt_out=ckpt_p, threads=1,
+        on_step=lambda st, tot, m: seen.append((st, tot, m["total"])),
+    )
+    assert len(seen) == 4 and seen[-1][0] == 4
+    assert res["loss_end"] < res["loss_start"]
+    assert ckpt_p.exists()
+    ck = torch.load(ckpt_p, weights_only=False, map_location="cpu")
+    m_loaded = load_checkpoint(ck, "cpu")
+    assert m_loaded is not None

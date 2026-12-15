@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import math
+import os
+import pathlib
+from typing import Callable
 
 import numpy as np
 import torch
@@ -83,3 +86,127 @@ def train_step_teacher(
             torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
         optimizer.step()
     return {k: float(v.detach().cpu()) for k, v in loss_dict.items()}
+
+
+def _load_clip_sample(item, kin: Kin, is_cnn: bool, device="cpu") -> tuple[dict[str, torch.Tensor], MotionClip]:
+    """Převod jedné položky `clips` (cesta na `.arrays.npz`, dict nebo `(MotionClip, kp2d, score, cam)`) na vstupy + MotionClip."""
+    if isinstance(item, (str, os.PathLike)):
+        p = pathlib.Path(item)
+        z = np.load(p, allow_pickle=False)
+        q_fit = z["q_fit"] if "q_fit" in z.files else z["q_track"]
+        T = len(q_fit)
+        fr = z["frame"] if "frame" in z.files else np.arange(T, dtype=np.int32)
+        rp = z["root_pos_fit"] if "root_pos_fit" in z.files else np.zeros((T, 3), np.float32)
+        rr = z["root_rot_fit"] if "root_rot_fit" in z.files else np.zeros((T, 3), np.float32)
+        c_pts = z["contact_pts"] if "contact_pts" in z.files else None
+        c_feet = z["contact_feet"] if "contact_feet" in z.files else None
+        mc = MotionClip(
+            frames=fr, fps=float(z["fps"]) if "fps" in z.files else 30.0,
+            q=q_fit, root_pos=rp, root_rot=rr,
+            contact_pts=c_pts, contact_feet=c_feet, solver="spacetime/1",
+        )
+        kp2d = z["kp2d_det"][..., :2] if "kp2d_det" in z.files else z["kp2d"][..., :2]
+        sc = z["kp2d_det_score"] if "kp2d_det_score" in z.files else np.isfinite(kp2d).all(-1).astype(np.float32)
+        f_t = z["cam_fx"] if "cam_fx" in z.files else np.full(T, 1200.0, np.float32)
+        cx_t = z["cam_cx"] if "cam_cx" in z.files else np.full(T, 960.0, np.float32)
+        cy_t = z["cam_cy"] if "cam_cy" in z.files else np.full(T, 540.0, np.float32)
+        inp = prepare_clip_inputs(kp2d, sc, f_t, cx_t, cy_t, kin, is_cnn=is_cnn, device=device)
+        return inp, mc
+
+    if isinstance(item, dict):
+        mc = item["clip"]
+        T = len(mc.q)
+        kp2d = item["kp2d"]
+        sc = item.get("score", np.isfinite(kp2d).all(-1).astype(np.float32))
+        f_t = item.get("f_t", np.full(T, 1200.0, np.float32))
+        cx_t = item.get("cx_t", np.full(T, 960.0, np.float32))
+        cy_t = item.get("cy_t", np.full(T, 540.0, np.float32))
+        inp = prepare_clip_inputs(kp2d, sc, f_t, cx_t, cy_t, kin, is_cnn=is_cnn, device=device)
+        return inp, mc
+
+    mc, kp2d, sc, cam = item
+    f_t, cx_t, cy_t = cam
+    inp = prepare_clip_inputs(kp2d, sc, f_t, cx_t, cy_t, kin, is_cnn=is_cnn, device=device)
+    return inp, mc
+
+
+def train_on_clips(
+    clips: list,
+    steps: int = 50,
+    lr: float = 1e-4,
+    ckpt_in: str | os.PathLike | None = None,
+    ckpt_out: str | os.PathLike | None = None,
+    on_step: Callable[[int, int, dict[str, float]], None] | None = None,
+    kin: Kin | None = None,
+    w_q: float = 1.0,
+    w_contact: float = 0.2,
+    threads: int = 2,
+    seed: int = 0,
+    device: str = "cpu",
+) -> dict:
+    """Čisté doučení FitNet nad seznamem klipů (`.arrays.npz`, dict nebo `(MotionClip, kp2d, score, cam)`).
+
+    Volatelné přímo z CLI akce `train-nn` v `avatar-one-gui`. Vrací souhrn `{steps, loss_start, loss_end,
+    ckpt_out, history}` a po každém kroku volá `on_step(step, steps, metrics)` pro živý průběh v UI.
+    """
+    if not clips:
+        raise ValueError("train_on_clips vyžaduje alespoň jeden klip")
+    torch.set_num_threads(max(1, min(int(threads), 7)))
+    torch.manual_seed(int(seed))
+    kin = kin or Kin(device=device)
+
+    if ckpt_in is not None and pathlib.Path(ckpt_in).exists():
+        ck_meta = torch.load(ckpt_in, weights_only=False, map_location=device)
+        model = FN.load_checkpoint(ck_meta, device=device)
+        variant = str(ck_meta.get("variant", "gru-vec"))
+    else:
+        variant = f"{FN.DEFAULT['core']}-{FN.DEFAULT['img']}"
+        model = FN.build_model(FN.DEFAULT["core"], FN.DEFAULT["img"]).to(device)
+        ck_meta = {"variant": variant}
+
+    is_cnn = variant.endswith("cnn")
+    samples = [_load_clip_sample(c, kin, is_cnn=is_cnn, device=device) for c in clips]
+    opt = torch.optim.Adam(model.parameters(), lr=float(lr))
+    rng = np.random.default_rng(int(seed))
+
+    history: list[dict[str, float]] = []
+    for step in range(1, int(steps) + 1):
+        scale = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (step - 1) / max(1, int(steps) - 1)))
+        for pg in opt.param_groups:
+            pg["lr"] = float(lr) * scale
+        inp, mc = samples[int(rng.integers(len(samples)))]
+        metrics = train_step_teacher(model, opt, inp, mc, kin, w_q=w_q, w_contact=w_contact)
+        metrics["step"] = float(step)
+        history.append(metrics)
+        if on_step is not None:
+            on_step(step, int(steps), metrics)
+
+    out_path = None
+    if ckpt_out is not None:
+        p_out = pathlib.Path(ckpt_out)
+        p_out.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            **ck_meta,
+            "variant": variant,
+            "state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+            "m2": {
+                "steps": int(steps),
+                "lr": float(lr),
+                "n_clips": len(samples),
+                "loss_start": history[0]["total"],
+                "loss_end": history[-1]["total"],
+            },
+        }
+        tmp = p_out.with_suffix(p_out.suffix + ".tmp")
+        torch.save(payload, tmp)
+        os.replace(tmp, p_out)
+        out_path = str(p_out)
+
+    return {
+        "steps": int(steps),
+        "n_clips": len(samples),
+        "loss_start": history[0]["total"],
+        "loss_end": history[-1]["total"],
+        "ckpt_out": out_path,
+        "history": history,
+    }
