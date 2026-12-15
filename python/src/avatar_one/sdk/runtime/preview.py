@@ -83,20 +83,26 @@ def _render_video_overlays(
     kp2d_det: np.ndarray | None,
     kp2d_score: np.ndarray | None,
     overlay_dir: pathlib.Path,
+    textured_dir: pathlib.Path | None = None,
     max_width: int = 640,
-) -> tuple[list[str], list[list[list[float]]]]:
-    """Vyrenderuje srovnávací snímky reálného videa s 2D konturou (outline) 3D těla, kostrou a detekcemi."""
+) -> tuple[list[str], list[str], list[list[list[float]]]]:
+    """Vyrenderuje srovnávací snímky videa (outline + kostra) a 3D model s texturou z videa."""
     import cv2
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
-        return [], [[] for _ in range(clip.T)]
+        return [], [], [[] for _ in range(clip.T)]
 
     overlay_dir.mkdir(parents=True, exist_ok=True)
     for old in overlay_dir.glob("f_*.jpg"):
         old.unlink(missing_ok=True)
+    if textured_dir is not None:
+        textured_dir.mkdir(parents=True, exist_ok=True)
+        for old in textured_dir.glob("t_*.jpg"):
+            old.unlink(missing_ok=True)
 
     overlay_paths: list[str] = []
+    textured_paths: list[str] = []
     outlines_2d: list[list[list[float]]] = []
     try:
         for t in range(clip.T):
@@ -105,13 +111,15 @@ def _render_video_overlays(
             ok, bgr = cap.read()
             if not ok or bgr is None:
                 overlay_paths.append("")
+                textured_paths.append("")
                 outlines_2d.append([])
                 continue
 
             H0, W0 = bgr.shape[:2]
             scale = min(1.0, float(max_width) / max(W0, 1))
             W, H = max(1, int(round(W0 * scale))), max(1, int(round(H0 * scale)))
-            img = cv2.resize(bgr, (W, H), interpolation=cv2.INTER_AREA) if scale < 1.0 else bgr.copy()
+            src_img = cv2.resize(bgr, (W, H), interpolation=cv2.INTER_AREA) if scale < 1.0 else bgr.copy()
+            img = src_img.copy()
 
             if R_cw_seq is not None and t_cw_seq is not None:
                 R_cw = R_cw_seq[t]
@@ -188,9 +196,35 @@ def _render_video_overlays(
             out_jpg = overlay_dir / f"f_{t:04d}.jpg"
             cv2.imwrite(str(out_jpg), img, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
             overlay_paths.append(str(out_jpg.resolve()))
+
+            # 4) 3D model s texturou na čistém studiovém 3D pozadí (textura z videa + 3D reliéfní stínování + podlahová mřížka)
+            if textured_dir is not None:
+                studio = np.full((H, W, 3), (26, 30, 38), dtype=np.uint8)
+                # Studiová podlahová mřížka v dolní části
+                gy0 = int(H * 0.80)
+                for gy in range(gy0, H, 18):
+                    cv2.line(studio, (0, gy), (W, gy), (44, 52, 66), 1, cv2.LINE_AA)
+                for gx in range(0, W, 36):
+                    cv2.line(studio, (gx, gy0), (gx, H), (44, 52, 66), 1, cv2.LINE_AA)
+                # 3D stínování podle vzdálenosti od okraje siluety (distance transform -> hladký 3D objem!)
+                dist = cv2.distanceTransform((mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
+                dmax = max(float(dist.max()), 1.0)
+                shade = np.clip(0.55 + 0.55 * np.sqrt(dist / dmax), 0.45, 1.12)[..., None]
+                tex_fg = np.clip(src_img.astype(np.float32) * shade, 0, 255).astype(np.uint8)
+                alpha = cv2.GaussianBlur((mask > 0).astype(np.float32), (5, 5), 0)[..., None]
+                studio = np.clip(studio.astype(np.float32) * (1.0 - alpha) + tex_fg.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
+                cv2.drawContours(studio, contours, -1, (190, 210, 235), 1, lineType=cv2.LINE_AA)
+                cv2.rectangle(studio, (0, 0), (W, 28), (18, 22, 30), -1)
+                cv2.putText(studio, f"3D Textured Model | frame {f_num} ({clip.solver})", (10, 19),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.50, (235, 245, 255), 1, cv2.LINE_AA)
+                out_tex = textured_dir / f"t_{t:04d}.jpg"
+                cv2.imwrite(str(out_tex), studio, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
+                textured_paths.append(str(out_tex.resolve()))
+            else:
+                textured_paths.append("")
     finally:
         cap.release()
-    return overlay_paths, outlines_2d
+    return overlay_paths, textured_paths, outlines_2d
 
 
 def export_clip_preview(
@@ -219,8 +253,9 @@ def export_clip_preview(
     Bw_world = O_c + np.einsum("tcij,cj->tci", R_c, km.cap_b * clip.height)
     R_cap = km.cap_r * clip.height  # (n_cap,)
 
-    # 2) Volitelný render srovnání s reálným videem + kontura (outline)
+    # 2) Volitelný render srovnání s reálným videem + kontura (outline) + 3D model s texturou
     overlay_paths: list[str] = []
+    textured_paths: list[str] = []
     outlines_2d: list[list[list[float]]] = [[] for _ in range(T)]
     vp_resolved = pathlib.Path(video_path) if video_path else None
     if vp_resolved is None and arrays_npz is not None and arrays_npz.is_file():
@@ -244,7 +279,8 @@ def export_clip_preview(
                     t_hc = np.asarray(d["head_pos_cam"], float)
                     t_cw_seq = t_hc - np.einsum("tij,tj->ti", R_cw_seq, t_hw)
                 overlay_dir = pathlib.Path(out_path).parent / "overlay_frames"
-                overlay_paths, outlines_2d = _render_video_overlays(
+                textured_dir = pathlib.Path(out_path).parent / "textured_frames"
+                overlay_paths, textured_paths, outlines_2d = _render_video_overlays(
                     video_path=vp_resolved,
                     clip=clip,
                     Aw_world=Aw_world,
@@ -261,6 +297,7 @@ def export_clip_preview(
                     kp2d_det=np.asarray(d["kp2d_det"], float) if "kp2d_det" in files else None,
                     kp2d_score=np.asarray(d["kp2d_det_score"], float) if "kp2d_det_score" in files else None,
                     overlay_dir=overlay_dir,
+                    textured_dir=textured_dir,
                 )
 
     # 3) Vycentrování pro 3D náhled (počáteční XZ -> 0, podlaha Y -> 0)
@@ -319,6 +356,8 @@ def export_clip_preview(
         }
         if t < len(overlay_paths) and overlay_paths[t]:
             frame_obj["overlay_image"] = overlay_paths[t]
+        if t < len(textured_paths) and textured_paths[t]:
+            frame_obj["textured_image"] = textured_paths[t]
         if t < len(outlines_2d) and outlines_2d[t]:
             frame_obj["outline_2d"] = outlines_2d[t]
         frames_out.append(frame_obj)
@@ -330,6 +369,7 @@ def export_clip_preview(
         "fps": float(clip.fps),
         "n_frames": int(T),
         "has_video_overlay": bool(any(overlay_paths)),
+        "has_textured_preview": bool(any(textured_paths)),
         "video_path": str(vp_resolved.resolve()) if (vp_resolved and vp_resolved.is_file()) else "",
         "keypoint_names": kp_names,
         "edges": edges,

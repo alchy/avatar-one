@@ -727,6 +727,16 @@ def _cmd_runtime_demo(args) -> int:
     return 0
 
 
+def _cmd_demo_tour(args) -> int:
+    from avatar_one.sdk.workflow.editor_api import EditorController
+
+    ctl = EditorController()
+    emit_event("demo.init", "running", 0.05, f"spouštím živou demonstraci editoru (pause={args.pause}s)")
+    steps = ctl.run_demo_tour(pause_s=float(args.pause))
+    emit_event("demo.done", "ok", 1.0, f"demonstrace dokončena ({len(steps)} kroků)", {"steps": len(steps)})
+    return 0
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=f"avatar-one SDK workflow CLI (v{VERSION})")
     ap.add_argument("--version", action="store_true", help="Vypíše verzi SDK")
@@ -788,6 +798,9 @@ def main() -> None:
     p_rt.add_argument("--frames", type=int, default=45)
     p_rt.add_argument("--fps", type=float, default=30.0)
 
+    p_dt = sub.add_parser("demo-tour", help="Živá automatická demonstrace běžícího avatar-one-gui přes Control API")
+    p_dt.add_argument("--pause", type=float, default=1.8, help="Pauza mezi kroky demonstrace (s)")
+
     args = ap.parse_args()
     if args.version:
         print(f"avatar-one sdk {VERSION}")
@@ -803,6 +816,7 @@ def main() -> None:
         "fit-head": _cmd_fit_head,
         "run-behavior": _cmd_run_behavior,
         "runtime-demo": _cmd_runtime_demo,
+        "demo-tour": _cmd_demo_tour,
     }
     if args.cmd in dispatch:
         raise SystemExit(dispatch[args.cmd](args))
