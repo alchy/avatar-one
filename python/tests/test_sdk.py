@@ -12,8 +12,9 @@ from avatar_one.sdk.core import (
     Camera, HeadBank, HeadPoseTrack, MotionClip, Pose,
     center_of_mass, keypoint_positions, load_a4_warm_start, load_template,
 )
+from avatar_one.sdk.events import AvatarIntent, AvatarPerception
 from avatar_one.sdk.fit import spacetime as st
-from avatar_one.sdk.workflow import Review, emit_event
+from avatar_one.sdk.workflow import Pipeline, Review, Stage, emit_event
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 TPL = load_template(REPO / "templates" / "species" / "human-ragdoll.json")
@@ -130,3 +131,26 @@ def test_spacetime_converges_standalone():
     res = st.solve_spacetime(TPL, rp_init, rr_init, q_init, kp_list, [cam] * T, 1.70, fps=30.0,
                              cfg=st.SpaceTimeConfig(max_iters=12, use_viterbi=False))
     assert res["cost_final"] < res["cost_init"] * 0.25
+
+
+def test_pipeline_and_brain_events():
+    seen = []
+
+    def s1(ctx):
+        seen.append("s1")
+        ctx["x"] = 42
+        return Review("ok", metrics={"kp_pct": 0.8})
+
+    def s2(ctx):
+        seen.append(f"s2:{ctx['x']}")
+        return Review("ok")
+
+    out = Pipeline([Stage("fit.motion", "Motion", s1), Stage("fit.head", "Head", s2)]).run({})
+    assert seen == ["s1", "s2:42"]
+    assert out["fit.motion"].verdict == "ok" and out["fit.head"].verdict == "ok"
+
+    intent = AvatarIntent(kind="speak", text="Ahoj", mood={"smile": 0.5})
+    d = intent.to_dict()
+    assert d["schema"] == "ithaca-avatar-intent/1" and d["mood"]["smile"] == 0.5
+    perc = AvatarPerception(speaking=True)
+    assert perc.speaking is True
