@@ -33,9 +33,14 @@ struct FaceGestureState {
     float gesture_time_s = 0.0f;
     float gesture_duration_s = 1.4f;
 
-    // Preview camera orbit
+    // Preview camera orbit & 3D studio controls
     float cam_yaw_deg = 12.0f;
     float cam_pitch_deg = -6.0f;
+    float walk_speed = 1.0f;      // [0.0, 2.5] treadmill & playback speed multiplier
+    float arm_l_lift = 0.0f;      // [-0.5, 1.0] live left arm raise offset (m)
+    float arm_r_lift = 0.0f;      // [-0.5, 1.0] live right arm raise offset (m)
+    float arm_spread = 0.0f;      // [-0.4, 0.8] live arm lateral spread offset (m)
+    bool treadmill_mode = true;   // infinite scrolling floor grid + foot contact anchors
 
     // Selected scenario & clip paths (relative to repo root or absolute)
     std::string behavior_path = "examples/behaviors/studio_welcome.json";

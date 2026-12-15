@@ -1,5 +1,5 @@
 // @component avatar-one-ui-core
-// @purpose   Real clip catalog, 3D motion preview frames (25 joints + face), extracted gestures, and head fit summary.
+// @purpose   Real clip catalog (categorized + multi-select), 3D motion preview (25 joints + capsules + treadmill + contacts + blending).
 // @depends   io, core
 #pragma once
 
@@ -13,22 +13,32 @@ namespace avatar_one::ui {
 struct ClipEntry {
     std::string id;
     std::string name;
+    std::string category = "body_motion";  // body_motion | face_head | gesture
     std::string arrays_path;
     std::string video_path;
     std::string meta_dir;
     int frames = 0;
     float fps = 30.0f;
+    float quality_score = 0.0f;
+    float locomotion_m = 0.0f;
+    float head_yaw_span_deg = 0.0f;
+    bool checked = false;
 };
 
 struct ClipCatalog {
     std::vector<ClipEntry> clips;
     int selected_index = -1;
+    std::string category_filter = "all";  // all | body_motion | face_head | gesture
 
     bool parseScanClipsJson(const std::string& json_text);
     bool loadFromFile(const std::string& path);
     const ClipEntry* selected() const;
     void selectNext();
     void selectPrev();
+    std::vector<int> filteredIndices() const;
+    std::vector<std::string> checkedArraysPaths() const;
+    void toggleChecked(int idx);
+    void checkAllFiltered(bool value);
 };
 
 struct PreviewFaceFrame {
@@ -51,10 +61,12 @@ struct Capsule3D {
 
 struct PreviewFrame {
     float t_s = 0.0f;
-    std::vector<std::array<float, 3>> joints;  // meters, +Y up, +Z forward
-    std::vector<Capsule3D> capsules;           // volumetric 3D body capsules
-    std::string overlay_image;                 // path to real video frame with 3D outline overlay
+    std::vector<std::array<float, 3>> joints;      // meters, +Y up, +Z forward
+    std::vector<Capsule3D> capsules;               // volumetric 3D body capsules
+    std::string overlay_image;                     // real video frame with 3D outline overlay
     std::vector<std::array<float, 2>> outline_2d;  // normalized [0..1] 2D silhouette points
+    std::array<float, 2> contact_feet{0.0f, 0.0f}; // [L, R] stance contact [0..1]
+    std::array<float, 2> root_vel_xz{0.0f, 0.0f};  // [vx, vz] m/s for infinite treadmill
     PreviewFaceFrame face;
 };
 
@@ -76,6 +88,12 @@ struct PreviewClip {
     std::vector<PreviewFrame> frames;
     std::vector<ExtractedGesture> gestures;
     int head_joint_index = -1;
+    int left_foot_index = -1;
+    int right_foot_index = -1;
+    int left_elbow_index = -1;
+    int right_elbow_index = -1;
+    int left_wrist_index = -1;
+    int right_wrist_index = -1;
 
     bool empty() const { return frames.empty(); }
     int frameCount() const { return static_cast<int>(frames.size()); }
@@ -92,10 +110,22 @@ struct PlaybackState {
     int range_start = 0;
     int range_end = -1;  // -1 means full clip
 
+    // Infinite treadmill offset (meters) driven by root_vel_xz * walk_speed
+    float treadmill_x = 0.0f;
+    float treadmill_z = 0.0f;
+
+    // Smooth 0.45 s smoothstep motion blending across clip transitions
+    bool blending = false;
+    float blend_time_s = 0.0f;
+    float blend_duration_s = 0.45f;
+    PreviewFrame blend_from_frame;
+
     void resetForClip(const PreviewClip& clip);
+    void startTransitionFrom(const PreviewFrame& prev_frame, const PreviewClip& new_clip, float duration_s = 0.45f);
     void playRange(int start_frame, int end_frame, const PreviewClip& clip);
     void setFrame(int idx, const PreviewClip& clip);
-    void tick(float dt_s, const PreviewClip& clip);
+    void tick(float dt_s, const PreviewClip& clip, float walk_speed = 1.0f);
+    PreviewFrame sampleFrame(const PreviewClip& clip) const;
 };
 
 struct ExtractedGestureList {

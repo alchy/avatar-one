@@ -49,20 +49,36 @@ Pt project3D(Vec3 p, float yaw_rad, float pitch_rad, float cx, float cy, float s
     return project3DEx(p, yaw_rad, pitch_rad, cx, cy, scale).pt;
 }
 
-void drawFloorGrid(Canvas& c, float yaw_rad, float pitch_rad, float cx, float cy, float scale, float floor_y) {
+void drawFloorGrid(
+    Canvas& c,
+    float yaw_rad,
+    float pitch_rad,
+    float cx,
+    float cy,
+    float scale,
+    float floor_y,
+    float scroll_x = 0.0f,
+    float scroll_z = 0.0f) {
     constexpr int kHalf = 3;
     constexpr float kStep = 0.40f;
+    const float ext = static_cast<float>(kHalf) * kStep;
+    const float ox = std::fmod(scroll_x, kStep);
+    const float oz = std::fmod(scroll_z, kStep);
     for (int i = -kHalf; i <= kHalf; ++i) {
-        const float u = static_cast<float>(i) * kStep;
-        const float ext = static_cast<float>(kHalf) * kStep;
-        c.line(
-            project3D({u, floor_y, -ext}, yaw_rad, pitch_rad, cx, cy, scale),
-            project3D({u, floor_y, ext}, yaw_rad, pitch_rad, cx, cy, scale),
-            Ink::LineSoft, 1.0f);
-        c.line(
-            project3D({-ext, floor_y, u}, yaw_rad, pitch_rad, cx, cy, scale),
-            project3D({ext, floor_y, u}, yaw_rad, pitch_rad, cx, cy, scale),
-            Ink::LineSoft, 1.0f);
+        const float ux = static_cast<float>(i) * kStep - ox;
+        if (ux >= -ext && ux <= ext) {
+            c.line(
+                project3D({ux, floor_y, -ext}, yaw_rad, pitch_rad, cx, cy, scale),
+                project3D({ux, floor_y, ext}, yaw_rad, pitch_rad, cx, cy, scale),
+                Ink::LineSoft, 1.0f);
+        }
+        const float uz = static_cast<float>(i) * kStep - oz;
+        if (uz >= -ext && uz <= ext) {
+            c.line(
+                project3D({-ext, floor_y, uz}, yaw_rad, pitch_rad, cx, cy, scale),
+                project3D({ext, floor_y, uz}, yaw_rad, pitch_rad, cx, cy, scale),
+                Ink::LineSoft, 1.0f);
+        }
     }
 }
 
@@ -174,12 +190,23 @@ void drawAvatarPreview3D(
     float face_gpitch = state.gaze_pitch;
 
     const bool has_real_clip = (clip != nullptr && !clip->empty());
+    PreviewFrame sampled_frame;
     const PreviewFrame* active_pf = nullptr;
     if (has_real_clip) {
-        const int fidx = playback != nullptr
-            ? std::clamp(playback->frame_index, 0, clip->frameCount() - 1)
-            : 0;
-        const PreviewFrame& pf = clip->frames[static_cast<size_t>(fidx)];
+        sampled_frame = playback != nullptr ? playback->sampleFrame(*clip) : clip->frames[0];
+        // Apply interactive studio arm offsets (arm_l_lift, arm_r_lift, arm_spread)
+        auto applyArmOffset = [&](int idx, float dy, float dx_sign) {
+            if (idx >= 0 && idx < static_cast<int>(sampled_frame.joints.size())) {
+                sampled_frame.joints[static_cast<size_t>(idx)][1] += dy;
+                sampled_frame.joints[static_cast<size_t>(idx)][0] += dx_sign * state.arm_spread * 0.35f;
+            }
+        };
+        applyArmOffset(clip->left_elbow_index, state.arm_l_lift * 0.20f, 0.5f);
+        applyArmOffset(clip->left_wrist_index, state.arm_l_lift * 0.42f, 1.0f);
+        applyArmOffset(clip->right_elbow_index, state.arm_r_lift * 0.20f, -0.5f);
+        applyArmOffset(clip->right_wrist_index, state.arm_r_lift * 0.42f, -1.0f);
+
+        const PreviewFrame& pf = sampled_frame;
         active_pf = &pf;
 
         // Center horizontally on root (joint 0) and compute vertical bounds so character always fits cleanly
@@ -196,15 +223,28 @@ void drawAvatarPreview3D(
         const float mid_y = (min_y < max_y) ? 0.5f * (min_y + max_y) : 0.9f;
         const float floor_rel_y = (min_y < max_y ? min_y : 0.0f) - mid_y;
 
-        drawFloorGrid(c, cam_yaw, cam_pitch, bcx, bcy, bscale, floor_rel_y);
+        const float sx = (state.treadmill_mode && playback != nullptr) ? playback->treadmill_x : 0.0f;
+        const float sz = (state.treadmill_mode && playback != nullptr) ? playback->treadmill_z : 0.0f;
+        drawFloorGrid(c, cam_yaw, cam_pitch, bcx, bcy, bscale, floor_rel_y, sx, sz);
 
-        // Ground shadow disc under root
+        // Ground shadow disc under root + green foot contact anchor rings (no foot skating check!)
         const Pt shadow_pt = project3D({0.f, floor_rel_y, 0.f}, cam_yaw, cam_pitch, bcx, bcy, bscale);
         c.disc(shadow_pt, 12.0f, Ink::Trough);
 
         auto toLocal = [&](const std::array<float, 3>& pt) -> Vec3 {
             return {pt[0] - root.x, pt[1] - mid_y, pt[2] - root.z};
         };
+
+        auto drawFootAnchor = [&](int foot_idx, float contact) {
+            if (contact > 0.5f && foot_idx >= 0 && foot_idx < static_cast<int>(pf.joints.size())) {
+                const Vec3 fl = toLocal(pf.joints[static_cast<size_t>(foot_idx)]);
+                const Pt fp = project3D({fl.x, floor_rel_y, fl.z}, cam_yaw, cam_pitch, bcx, bcy, bscale);
+                c.circle(fp, 9.0f, Ink::Sage, 2.2f);
+                c.disc(fp, 3.5f, Ink::Sage);
+            }
+        };
+        drawFootAnchor(clip->left_foot_index, pf.contact_feet[0]);
+        drawFootAnchor(clip->right_foot_index, pf.contact_feet[1]);
 
         // Volumetric 3D body capsules (depth-sorted back-to-front)
         if (opts.show_capsules && !pf.capsules.empty()) {

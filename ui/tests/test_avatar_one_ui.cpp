@@ -264,3 +264,52 @@ TEST_CASE("WorkflowRunner live scan-clips and export-preview produce parseable i
         CHECK(clip.frames[0].joints.size() >= 15);
     }
 }
+
+TEST_CASE("Milestone 3: category filter, multi-select, treadmill scroll, contact_feet, and 0.45s smoothstep motion blending") {
+    ClipCatalog cat;
+    const std::string j = R"({
+        "format": "ithaca-clips/1",
+        "clips": [
+            {"id": "c1", "video": "001-walk", "category": "body_motion", "arrays_path": "/tmp/walk.npz", "frames": 60},
+            {"id": "c2", "video": "011-head", "category": "face_head", "arrays_path": "/tmp/head.npz", "frames": 90},
+            {"id": "c3", "video": "101-gest", "category": "gesture", "arrays_path": "/tmp/gest.npz", "frames": 45}
+        ]
+    })";
+    REQUIRE(cat.parseScanClipsJson(j));
+    cat.category_filter = "face_head";
+    REQUIRE(cat.filteredIndices().size() == 1);
+    CHECK(cat.filteredIndices()[0] == 1);
+    cat.checkAllFiltered(true);
+    const auto checked = cat.checkedArraysPaths();
+    REQUIRE(checked.size() == 1);
+    CHECK(checked[0] == "/tmp/head.npz");
+
+    PreviewClip clip;
+    const std::string pjson = R"({
+        "format": "ithaca-preview/1",
+        "label": "walk",
+        "fps": 30.0,
+        "keypoint_names": ["pelvis", "ankle_l", "ankle_r"],
+        "edges": [[0, 1], [0, 2]],
+        "frames": [
+            {"frame": 0, "kp": [[0.0, 1.0, 0.0], [0.1, 0.05, 0.0], [-0.1, 0.05, 0.0]], "contact_feet": [1.0, 0.0], "root_vel_xz": [0.0, 1.2]},
+            {"frame": 1, "kp": [[0.0, 1.0, 0.04], [0.1, 0.05, 0.0], [-0.1, 0.10, 0.05]], "contact_feet": [1.0, 0.0], "root_vel_xz": [0.0, 1.2]}
+        ]
+    })";
+    REQUIRE(clip.parseFromJson(pjson));
+    CHECK(clip.left_foot_index == 1);
+    CHECK(clip.right_foot_index == 2);
+    CHECK(clip.frames[0].contact_feet[0] == doctest::Approx(1.0f));
+    CHECK(clip.frames[0].root_vel_xz[1] == doctest::Approx(1.2f));
+
+    PreviewFrame prev;
+    prev.joints = {{0.0f, 2.0f, 0.0f}, {0.1f, 0.05f, 0.0f}, {-0.1f, 0.05f, 0.0f}};
+    PlaybackState pb;
+    pb.startTransitionFrom(prev, clip, 0.45f);
+    CHECK(pb.blending);
+    // Advance half of 0.45s in clamped 0.075s steps (3 * 0.075 = 0.225s -> u=0.5 -> smoothstep=0.5)
+    for (int i = 0; i < 3; ++i) pb.tick(0.075f, clip, 1.0f);
+    const PreviewFrame mid = pb.sampleFrame(clip);
+    CHECK(mid.joints[0][1] == doctest::Approx(1.5f).epsilon(0.05));
+    CHECK(pb.treadmill_z > 0.1f);
+}

@@ -1,11 +1,12 @@
 // @component avatar-one-ui-core
-// @purpose   JSON loaders for scan-clips, preview_frames.json, gestures.json, head_fit_summary.json, and timeline playback.
+// @purpose   JSON loaders for scan-clips, ithaca-preview/1 (capsules/contacts/treadmill), and 0.45s smoothstep motion blending.
 // @depends   io, core
 #include "avatar_one/preview_data.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <fstream>
 #include <sstream>
@@ -20,6 +21,13 @@ std::string readFileText(const std::string& path) {
     std::ostringstream oss;
     oss << ifs.rdbuf();
     return oss.str();
+}
+
+std::string toLower(std::string s) {
+    for (char& ch : s) {
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    }
+    return s;
 }
 
 std::string getStr(const nlohmann::json& j, const char* key, const std::string& fallback = {}) {
@@ -55,6 +63,18 @@ bool parseVec3(const nlohmann::json& arr, std::array<float, 3>& out) {
     return true;
 }
 
+bool parseVec2(const nlohmann::json& arr, std::array<float, 2>& out) {
+    if (!arr.is_array() || arr.size() < 2) return false;
+    if (!arr[0].is_number() || !arr[1].is_number()) return false;
+    out[0] = static_cast<float>(arr[0].get<double>());
+    out[1] = static_cast<float>(arr[1].get<double>());
+    return true;
+}
+
+float lerpf(float a, float b, float w) {
+    return a + (b - a) * w;
+}
+
 }  // namespace
 
 bool ClipCatalog::parseScanClipsJson(const std::string& json_text) {
@@ -85,11 +105,15 @@ bool ClipCatalog::parseScanClipsJson(const std::string& json_text) {
                     e.name = !e.id.empty() ? e.id : vid;
                 }
             }
+            e.category = getStr(item, "category", "body_motion");
             e.arrays_path = getStr(item, "arrays_path", getStr(item, "arrays"));
             e.video_path = getStr(item, "video_path", getStr(item, "video"));
             e.meta_dir = getStr(item, "meta_dir", getStr(item, "meta"));
             e.frames = getInt(item, "frames", getInt(item, "n_frames", 0));
             e.fps = static_cast<float>(getNum(item, "fps", 30.0));
+            e.quality_score = static_cast<float>(getNum(item, "quality_score", 0.0));
+            e.locomotion_m = static_cast<float>(getNum(item, "locomotion_m", 0.0));
+            e.head_yaw_span_deg = static_cast<float>(getNum(item, "head_yaw_span_deg", 0.0));
             if (e.name.empty() && !e.arrays_path.empty()) {
                 e.name = e.arrays_path;
             }
@@ -121,14 +145,59 @@ const ClipEntry* ClipCatalog::selected() const {
 }
 
 void ClipCatalog::selectNext() {
-    if (clips.empty()) return;
-    selected_index = (selected_index + 1) % static_cast<int>(clips.size());
+    const auto idx = filteredIndices();
+    if (idx.empty()) return;
+    for (size_t i = 0; i < idx.size(); ++i) {
+        if (idx[i] == selected_index) {
+            selected_index = idx[(i + 1) % idx.size()];
+            return;
+        }
+    }
+    selected_index = idx.front();
 }
 
 void ClipCatalog::selectPrev() {
-    if (clips.empty()) return;
-    const int n = static_cast<int>(clips.size());
-    selected_index = (selected_index - 1 + n) % n;
+    const auto idx = filteredIndices();
+    if (idx.empty()) return;
+    for (size_t i = 0; i < idx.size(); ++i) {
+        if (idx[i] == selected_index) {
+            selected_index = idx[(i + idx.size() - 1) % idx.size()];
+            return;
+        }
+    }
+    selected_index = idx.front();
+}
+
+std::vector<int> ClipCatalog::filteredIndices() const {
+    std::vector<int> out;
+    out.reserve(clips.size());
+    for (int i = 0; i < static_cast<int>(clips.size()); ++i) {
+        if (category_filter == "all" || clips[static_cast<size_t>(i)].category == category_filter) {
+            out.push_back(i);
+        }
+    }
+    return out;
+}
+
+std::vector<std::string> ClipCatalog::checkedArraysPaths() const {
+    std::vector<std::string> out;
+    for (const auto& c : clips) {
+        if (c.checked && !c.arrays_path.empty()) {
+            out.push_back(c.arrays_path);
+        }
+    }
+    return out;
+}
+
+void ClipCatalog::toggleChecked(int idx) {
+    if (idx < 0 || idx >= static_cast<int>(clips.size())) return;
+    clips[static_cast<size_t>(idx)].checked = !clips[static_cast<size_t>(idx)].checked;
+}
+
+void ClipCatalog::checkAllFiltered(bool value) {
+    for (int i : filteredIndices()) {
+        clips[static_cast<size_t>(i)].checked = value;
+    }
 }
 
 bool PreviewClip::parseFromJson(const std::string& json_text) {
@@ -144,14 +213,32 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
         const char* jn_key = j.contains("keypoint_names") ? "keypoint_names" : (j.contains("joint_names") ? "joint_names" : nullptr);
         if (jn_key != nullptr && j[jn_key].is_array()) {
             for (const auto& nm : j[jn_key]) {
-                if (nm.is_string()) {
-                    const std::string s = nm.get<std::string>();
-                    if (parsed.head_joint_index < 0 &&
-                        (s == "head" || s == "Head" || s == "nose" || s.find("head") != std::string::npos)) {
-                        parsed.head_joint_index = static_cast<int>(parsed.joint_names.size());
-                    }
-                    parsed.joint_names.push_back(s);
+                if (!nm.is_string()) continue;
+                const std::string s = nm.get<std::string>();
+                const std::string lo = toLower(s);
+                const int idx = static_cast<int>(parsed.joint_names.size());
+                if (parsed.head_joint_index < 0 && (lo == "head" || lo == "nose" || lo.find("head") != std::string::npos)) {
+                    parsed.head_joint_index = idx;
                 }
+                if (parsed.left_foot_index < 0 && (lo.find("ankle_l") != std::string::npos || lo.find("l_ankle") != std::string::npos || lo.find("foot_l") != std::string::npos || lo.find("left_ankle") != std::string::npos || lo.find("left_foot") != std::string::npos)) {
+                    parsed.left_foot_index = idx;
+                }
+                if (parsed.right_foot_index < 0 && (lo.find("ankle_r") != std::string::npos || lo.find("r_ankle") != std::string::npos || lo.find("foot_r") != std::string::npos || lo.find("right_ankle") != std::string::npos || lo.find("right_foot") != std::string::npos)) {
+                    parsed.right_foot_index = idx;
+                }
+                if (parsed.left_elbow_index < 0 && (lo.find("elbow_l") != std::string::npos || lo.find("l_elbow") != std::string::npos || lo.find("left_elbow") != std::string::npos)) {
+                    parsed.left_elbow_index = idx;
+                }
+                if (parsed.right_elbow_index < 0 && (lo.find("elbow_r") != std::string::npos || lo.find("r_elbow") != std::string::npos || lo.find("right_elbow") != std::string::npos)) {
+                    parsed.right_elbow_index = idx;
+                }
+                if (parsed.left_wrist_index < 0 && (lo.find("wrist_l") != std::string::npos || lo.find("l_wrist") != std::string::npos || lo.find("left_wrist") != std::string::npos)) {
+                    parsed.left_wrist_index = idx;
+                }
+                if (parsed.right_wrist_index < 0 && (lo.find("wrist_r") != std::string::npos || lo.find("r_wrist") != std::string::npos || lo.find("right_wrist") != std::string::npos)) {
+                    parsed.right_wrist_index = idx;
+                }
+                parsed.joint_names.push_back(s);
             }
         }
 
@@ -185,9 +272,7 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
                     pf.joints.reserve(jarr->size());
                     for (const auto& pt : *jarr) {
                         std::array<float, 3> v{0.f, 0.f, 0.f};
-                        if (parseVec3(pt, v)) {
-                            pf.joints.push_back(v);
-                        }
+                        if (parseVec3(pt, v)) pf.joints.push_back(v);
                     }
                 }
 
@@ -215,13 +300,16 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
                 if (fr.contains("outline_2d") && fr["outline_2d"].is_array()) {
                     pf.outline_2d.reserve(fr["outline_2d"].size());
                     for (const auto& pt : fr["outline_2d"]) {
-                        if (pt.is_array() && pt.size() >= 2 && pt[0].is_number() && pt[1].is_number()) {
-                            pf.outline_2d.push_back({
-                                static_cast<float>(pt[0].get<double>()),
-                                static_cast<float>(pt[1].get<double>()),
-                            });
-                        }
+                        std::array<float, 2> uv{0.f, 0.f};
+                        if (parseVec2(pt, uv)) pf.outline_2d.push_back(uv);
                     }
+                }
+
+                if (fr.contains("contact_feet")) {
+                    (void)parseVec2(fr["contact_feet"], pf.contact_feet);
+                }
+                if (fr.contains("root_vel_xz")) {
+                    (void)parseVec2(fr["root_vel_xz"], pf.root_vel_xz);
                 }
 
                 if (fr.contains("face") && fr["face"].is_object()) {
@@ -246,33 +334,16 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
                 }
                 ++idx;
             }
-        } else if (j.contains("joints") && j["joints"].is_array()) {
-            // Alternative compact layout: joints: (T, J, 3) + optional face: (T,)
-            const auto& all_j = j["joints"];
-            const nlohmann::json* all_f = (j.contains("face") && j["face"].is_array()) ? &j["face"] : nullptr;
-            for (size_t t = 0; t < all_j.size(); ++t) {
-                if (!all_j[t].is_array()) continue;
-                PreviewFrame pf;
-                pf.t_s = static_cast<float>(t) / parsed.fps;
-                for (const auto& pt : all_j[t]) {
-                    std::array<float, 3> v{0.f, 0.f, 0.f};
-                    if (parseVec3(pt, v)) pf.joints.push_back(v);
-                }
-                if (all_f != nullptr && t < all_f->size() && (*all_f)[t].is_object()) {
-                    const auto& fc = (*all_f)[t];
-                    pf.face.has_face_channels = true;
-                    pf.face.jaw_open = static_cast<float>(getNum(fc, "jaw_open", 0.0));
-                    pf.face.smile = static_cast<float>(getNum(fc, "smile", 0.15));
-                    const double br_l = getNum(fc, "brow_raise_l", getNum(fc, "brow_raise", 0.0));
-                    const double br_r = getNum(fc, "brow_raise_r", br_l);
-                    pf.face.brow_raise = static_cast<float>(0.5 * (br_l + br_r));
-                    pf.face.blink = static_cast<float>(getNum(fc, "blink", 0.0));
-                    pf.face.gaze_yaw = static_cast<float>(getNum(fc, "gaze_yaw", 0.0));
-                    pf.face.gaze_pitch = static_cast<float>(getNum(fc, "gaze_pitch", 0.0));
-                    pf.face.spoken_text = getStr(fc, "spoken_text");
-                    pf.face.gesture = getStr(fc, "gesture");
-                }
-                if (!pf.joints.empty()) parsed.frames.push_back(std::move(pf));
+        }
+
+        // Derive root_vel_xz from root displacement if not explicitly provided
+        for (size_t i = 1; i < parsed.frames.size(); ++i) {
+            auto& cur = parsed.frames[i];
+            const auto& prev = parsed.frames[i - 1];
+            if (cur.root_vel_xz[0] == 0.0f && cur.root_vel_xz[1] == 0.0f &&
+                !cur.joints.empty() && !prev.joints.empty()) {
+                cur.root_vel_xz[0] = (cur.joints[0][0] - prev.joints[0][0]) * parsed.fps;
+                cur.root_vel_xz[1] = (cur.joints[0][2] - prev.joints[0][2]) * parsed.fps;
             }
         }
 
@@ -313,6 +384,18 @@ void PlaybackState::resetForClip(const PreviewClip& clip) {
     playing = !clip.empty();
 }
 
+void PlaybackState::startTransitionFrom(const PreviewFrame& prev_frame, const PreviewClip& new_clip, float duration_s) {
+    resetForClip(new_clip);
+    if (!prev_frame.joints.empty() && duration_s > 1e-3f) {
+        blend_from_frame = prev_frame;
+        blend_time_s = 0.0f;
+        blend_duration_s = duration_s;
+        blending = true;
+    } else {
+        blending = false;
+    }
+}
+
 void PlaybackState::playRange(int start_frame, int end_frame, const PreviewClip& clip) {
     if (clip.empty()) return;
     const int max_f = clip.frameCount() - 1;
@@ -333,15 +416,28 @@ void PlaybackState::setFrame(int idx, const PreviewClip& clip) {
     time_s = static_cast<float>(frame_index) / clip.fps;
 }
 
-void PlaybackState::tick(float dt_s, const PreviewClip& clip) {
-    if (!playing || clip.empty() || dt_s <= 0.0f) return;
+void PlaybackState::tick(float dt_s, const PreviewClip& clip, float walk_speed) {
+    if (clip.empty() || dt_s <= 0.0f) return;
+    const float clamped_dt = std::min(dt_s, 0.1f);
+    const float speed = std::clamp(walk_speed, 0.0f, 3.0f);
+
+    if (blending) {
+        blend_time_s += clamped_dt;
+        if (blend_time_s >= blend_duration_s) {
+            blending = false;
+            blend_time_s = 0.0f;
+        }
+    }
+
+    if (!playing || speed <= 1e-4f) return;
+
     const int max_f = clip.frameCount() - 1;
     const int r0 = std::clamp(range_start, 0, max_f);
     const int r1 = std::clamp(range_end < 0 ? max_f : range_end, r0, max_f);
     const float t0 = static_cast<float>(r0) / clip.fps;
     const float t1 = static_cast<float>(r1) / clip.fps;
 
-    time_s += std::min(dt_s, 0.1f);
+    time_s += clamped_dt * speed;
     if (time_s > t1) {
         if (loop && t1 > t0) {
             time_s = t0 + std::fmod(time_s - t0, t1 - t0);
@@ -351,6 +447,53 @@ void PlaybackState::tick(float dt_s, const PreviewClip& clip) {
         }
     }
     frame_index = std::clamp(static_cast<int>(std::floor(time_s * clip.fps + 0.5f)), r0, r1);
+
+    // Advance infinite treadmill scroll from current root_vel_xz * walk_speed
+    const auto& fr = clip.frames[static_cast<size_t>(frame_index)];
+    treadmill_x += fr.root_vel_xz[0] * speed * clamped_dt;
+    treadmill_z += fr.root_vel_xz[1] * speed * clamped_dt;
+}
+
+PreviewFrame PlaybackState::sampleFrame(const PreviewClip& clip) const {
+    if (clip.empty()) return PreviewFrame{};
+    const int idx = std::clamp(frame_index, 0, clip.frameCount() - 1);
+    const PreviewFrame& dst = clip.frames[static_cast<size_t>(idx)];
+    if (!blending || blend_duration_s <= 1e-4f || blend_from_frame.joints.size() != dst.joints.size()) {
+        return dst;
+    }
+
+    const float u = std::clamp(blend_time_s / blend_duration_s, 0.0f, 1.0f);
+    const float w = u * u * (3.0f - 2.0f * u);  // C1 smoothstep 0 -> 1
+
+    PreviewFrame out = dst;
+    for (size_t i = 0; i < out.joints.size(); ++i) {
+        for (int k = 0; k < 3; ++k) {
+            out.joints[i][static_cast<size_t>(k)] = lerpf(
+                blend_from_frame.joints[i][static_cast<size_t>(k)],
+                dst.joints[i][static_cast<size_t>(k)],
+                w);
+        }
+    }
+    if (blend_from_frame.capsules.size() == dst.capsules.size()) {
+        for (size_t i = 0; i < out.capsules.size(); ++i) {
+            const auto& a = blend_from_frame.capsules[i];
+            const auto& b = dst.capsules[i];
+            out.capsules[i].ax = lerpf(a.ax, b.ax, w);
+            out.capsules[i].ay = lerpf(a.ay, b.ay, w);
+            out.capsules[i].az = lerpf(a.az, b.az, w);
+            out.capsules[i].bx = lerpf(a.bx, b.bx, w);
+            out.capsules[i].by = lerpf(a.by, b.by, w);
+            out.capsules[i].bz = lerpf(a.bz, b.bz, w);
+            out.capsules[i].r = lerpf(a.r, b.r, w);
+        }
+    }
+    out.face.jaw_open = lerpf(blend_from_frame.face.jaw_open, dst.face.jaw_open, w);
+    out.face.smile = lerpf(blend_from_frame.face.smile, dst.face.smile, w);
+    out.face.brow_raise = lerpf(blend_from_frame.face.brow_raise, dst.face.brow_raise, w);
+    out.face.blink = lerpf(blend_from_frame.face.blink, dst.face.blink, w);
+    out.face.gaze_yaw = lerpf(blend_from_frame.face.gaze_yaw, dst.face.gaze_yaw, w);
+    out.face.gaze_pitch = lerpf(blend_from_frame.face.gaze_pitch, dst.face.gaze_pitch, w);
+    return out;
 }
 
 bool ExtractedGestureList::parseFromJson(const std::string& json_text) {
@@ -369,7 +512,7 @@ bool ExtractedGestureList::parseFromJson(const std::string& json_text) {
             if (!g.is_object()) continue;
             ExtractedGesture eg;
             eg.kind = getStr(g, "kind", getStr(g, "gesture", "gesture"));
-            eg.name = getStr(g, "name", eg.kind);
+            eg.name = getStr(g, "id", getStr(g, "name", eg.kind));
             eg.start_frame = getInt(g, "start_frame", getInt(g, "frame_start", 0));
             eg.end_frame = getInt(g, "end_frame", getInt(g, "frame_end", eg.start_frame + 30));
             eg.t_start_s = static_cast<float>(getNum(g, "t_start_s", getNum(g, "start_s", 0.0)));
