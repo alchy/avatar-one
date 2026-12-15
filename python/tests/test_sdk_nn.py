@@ -244,3 +244,45 @@ def test_find_default_checkpoint_env(tmp_path, monkeypatch=None):
             os.environ.pop("AVATAR_ONE_FITNET_CKPT", None)
         else:
             os.environ["AVATAR_ONE_FITNET_CKPT"] = old
+
+
+def test_load_body_shape_and_infer_nn_uses_shape(tmp_path):
+    import json
+    import subprocess
+    import sys
+    from avatar_one.sdk.nn import BODY, BONES, load_body_shape
+
+    bs_dir = tmp_path / "body"
+    bs_dir.mkdir()
+    bs_file = bs_dir / "body_shape.json"
+    bs_file.write_text(json.dumps({
+        "format": "ithaca-body-shape/1",
+        "video": "clip_test",
+        "bone_vec": [1.02] * len(BONES),
+        "girth_vec": [0.95] * len(BODY),
+    }), encoding="utf-8")
+
+    b, g, p = load_body_shape(tmp_path, video_stem="clip_test", strict_video=True)
+    assert p == bs_file and b is not None and g is not None
+    assert np.allclose(b, 1.02) and np.allclose(g, 0.95)
+    # Nesouhlasící video při strict_video=True vrátí None
+    b2, g2, p2 = load_body_shape(tmp_path, video_stem="other_video", strict_video=True)
+    assert b2 is None and g2 is None and p2 is None
+
+    T = 8
+    kp2d = np.full((T, 25, 2), [960.0, 540.0], dtype=np.float32)
+    kp2d[:, :, 1] += np.linspace(-150, 150, 25)[None, :]
+    arr_p = tmp_path / "seg.arrays.npz"
+    np.savez_compressed(
+        arr_p, frame=np.arange(T), kp2d_det=kp2d, kp2d_det_score=np.ones((T, 25), np.float32),
+        cam_fx=np.full(T, 1200.0, np.float32), cam_cx=np.full(T, 960.0, np.float32), cam_cy=np.full(T, 540.0, np.float32),
+    )
+    out_p = tmp_path / "preview_fitnet_bs.json"
+    env = {"PYTHONPATH": str(REPO / "python" / "src"), "OMP_NUM_THREADS": "1"}
+    cp = subprocess.run(
+        [sys.executable, "-m", "avatar_one.sdk.workflow", "infer-nn",
+         "--arrays", str(arr_p), "--body-shape", str(bs_file), "--refine", "3", "--out", str(out_p)],
+        capture_output=True, text=True, check=True, env=env,
+    )
+    assert out_p.is_file()
+    assert '"shape_source": "body_shape.json"' in cp.stdout

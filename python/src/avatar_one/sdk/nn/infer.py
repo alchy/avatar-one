@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import json
 import os
 import pathlib
 
@@ -34,6 +35,8 @@ def predict_clip(
     ground_R: np.ndarray | None = None,
     ground_shift: np.ndarray | None = None,
     ground_d: float = 0.0,
+    R_cw: np.ndarray | None = None,
+    t_cw: np.ndarray | None = None,
 ) -> MotionClip:
     """Spustí FitNet + Viterbi (w_r) + volitelné `refine_segment` a vrátí kanonický `MotionClip/1`.
 
@@ -87,7 +90,11 @@ def predict_clip(
         R_sel = R_all[ar, path]
         z_sel = np.exp(logz[0].cpu().numpy()[ar, path])
         pel_sel = np.concatenate([ray[0].cpu().numpy()[ar, path] * z_sel[:, None], z_sel[:, None]], -1)
-        bone = np.exp(out["bones"][0, :len(FN.BONES)].cpu().numpy())
+        bone = np.clip(np.exp(out["bones"][0, :len(FN.BONES)].cpu().numpy()), 0.88, 1.12).astype(np.float32)
+        girth = (
+            np.clip(np.exp(out["body"][0, :len(FN.BODY)].cpu().numpy()), 0.75, 1.30).astype(np.float32)
+            if "body" in out else np.ones(len(FN.BODY), np.float32)
+        )
         cp_model = torch.sigmoid(out["contact"][0]).cpu().numpy() if "contact" in out else np.full((T, 4), 0.5, np.float32)
 
     if refine_steps > 0:
@@ -96,14 +103,9 @@ def predict_clip(
             kin, fps=fps, contact_prob=cp_model if "contact" in out else None, steps=refine_steps, H=height_m,
         )
 
-    # OpenCV kamera → SDK kamera (×(-1,-1,1)) → rám podlahy přes MotionClip.set_from_camera_frame
+    # OpenCV kamera → buď přesně do world rámu přes (R_cw, t_cw), nebo SDK kamera (×(-1,-1,1)) → rám podlahy
     off0 = kin.offset[0].cpu().numpy() * height_m
     p_cv = pel_sel - np.einsum("nij,j->ni", R_sel, off0)
-    F = np.diag([-1.0, -1.0, 1.0])
-    p_sdk = p_cv @ F
-    R_sdk = np.einsum("ij,njk->nik", F, R_sel)
-    rv_sdk = Rotation.from_matrix(R_sdk).as_rotvec()
-
     Rg = np.eye(3) if ground_R is None else np.asarray(ground_R, dtype=np.float64)
     sh = np.zeros(3) if ground_shift is None else np.asarray(ground_shift, dtype=np.float64)
     mc = MotionClip(
@@ -112,12 +114,59 @@ def predict_clip(
         height=height_m, ground_R=Rg, ground_shift=sh, ground_d=ground_d,
         solver="fitnet/1+refine" if refine_steps > 0 else "fitnet/1",
     )
-    mc.set_from_camera_frame(p_sdk, rv_sdk, q_sel)
+    if R_cw is not None and t_cw is not None:
+        R_cw_arr = np.asarray(R_cw, dtype=np.float64)
+        t_cw_arr = np.asarray(t_cw, dtype=np.float64)
+        R_world = np.einsum("nji,njk->nik", R_cw_arr, R_sel.astype(np.float64))
+        p_world = np.einsum("nji,nj->ni", R_cw_arr, p_cv.astype(np.float64) - t_cw_arr)
+        mc.root_pos = p_world
+        mc.root_rot = Rotation.from_matrix(R_world).as_rotvec()
+        mc.q = np.asarray(q_sel, dtype=np.float64)
+    else:
+        F = np.diag([-1.0, -1.0, 1.0])
+        p_sdk = p_cv @ F
+        R_sdk = np.einsum("ij,njk->nik", F, R_sel)
+        rv_sdk = Rotation.from_matrix(R_sdk).as_rotvec()
+        mc.set_from_camera_frame(p_sdk, rv_sdk, q_sel)
     # Kanonické kontakty: [heel_l, toe_l, heel_r, toe_r] a [L, R]
     cp_can = (cp_model[:, list(FN.CONTACT_TO_CANONICAL)] > 0.5).astype(np.uint8)
     mc.contact_pts = cp_can
     mc.contact_feet = np.stack([cp_can[:, 0] | cp_can[:, 1], cp_can[:, 2] | cp_can[:, 3]], -1).astype(np.uint8)
+    mc.meta["fitnet_shape"] = {
+        "bone_vec": [round(float(x), 4) for x in bone],
+        "girth_vec": [round(float(x), 4) for x in girth],
+    }
     return mc
+
+
+def load_body_shape(
+    path_or_dir: str | os.PathLike | None = None,
+    video_stem: str | None = None,
+    strict_video: bool = False,
+) -> tuple[np.ndarray | None, np.ndarray | None, pathlib.Path | None]:
+    """Načte uložený tvar těla (`ithaca-body-shape/1`: `bone_vec`, `girth_vec`) z `body_shape.json`.
+
+    Pokud je předán adresář, hledá v něm `body_shape.json` i `body/body_shape.json`.
+    Při `strict_video=True` a zadaném `video_stem` vyžaduje shodu `data.get('video') == video_stem`.
+    """
+    if not path_or_dir:
+        return None, None, None
+    p = pathlib.Path(path_or_dir)
+    cands = [p] if p.is_file() else [p / "body_shape.json", p / "body" / "body_shape.json"]
+    for c in cands:
+        if not c.is_file():
+            continue
+        try:
+            data = json.loads(c.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if strict_video and video_stem and data.get("video") and data.get("video") != video_stem:
+            continue
+        bv = data.get("bone_vec")
+        gv = data.get("girth_vec")
+        if bv is not None and gv is not None and len(bv) == len(FN.BONES) and len(gv) == len(FN.BODY):
+            return np.asarray(bv, dtype=np.float32), np.asarray(gv, dtype=np.float32), c
+    return None, None, None
 
 
 def find_default_checkpoint(ckpt_path: str | os.PathLike | None = None) -> pathlib.Path | None:
@@ -179,10 +228,20 @@ def infer_on_arrays(
     else:
         model = FN.build_model(FN.DEFAULT["core"], FN.DEFAULT["img"]).to(device).eval()
 
+    files = set(z.files)
+    R_cw_seq, t_cw_seq = None, None
+    if {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= files:
+        R_hw = Rotation.from_rotvec(np.asarray(z["head_rot_world"], float)).as_matrix()
+        R_hc = Rotation.from_rotvec(np.asarray(z["head_rot_cam"], float)).as_matrix()
+        R_cw_seq = np.einsum("tij,tkj->tik", R_hc, R_hw)
+        t_hw = np.asarray(z["head_pos_world"], float)
+        t_hc = np.asarray(z["head_pos_cam"], float)
+        t_cw_seq = t_hc - np.einsum("tij,tj->ti", R_cw_seq, t_hw)
+
     kin = Kin(template=template, device=device)
     mc = predict_clip(
         kp2d, sc, f_t, cx_t, cy_t, model, kin=kin, frames=fr, fps=fps,
-        viterbi_r=viterbi_r, refine_steps=refine_steps,
+        viterbi_r=viterbi_r, refine_steps=refine_steps, R_cw=R_cw_seq, t_cw=t_cw_seq,
     )
     if resolved is not None:
         mc.solver = f"fitnet/{resolved.stem}+refine" if refine_steps > 0 else f"fitnet/{resolved.stem}"
