@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import os
+import pathlib
 
 import numpy as np
 import torch
@@ -116,3 +118,38 @@ def predict_clip(
     mc.contact_pts = cp_can
     mc.contact_feet = np.stack([cp_can[:, 0] | cp_can[:, 1], cp_can[:, 2] | cp_can[:, 3]], -1).astype(np.uint8)
     return mc
+
+
+def infer_on_arrays(
+    arrays_path: str | os.PathLike,
+    ckpt_path: str | os.PathLike | None = None,
+    refine_steps: int = 50,
+    viterbi_r: float = FN.VITERBI_WR,
+    threads: int = 2,
+    template=None,
+    device: str = "cpu",
+) -> MotionClip:
+    """Načte `.arrays.npz`, spustí FitNet + `refine_segment` a vrátí kanonický `MotionClip/1`."""
+    torch.set_num_threads(max(1, min(int(threads), 7)))
+    p = pathlib.Path(arrays_path)
+    z = np.load(p, allow_pickle=False)
+    kp2d = z["kp2d_det"][..., :2] if "kp2d_det" in z.files else z["kp2d"][..., :2]
+    T = len(kp2d)
+    sc = z["kp2d_det_score"] if "kp2d_det_score" in z.files else np.isfinite(kp2d).all(-1).astype(np.float32)
+    fr = z["frame"] if "frame" in z.files else np.arange(T, dtype=np.int32)
+    fps = float(z["fps"]) if "fps" in z.files else 30.0
+    f_t = z["cam_fx"] if "cam_fx" in z.files else np.full(T, 1200.0, np.float32)
+    cx_t = z["cam_cx"] if "cam_cx" in z.files else np.full(T, 960.0, np.float32)
+    cy_t = z["cam_cy"] if "cam_cy" in z.files else np.full(T, 540.0, np.float32)
+
+    if ckpt_path is not None and str(ckpt_path) and pathlib.Path(ckpt_path).is_file():
+        ck = torch.load(ckpt_path, weights_only=False, map_location=device)
+        model = FN.load_checkpoint(ck, device=device).eval()
+    else:
+        model = FN.build_model(FN.DEFAULT["core"], FN.DEFAULT["img"]).to(device).eval()
+
+    kin = Kin(template=template, device=device)
+    return predict_clip(
+        kp2d, sc, f_t, cx_t, cy_t, model, kin=kin, frames=fr, fps=fps,
+        viterbi_r=viterbi_r, refine_steps=refine_steps,
+    )

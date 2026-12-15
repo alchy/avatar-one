@@ -198,3 +198,31 @@ def test_train_on_clips_saves_checkpoint_and_callbacks(tmp_path):
     ck = torch.load(ckpt_p, weights_only=False, map_location="cpu")
     m_loaded = load_checkpoint(ck, "cpu")
     assert m_loaded is not None
+
+
+def test_infer_nn_cli_exports_preview_json(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    T = 10
+    kp2d = np.full((T, 25, 2), [960.0, 540.0], dtype=np.float32)
+    kp2d[:, :, 1] += np.linspace(-150, 150, 25)[None, :]
+    arr_p = tmp_path / "seg.arrays.npz"
+    np.savez_compressed(
+        arr_p, frame=np.arange(T), kp2d_det=kp2d, kp2d_det_score=np.ones((T, 25), np.float32),
+        cam_fx=np.full(T, 1200.0, np.float32), cam_cx=np.full(T, 960.0, np.float32), cam_cy=np.full(T, 540.0, np.float32),
+    )
+    out_p = tmp_path / "preview_fitnet.json"
+    env = {"PYTHONPATH": str(REPO / "python" / "src"), "OMP_NUM_THREADS": "1"}
+    cp = subprocess.run(
+        [sys.executable, "-m", "avatar_one.sdk.workflow", "infer-nn",
+         "--arrays", str(arr_p), "--refine", "5", "--out", str(out_p)],
+        capture_output=True, text=True, check=True, env=env,
+    )
+    assert out_p.is_file()
+    prev = json.loads(out_p.read_text(encoding="utf-8"))
+    assert prev["format"] == "ithaca-preview/1"
+    assert prev["n_frames"] == T and len(prev["frames"]) == T
+    assert "FitNet" in prev["label"]
+    assert '"infer.done"' in cp.stdout

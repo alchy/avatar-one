@@ -50,7 +50,14 @@ EDITOR_ACTIONS: list[dict] = [
         "label": "Učení FitNet (teacher)",
         "tab": "nn",
         "description": "Destilace neuronové sítě FitNet z kanonických spacetime/1 klipů (živý průběh loss).",
-        "args": ["--arrays", "--steps", "--lr", "--out"],
+        "args": ["--arrays", "--steps", "--lr", "--ckpt-in", "--out"],
+    },
+    {
+        "id": "infer-nn",
+        "label": "Predikce FitNet + 3D náhled",
+        "tab": "nn",
+        "description": "Rychlá predikce FitNet + refine.py nad .arrays.npz a export preview_frames.json pro srovnání se spacetime/1.",
+        "args": ["--arrays", "--ckpt", "--refine", "--out"],
     },
     {
         "id": "fit-head",
@@ -636,6 +643,32 @@ def _cmd_export_preview(args) -> int:
     return 0
 
 
+def _cmd_infer_nn(args) -> int:
+    from avatar_one.sdk.nn import infer_on_arrays
+    from avatar_one.sdk.runtime.behavior import extract_gestures_from_clip
+    from avatar_one.sdk.runtime.preview import export_clip_preview
+
+    tpl = _default_template()
+    npz_path = pathlib.Path(args.arrays) if args.arrays else None
+    ckpt_path = pathlib.Path(args.ckpt) if args.ckpt else None
+    emit_event("infer.init", "running", 0.1,
+               f"FitNet inference ({npz_path.stem if npz_path else 'demo'}, refine={args.refine})")
+    if npz_path and npz_path.is_file():
+        clip = infer_on_arrays(npz_path, ckpt_path=ckpt_path, refine_steps=args.refine, threads=2, template=tpl)
+        label = f"{npz_path.stem} (FitNet)"
+    else:
+        clip = _make_demo_clip(tpl, n_frames=24)
+        clip.solver = "fitnet/1+demo"
+        label = "demo (FitNet)"
+    gestures = extract_gestures_from_clip(tpl, clip)["gestures"]
+    out_p = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "preview_frames.json")
+    export_clip_preview(tpl, clip, out_p, gestures=gestures, label=label)
+    emit_event("infer.done", "ok", 1.0,
+               f"FitNet 3D náhled ({clip.T} snímků, {len(gestures)} gest, {clip.solver}) -> {out_p.name}",
+               {"preview_file": str(out_p), "frames": int(clip.T), "solver": clip.solver, "gesture_count": len(gestures)})
+    return 0
+
+
 # --------------------------------------------------------------------------- 7) runtime-demo
 
 def _cmd_runtime_demo(args) -> int:
@@ -719,6 +752,12 @@ def main() -> None:
     p_nn.add_argument("--ckpt-in", type=str, default="", help="Volitelný vstupní checkpoint pro doučení")
     p_nn.add_argument("--out", type=str, default="")
 
+    p_in = sub.add_parser("infer-nn", help="Rychlá predikce FitNet + refine.py -> preview_frames.json")
+    p_in.add_argument("--arrays", type=str, default="", help="Cesta k .arrays.npz")
+    p_in.add_argument("--ckpt", type=str, default="", help="Volitelná cesta k .pt checkpointu FitNet")
+    p_in.add_argument("--refine", type=int, default=35, help="Kroky refine.py (0 = surový FitNet)")
+    p_in.add_argument("--out", type=str, default="", help="Výstupní preview_frames.json")
+
     p_hd = sub.add_parser("fit-head", help="Multi-view fit 3D hlavy (+ volitelný 4K UV bake)")
     p_hd.add_argument("--meta-dir", type=str, default="")
     p_hd.add_argument("--video", type=str, default="")
@@ -750,6 +789,7 @@ def main() -> None:
         "fit-motion": _cmd_fit_motion,
         "fit-body": _cmd_fit_body,
         "train-nn": _cmd_train_nn,
+        "infer-nn": _cmd_infer_nn,
         "fit-head": _cmd_fit_head,
         "run-behavior": _cmd_run_behavior,
         "runtime-demo": _cmd_runtime_demo,
