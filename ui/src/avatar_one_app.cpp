@@ -57,10 +57,14 @@ void AvatarOneApp::draw(Ui& ui) {
     const WorkflowState snap = runner_.snapshotState();
     const bool busy = runner_.running();
 
-    ui.place({content.x, content.y + 6.f, 220.f, 32.f});
+    ui.place({content.x, content.y + 6.f, 200.f, 32.f});
     if (!busy) {
         if (ui.button("btn_sdk_ver", "Check SDK Version").clicked) {
             (void)runner_.startAsync({"--version"});
+        }
+        ui.place({content.x + 210.f, content.y + 6.f, 220.f, 32.f});
+        if (ui.button("btn_rt_demo", "Run Runtime Demo").clicked) {
+            (void)runner_.startAsync({"runtime-demo", "--frames", "60"});
         }
     } else {
         if (ui.button("btn_cancel", "Cancel Job").clicked) {

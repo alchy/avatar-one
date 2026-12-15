@@ -70,3 +70,27 @@ TEST_CASE("WorkflowRunner invokes python -m avatar_one.sdk.workflow --version") 
     REQUIRE(!res.stdout_lines.empty());
     CHECK(res.stdout_lines.front().find("avatar-one sdk") != std::string::npos);
 }
+
+TEST_CASE("WorkflowRunner invokes runtime-demo and streams ithaca-job-events/1 + AvatarIntent/1") {
+    WorkflowConfig cfg;
+    if (const char* py = std::getenv("AVATAR_ONE_PYTHON"); py != nullptr && py[0] != '\0') {
+        cfg.python_exe = py;
+    } else {
+        cfg.python_exe = "python3";
+    }
+#ifdef AVATAR_ONE_REPO_ROOT
+    cfg.repo_root = AVATAR_ONE_REPO_ROOT;
+#endif
+    WorkflowRunner runner(cfg);
+    WorkflowState st;
+    const auto res = runner.runSync({"runtime-demo", "--frames", "12"}, &st);
+    CHECK(res.exit_code == 0);
+    CHECK(st.hasIntent());
+    bool has_runtime_done = false;
+    for (const auto& s : st.stages()) {
+        if (s.stage.find("runtime") != std::string::npos && (s.status == "done" || s.status == "ok")) {
+            has_runtime_done = true;
+        }
+    }
+    CHECK(has_runtime_done);
+}
