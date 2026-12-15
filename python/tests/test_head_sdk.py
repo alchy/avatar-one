@@ -86,16 +86,15 @@ def _make_multiview_track(yaws_deg: list[float], fx: float = 1200.0, w: int = 64
 
 def _render_mask_from_verts(uv: np.ndarray, h: int, w: int) -> np.ndarray:
     """Create a filled convex silhouette mask from projected 2D mesh vertices."""
+    import cv2
     from scipy.spatial import ConvexHull
-    from matplotlib.path import Path as MplPath
 
     pts = uv[np.isfinite(uv).all(axis=1)]
     hull = ConvexHull(pts)
-    poly = pts[hull.vertices]
-    yy, xx = np.mgrid[0:h, 0:w]
-    grid_pts = np.stack([xx.ravel(), yy.ravel()], axis=1)
-    mask = MplPath(poly).contains_points(grid_pts).reshape(h, w)
-    return mask
+    poly = np.round(pts[hull.vertices]).astype(np.int32)
+    mask = np.zeros((h, w), dtype=np.uint8)
+    cv2.fillConvexPoly(mask, poly, 1)
+    return mask > 0
 
 
 def test_head_deform_basis_symmetry_and_c2():
