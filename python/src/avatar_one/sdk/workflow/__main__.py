@@ -746,18 +746,19 @@ def _cmd_export_preview(args) -> int:
 
 
 def _cmd_infer_nn(args) -> int:
-    from avatar_one.sdk.nn import infer_on_arrays
+    from avatar_one.sdk.nn import find_default_checkpoint, infer_on_arrays
     from avatar_one.sdk.runtime.behavior import extract_gestures_from_clip
     from avatar_one.sdk.runtime.preview import export_clip_preview
 
     tpl = _default_template()
     npz_path = pathlib.Path(args.arrays) if args.arrays else None
-    ckpt_path = pathlib.Path(args.ckpt) if args.ckpt else None
+    ckpt_path = find_default_checkpoint(args.ckpt if args.ckpt else None)
+    ckpt_label = ckpt_path.name if ckpt_path else "untrained"
     emit_event("infer.init", "running", 0.1,
-               f"FitNet inference ({npz_path.stem if npz_path else 'demo'}, refine={args.refine})")
+               f"FitNet inference ({npz_path.stem if npz_path else 'demo'}, ckpt={ckpt_label}, refine={args.refine})")
     if npz_path and npz_path.is_file():
         clip = infer_on_arrays(npz_path, ckpt_path=ckpt_path, refine_steps=args.refine, threads=2, template=tpl)
-        label = f"{npz_path.stem} (FitNet)"
+        label = f"{npz_path.stem} (FitNet {ckpt_path.stem if ckpt_path else 'init'})"
     else:
         clip = _make_demo_clip(tpl, n_frames=24)
         clip.solver = "fitnet/1+demo"
@@ -767,7 +768,8 @@ def _cmd_infer_nn(args) -> int:
     export_clip_preview(tpl, clip, out_p, gestures=gestures, label=label)
     emit_event("infer.done", "ok", 1.0,
                f"FitNet 3D náhled ({clip.T} snímků, {len(gestures)} gest, {clip.solver}) -> {out_p.name}",
-               {"preview_file": str(out_p), "frames": int(clip.T), "solver": clip.solver, "gesture_count": len(gestures)})
+               {"preview_file": str(out_p), "frames": int(clip.T), "solver": clip.solver,
+                "ckpt": str(ckpt_path) if ckpt_path else "", "gesture_count": len(gestures)})
     return 0
 
 
