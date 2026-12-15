@@ -143,8 +143,9 @@ def _load_clip_from_arrays_npz(path: pathlib.Path):
 
 
 def _build_cameras_and_kp2d(tpl, clip, npz_path: pathlib.Path | None):
-    """Načte 2D klíčové body a kamery z .arrays.npz, nebo je vyprojektuje ze syntetického klipu."""
+    """Načte 2D klíčové body a přesně kalibrované kamery (vč. extrinziky R_cw, t_cw) z .arrays.npz."""
     import numpy as np
+    from scipy.spatial.transform import Rotation
     from avatar_one.sdk.core.camera import Camera
     from avatar_one.sdk.core.kinematics import Pose, keypoint_positions
 
@@ -156,12 +157,23 @@ def _build_cameras_and_kp2d(tpl, clip, npz_path: pathlib.Path | None):
             kp2d = np.asarray(d["kp2d_det"], float)
             sc = np.asarray(d["kp2d_det_score"], float)
             fx = np.asarray(d["cam_fx"], float) if "cam_fx" in files else np.full(T, 1600.0)
-            fy = np.asarray(d["cam_fy"], float) if "cam_fy" in files else fx
             cx = np.asarray(d["cam_cx"], float) if "cam_cx" in files else np.full(T, 960.0)
             cy = np.asarray(d["cam_cy"], float) if "cam_cy" in files else np.full(T, 540.0)
+            R_cw_seq, t_cw_seq = None, None
+            if {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= files:
+                R_hw = Rotation.from_rotvec(np.asarray(d["head_rot_world"], float)).as_matrix()
+                R_hc = Rotation.from_rotvec(np.asarray(d["head_rot_cam"], float)).as_matrix()
+                R_cw_seq = np.einsum("tij,tkj->tik", R_hc, R_hw)
+                t_hw = np.asarray(d["head_pos_world"], float)
+                t_hc = np.asarray(d["head_pos_cam"], float)
+                t_cw_seq = t_hc - np.einsum("tij,tj->ti", R_cw_seq, t_hw)
             cams = [
-                Camera(width=int(max(2 * cx[t], 640)), height=int(max(2 * cy[t], 480)),
-                       f=float(fx[t]), cx=float(cx[t]), cy=float(cy[t]))
+                Camera(
+                    width=int(max(round(2 * cx[t]), 640)),
+                    height=int(max(round(2 * cy[t]), 480)),
+                    f=float(fx[t]), cx=float(cx[t]), cy=float(cy[t]),
+                    **({"R": R_cw_seq[t], "t": t_cw_seq[t]} if R_cw_seq is not None else {}),
+                )
                 for t in range(T)
             ]
             kp_names = [k.name for k in tpl.keypoints]
@@ -207,37 +219,81 @@ def _cmd_list_actions(_args) -> int:
 def _cmd_fit_motion(args) -> int:
     import numpy as np
     from avatar_one.sdk.core.motion import load_a4_warm_start
-    from avatar_one.sdk.fit.spacetime import SpaceTimeConfig, solve_spacetime
+    from avatar_one.sdk.fit.spacetime import KinematicModel, SpaceTimeConfig, solve_spacetime
+    from avatar_one.sdk.runtime.preview import _find_video_for_meta
 
     tpl = _default_template()
     npz_path = pathlib.Path(args.arrays) if args.arrays else None
     clip = _load_clip_from_arrays_npz(npz_path) if (npz_path and npz_path.is_file()) else _make_demo_clip(tpl, n_frames=16)
 
-    emit_event("fit.init", "running", 0.1, f"načten klip T={clip.T} ({'soubor' if npz_path else 'demo'})")
+    emit_event("fit.init", "running", 0.1, f"načten klip T={clip.T} ({npz_path.stem if npz_path else 'demo'})")
 
-    cams, kp_list, _, _ = _build_cameras_and_kp2d(tpl, clip, npz_path)
+    cams, kp_list, kp2d_arr, sc_arr = _build_cameras_and_kp2d(tpl, clip, npz_path)
     q_init = clip.q.copy()
-    if args.warm_start and pathlib.Path(args.warm_start).is_file():
-        q_ws = load_a4_warm_start(args.warm_start, clip.frames, [d.name for d in tpl.dofs])
-        if q_ws is not None:
-            q_init = q_ws
-            emit_event("fit.warm_start", "running", 0.25, f"aplikován warm-start z {pathlib.Path(args.warm_start).name}")
+
+    # Automatické dohledání FitNet m2s warm-startu, pokud uživatel nezadal vlastní --warm-start
+    ws_path = pathlib.Path(args.warm_start) if args.warm_start else None
+    if (ws_path is None or not ws_path.is_file()) and npz_path is not None and npz_path.is_file():
+        meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
+        seg_id = npz_path.name.replace(".arrays.npz", "")
+        cand_ws = REPO.parent / "ithaca-avatar4" / "data" / "export" / "a3" / "nn" / meta_dir.name / f"{seg_id}.nn.npz"
+        if cand_ws.is_file():
+            ws_path = cand_ws
+    if ws_path is not None and ws_path.is_file():
+        ws = load_a4_warm_start(ws_path, clip.frames, np.eye(3), np.zeros(3), 0.0)
+        if ws is not None and ws["q"].shape == q_init.shape:
+            q_init = ws["q"]
+            emit_event("fit.warm_start", "running", 0.25, f"aplikován FitNet warm-start ({ws['source']}: {ws_path.name})")
     elif not (npz_path and npz_path.is_file()):
-        # Lehká perturbace pro demo, aby bylo vidět snížení cost
         rng = np.random.default_rng(42)
         q_init = q_init + rng.normal(0.0, 0.08, size=q_init.shape)
+
+    # Načtení šedotónových snímků z reálného videa pro DIS optický tok (rychlejší a plynulejší fit!)
+    grays = None
+    if npz_path is not None and npz_path.is_file():
+        meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
+        v_found = _find_video_for_meta(meta_dir, meta_dir.name)
+        if v_found:
+            import cv2
+            cap = cv2.VideoCapture(v_found)
+            if cap.isOpened():
+                g_list = []
+                for fn in clip.frames:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, int(fn))
+                    ok, bgr = cap.read()
+                    g_list.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if (ok and bgr is not None) else None)
+                cap.release()
+                if all(g is not None for g in g_list):
+                    grays = g_list
+                    emit_event("fit.video", "running", 0.35, f"načteno {len(grays)} snímků videa pro DIS optický tok")
+
+    # Změříme 2D chybu klíčových bodů před fitem
+    km = KinematicModel(tpl)
+    def _median_kp_err(rp_, rr_, q_):
+        K_w = km.fk_batch(rp_, rr_, q_, clip.height)["K"]
+        errs = []
+        for t in range(clip.T):
+            uv, _ = cams[t].project(K_w[t])
+            valid = (sc_arr[t] > 0.35) & np.isfinite(kp2d_arr[t]).all(axis=-1)
+            if valid.any():
+                errs.append(np.linalg.norm(uv[valid] - kp2d_arr[t][valid], axis=-1))
+        return float(np.median(np.concatenate(errs))) if errs else 0.0
+
+    kp_before = _median_kp_err(clip.root_pos, clip.root_rot, q_init)
 
     cfg = SpaceTimeConfig(
         max_iters=int(args.max_iters),
         fit_proportions=bool(args.fit_proportions),
         use_viterbi=False if not (npz_path and npz_path.is_file()) else True,
     )
-    emit_event("fit.solve", "running", 0.45, f"spouštím spacetime/1 (max_iters={cfg.max_iters}, proportions={cfg.fit_proportions})")
+    emit_event("fit.solve", "running", 0.48,
+               f"spacetime/1 (iters={cfg.max_iters}, flow={'ano' if grays else 'ne'}, kp_before={kp_before:.1f}px)")
 
     res = solve_spacetime(
         tpl, clip.root_pos, clip.root_rot, q_init, kp_list, cams,
-        height=clip.height, fps=clip.fps, cfg=cfg,
+        height=clip.height, fps=clip.fps, grays=grays, cfg=cfg,
     )
+    kp_after = _median_kp_err(res["root_pos"], res["root_rot"], res["q"])
 
     out_path = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "motion_fit.npz")
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -265,12 +321,14 @@ def _cmd_fit_motion(args) -> int:
 
     emit_event(
         "fit.done", "ok", 1.0,
-        f"spacetime/1 hotov: iters={res['iters']} cost {res['cost_init']:.2f} -> {res['cost_final']:.2f}",
+        f"spacetime/1 hotov: kp {kp_before:.1f} -> {kp_after:.1f} px (iters={res['iters']}, cost {res['cost_init']:.1f} -> {res['cost_final']:.1f})",
         {
             "out": str(out_path),
             "preview_file": str(prev_path),
             "frames": int(clip.T),
             "iters": int(res["iters"]),
+            "kp_err_before_px": round(kp_before, 2),
+            "kp_err_after_px": round(kp_after, 2),
             "cost_init": round(float(res["cost_init"]), 4),
             "cost_final": round(float(res["cost_final"]), 4),
             "proportions": {k: round(float(v), 4) for k, v in res.get("proportions", {}).items()},

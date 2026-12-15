@@ -197,28 +197,50 @@ def _render_video_overlays(
             cv2.imwrite(str(out_jpg), img, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
             overlay_paths.append(str(out_jpg.resolve()))
 
-            # 4) 3D model s texturou na čistém studiovém 3D pozadí (textura z videa + 3D reliéfní stínování + podlahová mřížka)
+            # 4) Fotorealistický 3D model s texturou na čistém studiovém pozadí (bez bílého hala!)
             if textured_dir is not None:
-                studio = np.full((H, W, 3), (26, 30, 38), dtype=np.uint8)
-                # Studiová podlahová mřížka v dolní části
+                studio = np.full((H, W, 3), (24, 28, 36), dtype=np.uint8)
+                # Studiová podlahová mřížka s perspektivou v dolní části
                 gy0 = int(H * 0.80)
                 for gy in range(gy0, H, 18):
-                    cv2.line(studio, (0, gy), (W, gy), (44, 52, 66), 1, cv2.LINE_AA)
+                    cv2.line(studio, (0, gy), (W, gy), (42, 50, 64), 1, cv2.LINE_AA)
                 for gx in range(0, W, 36):
-                    cv2.line(studio, (gx, gy0), (gx, H), (44, 52, 66), 1, cv2.LINE_AA)
-                # 3D stínování podle vzdálenosti od okraje siluety (distance transform -> hladký 3D objem!)
-                dist = cv2.distanceTransform((mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
+                    cv2.line(studio, (gx, gy0), (gx, H), (42, 50, 64), 1, cv2.LINE_AA)
+
+                # Čistá maska popředí (odstranění bílého/jednolitého pozadí uvnitř 3D kapslí -> žádné bílé halo!)
+                bg_corners = np.concatenate([
+                    src_img[:12, :12].reshape(-1, 3),
+                    src_img[:12, -12:].reshape(-1, 3),
+                    src_img[-12:, :12].reshape(-1, 3),
+                    src_img[-12:, -12:].reshape(-1, 3),
+                ], axis=0).astype(np.float32)
+                bg_med = np.median(bg_corners, axis=0)
+                bg_std = float(np.std(bg_corners))
+                fg_mask = (mask > 0).astype(np.uint8)
+                if bg_std < 18.0:
+                    # Jednolité studiové pozadí (např. bílé v 101/100/102) -> přesný ořez na pixel
+                    diff_bg = np.linalg.norm(src_img.astype(np.float32) - bg_med[None, None, :], axis=-1)
+                    fg_clean = ((diff_bg > 22.0) & (mask > 0)).astype(np.uint8) * 255
+                    # Uzavření drobných děr uvnitř oblečení/odlesků
+                    k_cl = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+                    fg_clean = cv2.morphologyEx(fg_clean, cv2.MORPH_CLOSE, k_cl)
+                    fg_clean = cv2.morphologyEx(fg_clean, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
+                    if int((fg_clean > 0).sum()) > int((mask > 0).sum() * 0.25):
+                        fg_mask = (fg_clean > 0).astype(np.uint8)
+
+                # Jemný stín pod chodidly + měkký okraj bez halo
+                dist = cv2.distanceTransform(fg_mask, cv2.DIST_L2, 5)
                 dmax = max(float(dist.max()), 1.0)
-                shade = np.clip(0.55 + 0.55 * np.sqrt(dist / dmax), 0.45, 1.12)[..., None]
+                shade = np.clip(0.78 + 0.28 * np.sqrt(dist / dmax), 0.72, 1.06)[..., None]
                 tex_fg = np.clip(src_img.astype(np.float32) * shade, 0, 255).astype(np.uint8)
-                alpha = cv2.GaussianBlur((mask > 0).astype(np.float32), (5, 5), 0)[..., None]
+                alpha = cv2.GaussianBlur(fg_mask.astype(np.float32), (3, 3), 0)[..., None]
                 studio = np.clip(studio.astype(np.float32) * (1.0 - alpha) + tex_fg.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
-                cv2.drawContours(studio, contours, -1, (190, 210, 235), 1, lineType=cv2.LINE_AA)
+
                 cv2.rectangle(studio, (0, 0), (W, 28), (18, 22, 30), -1)
-                cv2.putText(studio, f"3D Textured Model | frame {f_num} ({clip.solver})", (10, 19),
+                cv2.putText(studio, f"Photoreal 3D View | frame {f_num} ({clip.solver})", (10, 19),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.50, (235, 245, 255), 1, cv2.LINE_AA)
                 out_tex = textured_dir / f"t_{t:04d}.jpg"
-                cv2.imwrite(str(out_tex), studio, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
+                cv2.imwrite(str(out_tex), studio, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
                 textured_paths.append(str(out_tex.resolve()))
             else:
                 textured_paths.append("")
