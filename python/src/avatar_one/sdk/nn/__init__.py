@@ -12,11 +12,12 @@ from avatar_one.sdk.nn.model import (
     build_model, fuse_shape, load_checkpoint, unpack, viterbi,
 )
 from avatar_one.sdk.nn.refine import clean_detections, refine_segment, solve_root_ls
-from avatar_one.sdk.nn.train import prepare_clip_inputs, train_step_teacher
+from avatar_one.sdk.nn.train import prepare_clip_inputs, train_on_clips, train_step_teacher
 
 __all__ = [
     "BODY", "BONES", "CONTACT_MODEL", "CONTACT_TO_CANONICAL", "DEFAULT", "K_HYP", "N_DOF", "N_KP", "SECTIONS",
     "VITERBI_WR", "Kin", "Mesh", "build_model", "clean_detections", "dqs", "fuse_shape", "gauss_nll", "huber",
     "load_checkpoint", "pose_kp", "predict_clip", "prepare_clip_inputs", "refine_segment", "rot6d_to_R",
-    "rotvec_to_R", "solve_root_ls", "synth_loss", "teacher_loss", "train_step_teacher", "unpack", "viterbi",
+    "rotvec_to_R", "solve_root_ls", "synth_loss", "teacher_loss", "train_on_clips", "train_step_teacher",
+    "unpack", "viterbi",
 ]
