@@ -78,7 +78,7 @@ void AvatarOneApp::syncOverlayImage() {
         }
     }
 
-    if (selected_tab_ == 3 && std::filesystem::exists(head_texture_path_) && loaded_head_tex_path_ != head_texture_path_) {
+    if (selected_tab_ == 2 && std::filesystem::exists(head_texture_path_) && loaded_head_tex_path_ != head_texture_path_) {
         if (head_texture_id_.valid()) {
             services_.images().release(head_texture_id_);
             head_texture_id_ = {};
@@ -107,8 +107,19 @@ void AvatarOneApp::reloadOutputsFromDisk() {
         }
     }
     if (std::filesystem::exists(preview_json_path_)) {
-        if (preview_clip_.loadFromFile(preview_json_path_)) {
-            playback_.resetForClip(preview_clip_);
+        PreviewFrame prev_frame;
+        const bool had_clip = !preview_clip_.empty();
+        if (had_clip) {
+            prev_frame = playback_.sampleFrame(preview_clip_);
+        }
+        PreviewClip loaded;
+        if (loaded.loadFromFile(preview_json_path_)) {
+            preview_clip_ = std::move(loaded);
+            if (had_clip) {
+                playback_.startTransitionFrom(prev_frame, preview_clip_, 0.45f);
+            } else {
+                playback_.resetForClip(preview_clip_);
+            }
             if (!preview_clip_.gestures.empty()) {
                 gestures_.items = preview_clip_.gestures;
             }
@@ -159,7 +170,7 @@ void AvatarOneApp::onFrameBegin(const FrameInfo& frame) {
     if (last_time_ > 0.0) {
         dt_s = static_cast<float>(frame.time - last_time_);
         controls_.tick(dt_s);
-        playback_.tick(dt_s, preview_clip_);
+        playback_.tick(dt_s, preview_clip_, controls_.walk_speed);
     }
     last_time_ = frame.time;
 
@@ -213,59 +224,68 @@ void AvatarOneApp::drawClipSelector(Ui& ui, Box box, bool busy) {
 
 void AvatarOneApp::drawGestureController(Ui& ui, Box box, bool busy) {
     float y = box.y;
-    ui.place({box.x, y, box.w, 20.f});
-    ui.textFont(Font::Label, "Gestures (trigger live 3D animation or add to Behavior Cues):", Ink::Label);
-    y += 22.f;
+    // Studio locomotion & arm controls (Infinite Treadmill + live arm offsets)
+    const float sw = std::min(box.w * 0.48f, 260.f);
+    const float rx = box.x + sw + 12.f;
+
+    ui.place({box.x, y, 130.f, 22.f});
+    if (ui.button("btn_treadmill", controls_.treadmill_mode ? "Treadmill: ON" : "Treadmill: OFF").clicked) {
+        controls_.treadmill_mode = !controls_.treadmill_mode;
+    }
+    ui.place({box.x + 138.f, y, std::max(140.f, box.w - 140.f), 22.f});
+    ui.sliderFloat("sl_walk_spd", "Walk speed", controls_.walk_speed, SliderSpec{0.f, 2.5f, 1.f, "%.2fx"});
+    y += 26.f;
+
+    ui.place({box.x, y, sw, 22.f});
+    ui.sliderFloat("sl_arm_l", "Arm L lift", controls_.arm_l_lift, SliderSpec{-0.5f, 1.f, 0.f, "%.2f"});
+    ui.place({rx, y, sw, 22.f});
+    ui.sliderFloat("sl_arm_r", "Arm R lift", controls_.arm_r_lift, SliderSpec{-0.5f, 1.f, 0.f, "%.2f"});
+    y += 26.f;
+
+    ui.place({box.x, y, sw, 22.f});
+    ui.sliderFloat("sl_arm_spr", "Arm spread", controls_.arm_spread, SliderSpec{-0.4f, 0.8f, 0.f, "%.2f"});
+    ui.place({rx, y, sw, 22.f});
+    ui.sliderFloat("sl_jaw", "Jaw open", controls_.jaw_open, SliderSpec{0.f, 1.f, 0.f, "%.2f"});
+    y += 26.f;
+
+    ui.place({box.x, y, sw, 22.f});
+    ui.sliderFloat("sl_smile", "Smile", controls_.smile, SliderSpec{0.f, 1.f, 0.15f, "%.2f"});
+    ui.place({rx, y, sw, 22.f});
+    ui.sliderFloat("sl_brow", "Brow raise", controls_.brow_raise, SliderSpec{-1.f, 1.f, 0.f, "%.2f"});
+    y += 26.f;
 
     const char* g_ids[5] = {"g_nod", "g_shake", "g_shrug", "g_tilt", "g_open"};
     const char* g_names[5] = {"nod", "shake", "shrug", "tilt", "open_hands"};
-    const float bw = std::min(106.f, (box.w - 32.f) / 5.f);
+    const float bw = std::min(104.f, (box.w - 32.f) / 5.f);
     for (int i = 0; i < 5; ++i) {
-        ui.place({box.x + static_cast<float>(i) * (bw + 6.f), y, bw, 26.f});
+        ui.place({box.x + static_cast<float>(i) * (bw + 6.f), y, bw, 24.f});
         if (ui.button(g_ids[i], g_names[i]).clicked) {
             controls_.triggerGesture(g_names[i]);
         }
     }
-    y += 32.f;
-
-    const float sw = std::min(box.w * 0.48f, 260.f);
-    const float rx = box.x + sw + 12.f;
-
-    ui.place({box.x, y, sw, 22.f});
-    ui.sliderFloat("sl_jaw", "Jaw open", controls_.jaw_open, SliderSpec{0.f, 1.f, 0.f, "%.2f"});
-    ui.place({rx, y, sw, 22.f});
-    ui.sliderFloat("sl_smile", "Smile", controls_.smile, SliderSpec{0.f, 1.f, 0.15f, "%.2f"});
-    y += 26.f;
-
-    ui.place({box.x, y, sw, 22.f});
-    ui.sliderFloat("sl_brow", "Brow raise", controls_.brow_raise, SliderSpec{-1.f, 1.f, 0.f, "%.2f"});
-    ui.place({rx, y, sw, 22.f});
-    ui.sliderFloat("sl_blink", "Blink", controls_.blink, SliderSpec{0.f, 1.f, 0.f, "%.2f"});
-    y += 26.f;
-
-    ui.place({box.x, y, sw, 22.f});
-    ui.sliderFloat("sl_gyaw", "Gaze yaw", controls_.gaze_yaw, SliderSpec{-0.6f, 0.6f, 0.f, "%.2f"});
-    ui.place({rx, y, sw, 22.f});
-    ui.sliderFloat("sl_gpitch", "Gaze pitch", controls_.gaze_pitch, SliderSpec{-0.4f, 0.4f, 0.f, "%.2f"});
     y += 30.f;
 
     // Multi-cue Behavior editor bar
     char cue_btn[64];
     std::snprintf(cue_btn, sizeof(cue_btn), "+ Add Cue (%zu)", controls_.cues.size());
-    ui.place({box.x, y, 125.f, 26.f});
+    ui.place({box.x, y, 122.f, 24.f});
     if (ui.button("btn_add_cue", cue_btn).clicked) {
         controls_.addCurrentCue();
     }
-    ui.place({box.x + 131.f, y, 76.f, 26.f});
+    ui.place({box.x + 128.f, y, 68.f, 24.f});
     if (ui.button("btn_undo_cue", "Undo").clicked) {
         controls_.removeLastCue();
     }
-    ui.place({box.x + 213.f, y, 86.f, 26.f});
+    ui.place({box.x + 202.f, y, 74.f, 24.f});
     if (ui.button("btn_reset_expr", "Reset").clicked) {
         controls_.resetExpression();
         controls_.clearCues();
+        controls_.walk_speed = 1.0f;
+        controls_.arm_l_lift = 0.0f;
+        controls_.arm_r_lift = 0.0f;
+        controls_.arm_spread = 0.0f;
     }
-    ui.place({box.x + 305.f, y, 195.f, 26.f});
+    ui.place({box.x + 282.f, y, 195.f, 24.f});
     if (ui.button("btn_export_beh", "Save & Run Behavior -> 3D").clicked && !busy) {
         const std::filesystem::path out_file = resolveOutPath(config_.repo_root, "out/editor_behavior.json");
         std::error_code ec;
@@ -283,13 +303,10 @@ void AvatarOneApp::drawGestureController(Ui& ui, Box box, bool busy) {
             startAction("run-behavior", args);
         }
     }
-    y += 34.f;
+    y += 30.f;
 
-    // Real extracted gestures from gestures.json (click to play that exact clip segment in 3D!)
+    // Real extracted gestures from preview_frames.json / gestures.json
     if (!gestures_.items.empty()) {
-        ui.place({box.x, y, box.w, 20.f});
-        ui.textFont(Font::Label, "Extracted Real Gestures (click to play segment in 3D):", Ink::Label);
-        y += 22.f;
         const size_t max_show = std::min<size_t>(gestures_.items.size(), 4);
         const float gw = std::min(140.f, (box.w - 24.f) / static_cast<float>(max_show));
         for (size_t i = 0; i < max_show; ++i) {
@@ -349,19 +366,9 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
             startAction("fit-body", args);
         }
     } else if (selected_tab_ == 2) {
-        ui.place({box.x, box.y, 195.f, 30.f});
-        if (ui.button("btn_train_nn", "Train NN (selected clip)").clicked) {
-            std::vector<std::string> args = {"train-nn", "--steps", "20"};
-            if (sel != nullptr && !sel->arrays_path.empty()) {
-                args.push_back("--arrays");
-                args.push_back(sel->arrays_path);
-            }
-            startAction("train-nn", args);
-        }
-    } else if (selected_tab_ == 3) {
         ui.place({box.x, box.y, 210.f, 30.f});
         if (ui.button("btn_fit_head", "Fit Head + 4K Texture").clicked) {
-            std::vector<std::string> args = {"fit-head", "--out-dir", resolveOutPath(config_.repo_root, "out")};
+            std::vector<std::string> args = {"fit-head", "--out-dir", resolveOutPath(config_.repo_root, "data/derived/editor")};
             if (sel != nullptr) {
                 if (!sel->meta_dir.empty()) {
                     args.push_back("--meta-dir");
@@ -373,6 +380,30 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
                 }
             }
             startAction("fit-head", args);
+        }
+    } else if (selected_tab_ == 3) {
+        const auto checked = catalog_.checkedArraysPaths();
+        char tlbl[64];
+        if (!checked.empty()) {
+            std::snprintf(tlbl, sizeof(tlbl), "Train NN (%zu checked clips)", checked.size());
+        } else {
+            std::snprintf(tlbl, sizeof(tlbl), "Train NN (selected clip)");
+        }
+        ui.place({box.x, box.y, 205.f, 30.f});
+        if (ui.button("btn_train_nn", tlbl).clicked) {
+            std::vector<std::string> args = {"train-nn", "--steps", "20"};
+            if (!checked.empty()) {
+                args.push_back("--arrays");
+                for (const auto& p : checked) args.push_back(p);
+            } else if (sel != nullptr && !sel->arrays_path.empty()) {
+                args.push_back("--arrays");
+                args.push_back(sel->arrays_path);
+            }
+            startAction("train-nn", args);
+        }
+        ui.place({box.x + 213.f, box.y, 170.f, 30.f});
+        if (ui.button("btn_infer_nn", "Infer FitNet -> 3D").clicked && sel != nullptr && !sel->arrays_path.empty()) {
+            startAction("infer-nn", {"infer-nn", "--arrays", sel->arrays_path, "--out", preview_json_path_});
         }
     } else if (selected_tab_ == 4) {
         ui.place({box.x, box.y, 195.f, 30.f});
@@ -454,11 +485,11 @@ void AvatarOneApp::draw(Ui& ui) {
     ui.place({hdr.x + 178.f, hdr.y + 7.f, hdr.w - 184.f, 22.f});
     ui.textFont(Font::Title, "Unified 3D Motion, NN, Body, Head & Behavior Editor", Ink::Text);
 
-    // 5 Workflow Tabs
+    // 5-Step Studio Workflow Tabs
     const Box tab_row = layout.row(1);
-    const char* tab_ids[5] = {"t_wf", "t_mot", "t_nn", "t_head", "t_beh"};
-    const char* tab_names[5] = {"Workflow", "Motion & Body", "Train NN", "Head & 4K Tex", "Behavior & Gestures"};
-    const float tab_w = std::min(185.f, (tab_row.w - 32.f) / 5.f);
+    const char* tab_ids[5] = {"t_wf", "t_mot", "t_head", "t_nn", "t_beh"};
+    const char* tab_names[5] = {"1. Import & Analyze", "2. Body & Motion", "3. Head & Mimic", "4. Train NN", "5. 3D Studio"};
+    const float tab_w = std::min(190.f, (tab_row.w - 32.f) / 5.f);
     for (int i = 0; i < 5; ++i) {
         ui.place({tab_row.x + static_cast<float>(i) * (tab_w + 8.f), tab_row.y + 2.f, tab_w, 28.f});
         if (ui.button(tab_ids[i], tab_names[i]).clicked) {
@@ -483,22 +514,46 @@ void AvatarOneApp::draw(Ui& ui) {
 
     float y = left_col.y + 74.f;
     if (selected_tab_ == 0 && !catalog_.clips.empty()) {
-        // Clickable real clip list on Workflow tab
-        ui.place({left_col.x, y, left_col.w, 20.f});
-        ui.textFont(Font::Label, "Available Real Clips (click to select & preview in 3D):", Ink::Label);
-        y += 22.f;
-        const size_t max_clips = std::min<size_t>(catalog_.clips.size(), 6);
-        for (size_t i = 0; i < max_clips; ++i) {
-            const auto& c = catalog_.clips[i];
+        // Category filter bar + multi-select controls
+        const char* f_ids[4] = {"flt_all", "flt_body", "flt_head", "flt_gest"};
+        const char* f_vals[4] = {"all", "body_motion", "face_head", "gesture"};
+        const char* f_lbls[4] = {"All", "Body", "Head", "Gesture"};
+        for (int i = 0; i < 4; ++i) {
+            ui.place({left_col.x + static_cast<float>(i) * 74.f, y, 70.f, 22.f});
+            if (ui.button(f_ids[i], f_lbls[i]).clicked) {
+                catalog_.category_filter = f_vals[i];
+            }
+        }
+        ui.place({left_col.x + 304.f, y, 76.f, 22.f});
+        if (ui.button("btn_chk_all", "Check All").clicked) {
+            catalog_.checkAllFiltered(true);
+        }
+        ui.place({left_col.x + 384.f, y, 64.f, 22.f});
+        if (ui.button("btn_chk_clr", "Clear").clicked) {
+            catalog_.checkAllFiltered(false);
+        }
+        y += 26.f;
+
+        const auto filt = catalog_.filteredIndices();
+        const size_t max_clips = std::min<size_t>(filt.size(), 6);
+        for (size_t row = 0; row < max_clips; ++row) {
+            const int ci = filt[row];
+            const auto& c = catalog_.clips[static_cast<size_t>(ci)];
+            char chk_id[32];
             char cid[32];
-            char clbl[160];
-            std::snprintf(cid, sizeof(cid), "clip_row_%zu", i);
-            std::snprintf(clbl, sizeof(clbl), "%s%s  (%d fr)",
-                          static_cast<int>(i) == catalog_.selected_index ? "> " : "  ",
-                          c.name.c_str(), c.frames);
-            ui.place({left_col.x, y, std::min(left_col.w, 420.f), 22.f});
+            char clbl[180];
+            std::snprintf(chk_id, sizeof(chk_id), "chk_%d", ci);
+            std::snprintf(cid, sizeof(cid), "clip_row_%d", ci);
+            std::snprintf(clbl, sizeof(clbl), "%s[%s] %s (%d fr)",
+                          ci == catalog_.selected_index ? "> " : "  ",
+                          c.category.c_str(), c.name.c_str(), c.frames);
+            ui.place({left_col.x, y, 36.f, 22.f});
+            if (ui.button(chk_id, c.checked ? "[x]" : "[ ]").clicked) {
+                catalog_.toggleChecked(ci);
+            }
+            ui.place({left_col.x + 40.f, y, std::min(left_col.w - 40.f, 420.f), 22.f});
             if (ui.button(cid, clbl).clicked) {
-                catalog_.selected_index = static_cast<int>(i);
+                catalog_.selected_index = ci;
                 controls_.clip_path = c.arrays_path;
                 if (!busy && !c.arrays_path.empty()) {
                     startAction("export-preview", {"export-preview", "--arrays", c.arrays_path, "--out", preview_json_path_});
@@ -507,7 +562,7 @@ void AvatarOneApp::draw(Ui& ui) {
             y += 24.f;
         }
         y += 6.f;
-    } else if (selected_tab_ == 3 && head_summary_.loaded) {
+    } else if (selected_tab_ == 2 && head_summary_.loaded) {
         char hbuf[220];
         std::snprintf(hbuf, sizeof(hbuf), "Head Fit [%s]: holdout_lm=%.2f px | sdf=%.2f px | flips=%d | 4K cov=%.1f%% (%d views)",
                       head_summary_.subject.c_str(), head_summary_.holdout_lm_px, head_summary_.sdf_px,
@@ -559,7 +614,7 @@ void AvatarOneApp::draw(Ui& ui) {
     PreviewRenderOptions ropts;
     ropts.show_capsules = show_capsules_;
     ropts.show_video_compare = show_video_compare_;
-    ropts.show_head_texture = (selected_tab_ == 3 && head_texture_id_.valid());
+    ropts.show_head_texture = (selected_tab_ == 2 && head_texture_id_.valid());
     ropts.overlay_image_id = overlay_image_id_;
     ropts.head_texture_id = head_texture_id_;
     drawAvatarPreview3D(
