@@ -492,7 +492,11 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
     } else if (selected_tab_ == 2) {
         ui.place({box.x, box.y, 210.f, 30.f});
         if (ui.button("btn_fit_head", "Fit Head + 4K Texture").clicked) {
-            std::vector<std::string> args = {"fit-head", "--out-dir", resolveOutPath(config_.repo_root, "data/derived/editor")};
+            std::vector<std::string> args = {
+                "fit-head",
+                "--out-dir", resolveOutPath(config_.repo_root, "data/derived/editor"),
+                "--bake-res", "1024",
+            };
             if (sel != nullptr) {
                 if (!sel->meta_dir.empty()) {
                     args.push_back("--meta-dir");

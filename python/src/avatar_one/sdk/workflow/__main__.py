@@ -399,15 +399,38 @@ def _cmd_fit_head(args) -> int:
         HeadViewObservation,
         build_default_head_basis,
         fit_head_multiview,
+        resolve_default_head_template,
         run_turnaround_head_fit_and_bake,
     )
 
-    out_dir = pathlib.Path(args.out_dir) if args.out_dir else (REPO / "data" / "derived" / "editor" / "head")
+    out_dir = pathlib.Path(args.out_dir) if args.out_dir else (REPO / "data" / "derived" / "editor")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     meta_dir = pathlib.Path(args.meta_dir) if args.meta_dir else None
     video_path = pathlib.Path(args.video) if args.video else None
-    tpl_mesh_path = pathlib.Path(args.template_mesh) if args.template_mesh else None
+    tpl_mesh_path = pathlib.Path(args.template_mesh) if args.template_mesh else resolve_default_head_template(REPO)
+
+    # Auto-pick best real head clip (prefer face_head or largest head_yaw_span_deg) if not explicitly passed
+    if (meta_dir is None or video_path is None):
+        idx_file = REPO / "data" / "derived" / "editor" / "clips_index.json"
+        if idx_file.is_file():
+            try:
+                idx_data = json.loads(idx_file.read_text(encoding="utf-8"))
+                valid_clips = []
+                for c in idx_data.get("clips", []):
+                    md = pathlib.Path(c.get("meta_dir", "")) if c.get("meta_dir") else None
+                    vp = pathlib.Path(c.get("video_path", "")) if c.get("video_path") else None
+                    if md and md.is_dir() and vp and vp.is_file():
+                        valid_clips.append((c.get("category") == "face_head", float(c.get("head_yaw_span_deg", 0.0)), md, vp))
+                if valid_clips:
+                    valid_clips.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                    _, _, md, vp = valid_clips[0]
+                    if meta_dir is None:
+                        meta_dir = md
+                    if video_path is None:
+                        video_path = vp
+            except Exception:
+                pass
 
     if meta_dir and meta_dir.is_dir() and video_path and video_path.is_file() and tpl_mesh_path and tpl_mesh_path.is_file():
         emit_event("head.init", "running", 0.15, f"multi-view turnaround fit ({meta_dir.name})")
@@ -416,12 +439,13 @@ def _cmd_fit_head(args) -> int:
         triangles = np.asarray(m["triangles"], dtype=np.int32)
         landmarks = json.loads(str(m["landmarks"])) if "landmarks" in m else {}
         uv = np.asarray(m["uv"], dtype=np.float64) if "uv" in m else None
+        bake_res_px = int(args.bake_res) if int(args.bake_res) > 0 else 1024
 
         fit_res, bake_res, summary = run_turnaround_head_fit_and_bake(
             meta_dir=meta_dir, video_path=video_path,
             template_positions=positions, template_triangles=triangles,
             template_landmarks=landmarks, template_uv=uv,
-            max_views=int(args.max_views), bake_resolution=int(args.bake_res),
+            max_views=int(args.max_views), bake_resolution=bake_res_px,
         )
         np.savez_compressed(
             out_dir / "head_deformed.npz",
@@ -432,7 +456,18 @@ def _cmd_fit_head(args) -> int:
         )
         if bake_res is not None:
             import cv2
-            cv2.imwrite(str(out_dir / "head_texture.png"), cv2.cvtColor(bake_res.texture_rgb, cv2.COLOR_RGB2BGR))
+            rgb_u8 = np.clip(bake_res.color_rgb * 255.0, 0.0, 255.0).astype(np.uint8)
+            cv2.imwrite(str(out_dir / "head_texture.png"), cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2BGR))
+        # Normalize top-level metrics for avatar-one-gui HeadFitSummary
+        holdout_after = summary.get("holdout_after") or summary.get("fit_after") or {}
+        step = max(1, len(fit_res.positions) // 220)
+        summary["subject"] = meta_dir.name
+        summary["holdout_lm_px"] = float(holdout_after.get("landmark_mean_px", 0.0))
+        summary["sdf_px"] = float(holdout_after.get("silhouette_sdf_px", 0.0))
+        summary["flips"] = int(summary.get("flipped_triangles", 0))
+        summary["bake_coverage"] = float(summary.get("bake_coverage_pct") or 0.0) / 100.0
+        summary["n_views"] = int(summary.get("views_selected", 0))
+        summary["preview_points"] = np.round(fit_res.positions[::step], 4).tolist()
     else:
         # Syntetická multi-view demonstrace pro rychlé ověření v editoru bez nutnosti 4K videa
         emit_event("head.init", "running", 0.2, "spouštím syntetický multi-view C2 fit hlavy (demo)")
@@ -783,7 +818,7 @@ def main() -> None:
     p_hd.add_argument("--video", type=str, default="")
     p_hd.add_argument("--template-mesh", type=str, default="")
     p_hd.add_argument("--max-views", type=int, default=8)
-    p_hd.add_argument("--bake-res", type=int, default=0)
+    p_hd.add_argument("--bake-res", type=int, default=1024)
     p_hd.add_argument("--out-dir", type=str, default="")
 
     p_bh = sub.add_parser("run-behavior", help="Spustí programovatelný scénář chování a výrazů (ithaca-behavior/1)")
