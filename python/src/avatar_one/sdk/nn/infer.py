@@ -1,0 +1,118 @@
+"""Jednotné inferenční API `sdk.nn.infer`: z 2D detekcí a kamery vrací kanonický `MotionClip/1`."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import torch
+from scipy.spatial.transform import Rotation
+
+from avatar_one.sdk.core.motion import MotionClip
+from avatar_one.sdk.nn import model as FN
+from avatar_one.sdk.nn.kin import Kin
+from avatar_one.sdk.nn.refine import clean_detections, refine_segment
+
+
+def predict_clip(
+    kp2d: np.ndarray,
+    score: np.ndarray,
+    f_t: np.ndarray,
+    cx_t: np.ndarray,
+    cy_t: np.ndarray,
+    model,
+    kin: Kin | None = None,
+    frames: np.ndarray | None = None,
+    fps: float = 30.0,
+    width: float = 1920.0,
+    height: float = 1080.0,
+    height_m: float = 1.70,
+    viterbi_r: float = FN.VITERBI_WR,
+    refine_steps: int = 50,
+    ground_R: np.ndarray | None = None,
+    ground_shift: np.ndarray | None = None,
+    ground_d: float = 0.0,
+) -> MotionClip:
+    """Spustí FitNet + Viterbi (w_r) + volitelné `refine_segment` a vrátí kanonický `MotionClip/1`.
+
+    `kp2d` (T, 25, 2), `score` (T, 25), `f_t/cx_t/cy_t` (T,) v px zdroje.
+    Výstupní `MotionClip` má `root_pos`/`root_rot` v rámu podlahy (`ground_R/shift/d`) a kanonické
+    `contact_pts` (T, 4) v pořadí `[heel_l, toe_l, heel_r, toe_r]` + `contact_feet` (T, 2) `[L, R]`.
+    """
+    kin = kin or Kin()
+    dev = kin.offset.device
+    ix = {n: i for i, n in enumerate(kin.kp_names)}
+    T = len(kp2d)
+    fr = np.arange(T, dtype=np.int32) if frames is None else np.asarray(frames, dtype=np.int32)
+    f_t = np.broadcast_to(np.asarray(f_t, dtype=np.float32), (T,)).copy()
+    cx_t = np.broadcast_to(np.asarray(cx_t, dtype=np.float32), (T,)).copy()
+    cy_t = np.broadcast_to(np.asarray(cy_t, dtype=np.float32), (T,)).copy()
+
+    kp_c, w_c = clean_detections(kp2d, score, ix)
+    flow = np.zeros_like(kp_c)
+    if T > 1:
+        flow[:-1] = kp_c[1:] - kp_c[:-1]
+    rays = np.stack([(kp_c[..., 0] - cx_t[:, None]) / np.maximum(f_t[:, None], 1.0),
+                     (kp_c[..., 1] - cy_t[:, None]) / np.maximum(f_t[:, None], 1.0)], -1) * (w_c > 0)[..., None]
+    fl = np.clip(flow / np.maximum(f_t[:, None, None], 1.0) * 100.0 * (w_c > 0)[..., None], -10.0, 10.0)
+    kp_in = torch.tensor(np.concatenate([rays, w_c[..., None], fl], -1).reshape(1, T, -1), dtype=torch.float32, device=dev)
+
+    cam0 = np.array([
+        math.log(max(float(f_t[0]) / max(height, 1.0), 1e-3)), math.log(0.1), 1.0,
+        1.0 / 1.7, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, width / max(height, 1.0),
+    ], dtype=np.float32)
+    stab = np.zeros((T, 4), dtype=np.float32)
+    stab[:, 0] = np.log(np.maximum(f_t, 1.0) / max(float(f_t[0]), 1.0))
+    stab[:, 1] = (cx_t - cx_t[0]) / max(height, 1.0)
+    stab[:, 2] = (cy_t - cy_t[0]) / max(height, 1.0)
+    cam_in = torch.tensor(np.concatenate([np.repeat(cam0[None], T, 0), stab], -1)[None], dtype=torch.float32, device=dev)
+    shape_in = torch.zeros(1, len(FN.SHAPE_IN), dtype=torch.float32, device=dev)
+    is_cnn = str(getattr(model, "variant", {}).get("img", "vec")) == "cnn"
+    im_in = torch.zeros(1, T, len(FN.IMG_CH), *FN.CROP, dtype=torch.float32, device=dev) if is_cnn \
+        else torch.zeros(1, T, FN.D_VEC_IMG, dtype=torch.float32, device=dev)
+
+    model.eval()
+    with torch.no_grad():
+        out = model(kp_in, im_in, cam_in, shape_in)
+        q, R, logz, ray, cl = FN.unpack(out["hyp"])
+        conf = torch.softmax(cl, -1)[0].cpu().numpy()
+        q_all = q[0].cpu().numpy()
+        R_all = R[0].cpu().numpy()
+        order_all = (out["order"][0] > 0).cpu().numpy()
+        path = FN.viterbi(-np.log(conf + 1e-9), q_all, order_all, R_hyp=R_all, w_r=viterbi_r)
+        ar = np.arange(T)
+        q_sel = q_all[ar, path]
+        R_sel = R_all[ar, path]
+        z_sel = np.exp(logz[0].cpu().numpy()[ar, path])
+        pel_sel = np.concatenate([ray[0].cpu().numpy()[ar, path] * z_sel[:, None], z_sel[:, None]], -1)
+        bone = np.exp(out["bones"][0, :len(FN.BONES)].cpu().numpy())
+        cp_model = torch.sigmoid(out["contact"][0]).cpu().numpy() if "contact" in out else np.full((T, 4), 0.5, np.float32)
+
+    if refine_steps > 0:
+        q_sel, R_sel, pel_sel = refine_segment(
+            q_sel, R_sel, pel_sel, bone, kp_c, w_c, f_t, cx_t, cy_t,
+            kin, fps=fps, contact_prob=cp_model if "contact" in out else None, steps=refine_steps, H=height_m,
+        )
+
+    # OpenCV kamera → SDK kamera (×(-1,-1,1)) → rám podlahy přes MotionClip.set_from_camera_frame
+    off0 = kin.offset[0].cpu().numpy() * height_m
+    p_cv = pel_sel - np.einsum("nij,j->ni", R_sel, off0)
+    F = np.diag([-1.0, -1.0, 1.0])
+    p_sdk = p_cv @ F
+    R_sdk = np.einsum("ij,njk->nik", F, R_sel)
+    rv_sdk = Rotation.from_matrix(R_sdk).as_rotvec()
+
+    Rg = np.eye(3) if ground_R is None else np.asarray(ground_R, dtype=np.float64)
+    sh = np.zeros(3) if ground_shift is None else np.asarray(ground_shift, dtype=np.float64)
+    mc = MotionClip(
+        frames=fr, fps=fps, q=np.zeros_like(q_sel, dtype=np.float64),
+        root_pos=np.zeros((T, 3), dtype=np.float64), root_rot=np.zeros((T, 3), dtype=np.float64),
+        height=height_m, ground_R=Rg, ground_shift=sh, ground_d=ground_d,
+        solver="fitnet/1+refine" if refine_steps > 0 else "fitnet/1",
+    )
+    mc.set_from_camera_frame(p_sdk, rv_sdk, q_sel)
+    # Kanonické kontakty: [heel_l, toe_l, heel_r, toe_r] a [L, R]
+    cp_can = (cp_model[:, list(FN.CONTACT_TO_CANONICAL)] > 0.5).astype(np.uint8)
+    mc.contact_pts = cp_can
+    mc.contact_feet = np.stack([cp_can[:, 0] | cp_can[:, 1], cp_can[:, 2] | cp_can[:, 3]], -1).astype(np.uint8)
+    return mc
