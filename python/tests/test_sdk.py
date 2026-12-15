@@ -12,8 +12,9 @@ from avatar_one.sdk.core import (
     Camera, HeadBank, HeadPoseTrack, MotionClip, Pose,
     center_of_mass, keypoint_positions, load_a4_warm_start, load_template,
 )
+from avatar_one.sdk.events import AvatarIntent, AvatarPerception
 from avatar_one.sdk.fit import spacetime as st
-from avatar_one.sdk.workflow import Review, emit_event
+from avatar_one.sdk.workflow import Pipeline, Review, Stage, emit_event, evaluate_metrics, rate_metric
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 TPL = load_template(REPO / "templates" / "species" / "human-ragdoll.json")
@@ -130,3 +131,35 @@ def test_spacetime_converges_standalone():
     res = st.solve_spacetime(TPL, rp_init, rr_init, q_init, kp_list, [cam] * T, 1.70, fps=30.0,
                              cfg=st.SpaceTimeConfig(max_iters=12, use_viterbi=False))
     assert res["cost_final"] < res["cost_init"] * 0.25
+
+
+def test_pipeline_and_brain_events():
+    seen = []
+
+    def s1(ctx):
+        seen.append("s1")
+        ctx["x"] = 42
+        return Review("ok", metrics={"kp_pct": 0.8})
+
+    def s2(ctx):
+        seen.append(f"s2:{ctx['x']}")
+        return Review("ok")
+
+    out = Pipeline([Stage("fit.motion", "Motion", s1), Stage("fit.head", "Head", s2)]).run({})
+    assert seen == ["s1", "s2:42"]
+    assert out["fit.motion"].verdict == "ok" and out["fit.head"].verdict == "ok"
+
+    intent = AvatarIntent(turn_id=1, phase="speaking", spoken_text="Ahoj", stance="confident",
+                          polarity="yes", gesture_hint="nod", gaze_hint="user", mood={"smile": 0.5})
+    line = intent.to_ndjson()
+    intent2 = AvatarIntent.from_ndjson(line)
+    assert intent2.to_dict()["format"] == "ithaca-avatar-intent/1"
+    assert intent2.gesture_hint == "nod" and intent2.mood["smile"] == 0.5
+    perc = AvatarPerception(playback_event="speaking_started", turn_id=1, speaking=True)
+    assert perc.to_dict()["format"] == "ithaca-avatar-perception/1" and perc.speaking is True
+    assert rate_metric("kp_pct", 0.85) == "ok"
+    assert rate_metric("iou_cap", 0.80) == "ok"
+    v_ok, _ = evaluate_metrics({"kp_pct": 0.9, "iou_cap": 0.80, "anat": 0.005, "com_teeth": 0})
+    assert v_ok == "ok"
+    v_rej, _ = evaluate_metrics({"kp_pct": 5.5, "anat": 0.05, "com_teeth": 5})
+    assert v_rej == "reject"

@@ -489,6 +489,8 @@ class SpaceTimeConfig:
     head_kp_boost: float = 1.6   # vyšší váha 2D bodů hlavy/obličeje (malá základna -> citlivé na rotaci)
     head_dof_smooth: float = 2.6 # násobek úhlového vyhlazení pro krk a atlas (proti kývání hlavy)
     still_boost: float = 3.0     # zesílení vyhlazení v klidových snímcích (nízký tok)
+    fit_proportions: bool = False # sdílená optimalizace proporcí (ramena + končetiny) přes celý klip
+    w_prop_prior: float = 0.10   # Vitruviánský prior délek kostí kolem 1,0 (σ ~ 12 %)
     lm_init: float = 1e-2
     tol: float = 1e-5
     use_viterbi: bool = True     # Stupeň 1: globální vyřešení diskrétních přeskoků před LM
@@ -711,6 +713,85 @@ def viterbi_disambiguate(
                     info["arm_flips_fixed"] += 1
 
     return q_out, kp_out, info
+
+
+# --------------------------------------------------------------------------- Sdílené proporce přes celý klip
+
+PROP_GROUPS: list[tuple[str, tuple[str, ...], tuple[float, float]]] = [
+    ("clavicle", ("clavicle",), (0.68, 1.22)),          # šířka ramen (modelky často 0,75–0,88× šablony)
+    ("upperarm", ("upperarm",), (0.82, 1.18)),
+    ("forearm", ("forearm",), (0.82, 1.18)),
+    ("thigh", ("thigh",), (0.84, 1.16)),
+    ("shank", ("shank",), (0.84, 1.16)),
+    ("torso", ("spine_lower", "spine_upper"), (0.85, 1.15)),
+]
+
+
+def _scales_to_template_dict(x: np.ndarray) -> dict[str, float]:
+    out = {}
+    for val, (_name, segs, _b) in zip(x, PROP_GROUPS):
+        for s in segs:
+            out[s] = float(val)
+    return out
+
+
+def optimize_clip_proportions(
+    template: Template,
+    root_pos: np.ndarray,
+    root_rot: np.ndarray,
+    q: np.ndarray,
+    kp_target: np.ndarray,
+    kp_weight: np.ndarray,
+    person_h: np.ndarray,
+    cams: list[Camera],
+    height: float,
+    huber_kp: float = 0.035,
+    w_prior: float = 0.35,
+) -> tuple[Template, dict[str, float]]:
+    """Sdílená optimalizace 6 skupin délek kostí (šířka ramen, paže, nohy, trup) přes všechny snímky klipu.
+
+    Všech T snímků hlasuje pro pouhých 6 skalárních poměrů (s Vitruviánským priorem kolem 1,0).
+    Řeší příčinu torze trupu (příliš široká ramena obecné šablony) a zlepšuje 2D i 3D shodu.
+    """
+    from scipy.optimize import least_squares
+    from avatar_one.sdk.core.species import with_proportions
+
+    T = len(q)
+    lo = np.array([g[2][0] for g in PROP_GROUPS], float)
+    hi = np.array([g[2][1] for g in PROP_GROUPS], float)
+    x0 = np.ones(len(PROP_GROUPS), float)
+
+    # Podvzorkovat nejvýš 25 rovnoměrných snímků pro bleskový výpočet (< 0,15 s)
+    sub = np.linspace(0, T - 1, min(T, 25)).astype(int)
+    rp_s, rr_s, q_s = root_pos[sub], root_rot[sub], q[sub]
+    kt_s, kw_s, ph_s = kp_target[sub], kp_weight[sub], person_h[sub]
+    cams_s = [cams[i] for i in sub]
+
+    def res(x):
+        tpl_x = with_proportions(template, _scales_to_template_dict(x))
+        km_x = KinematicModel(tpl_x)
+        fk_x = km_x.fk_batch(rp_s, rr_s, q_s, height)
+        K_x = fk_x["K"]
+        parts = []
+        for i in range(len(sub)):
+            vis = kw_s[i] > 0
+            if not vis.any():
+                continue
+            uv, _ = cams_s[i].project(K_x[i, vis])
+            diff = (uv - kt_s[i, vis]) / ph_s[i]
+            rn = np.linalg.norm(diff, axis=1)
+            w = _huber_weights(rn, huber_kp) * kw_s[i, vis] * 12.0
+            parts.append((diff * w[:, None]).ravel())
+        # Vitruviánský prior kolem 1,0 (kalibrovaný vůči w_kp=12: 10% odchylka ~ 1px přes klip)
+        prior_r = w_prior * np.sqrt(max(len(sub), 1)) * (x - 1.0)
+        parts.append(prior_r)
+        return np.concatenate(parts) if parts else prior_r
+
+    r = least_squares(res, x0, bounds=(lo, hi), max_nfev=35)
+    best_x = np.clip(r.x, lo, hi)
+    scales_named = {g[0]: round(float(v), 4) for g, v in zip(PROP_GROUPS, best_x)}
+    tpl_opt = with_proportions(template, _scales_to_template_dict(best_x))
+    return tpl_opt, scales_named
 
 
 # --------------------------------------------------------------------------- Stupeň 2: Řídký pásový LM řešič
@@ -1234,11 +1315,23 @@ def solve_spacetime(
     cost_init = cost
     lam = cfg.lm_init
     history = [float(cost)]
+    proportions_opt: dict[str, float] = {g[0]: 1.0 for g in PROP_GROUPS}
+    mid_iter = max(4, cfg.max_iters // 2)
 
     for it in range(cfg.max_iters):
-        # V polovině běhu přepočítat kontakty chodidel z vyčištěné trajektorie (zbaví se falešných/chybějících opor)
-        if auto_contacts and it == max(4, cfg.max_iters // 2):
+        # Brzký odhad sdílených proporcí (it == 0, než klouby zkroutí klíční kosti/trup) + zpřesnění v půlce běhu
+        rebuilt = False
+        if cfg.fit_proportions and T >= 4 and it in (0, mid_iter):
+            tpl_new, proportions_opt = optimize_clip_proportions(
+                template, root_pos, root_rot, q, kp_target, kp_weight, person_h, cams, height,
+                huber_kp=cfg.huber_kp, w_prior=cfg.w_prop_prior,
+            )
+            km = KinematicModel(tpl_new)
+            rebuilt = True
+        if auto_contacts and it == mid_iter:
             contacts = _detect_contacts(root_pos, root_rot, q)
+            rebuilt = True
+        if rebuilt:
             H_diag, H_off1, H_off2, grad, cost = assemble(root_pos, root_rot, q)
         accepted = False
         for _ in range(6):  # adaptivní úprava tlumení lambda
@@ -1270,6 +1363,7 @@ def solve_spacetime(
                         "root_pos": root_pos, "root_rot": root_rot, "q": q,
                         "cost_init": float(cost_init), "cost_final": float(cost),
                         "iters": it + 1, "viterbi_info": viterbi_info, "history": history,
+                        "proportions": proportions_opt,
                     }
                 break
             lam = min(lam * 5.0, 1e6)
@@ -1280,4 +1374,5 @@ def solve_spacetime(
         "root_pos": root_pos, "root_rot": root_rot, "q": q,
         "cost_init": float(cost_init), "cost_final": float(cost),
         "iters": len(history) - 1, "viterbi_info": viterbi_info, "history": history,
+        "proportions": proportions_opt,
     }
