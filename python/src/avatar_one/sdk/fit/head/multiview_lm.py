@@ -209,14 +209,14 @@ def fit_head_multiview(
         # Regularization and C2 smoothness stay strictly quadratic (never damped by Cauchy)
         res.append(basis.smoothness_residual(theta, reg_scale=reg_scale, reg_anchor=reg_anchor))
         if solve_rigid_offset:
-            res.append(off_p * 5.0)
-            res.append(off_r * 5.0)
+            res.append(off_p * 0.5)
+            res.append(off_r * 2.0)
         return np.concatenate(res)
 
     x0 = np.zeros(p_dim + n_rigid, dtype=np.float64)
     if solve_rigid_offset:
-        lb = np.concatenate([basis.bounds_lo, np.array([-0.08, -0.08, -0.08, -0.35, -0.35, -0.35])])
-        ub = np.concatenate([basis.bounds_hi, np.array([0.08, 0.08, 0.08, 0.35, 0.35, 0.35])])
+        lb = np.concatenate([basis.bounds_lo, np.array([-0.22, -0.22, -0.22, -0.45, -0.45, -0.45])])
+        ub = np.concatenate([basis.bounds_hi, np.array([0.22, 0.22, 0.22, 0.45, 0.45, 0.45])])
     else:
         lb, ub = basis.bounds_lo, basis.bounds_hi
 

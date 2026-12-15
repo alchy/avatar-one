@@ -46,7 +46,12 @@ def _vertex_normals(positions: np.ndarray, triangles: np.ndarray) -> np.ndarray:
     np.add.at(vn, triangles[:, 1], fn)
     np.add.at(vn, triangles[:, 2], fn)
     norms = np.linalg.norm(vn, axis=1, keepdims=True)
-    return vn / np.maximum(norms, 1e-12)
+    vn = vn / np.maximum(norms, 1e-12)
+    # Ensure outward-pointing normals regardless of input mesh winding
+    center = positions.mean(axis=0)
+    if float(np.mean(np.sum((positions - center[None, :]) * vn, axis=1))) < 0.0:
+        vn = -vn
+    return vn
 
 
 def _rasterize_uv_surface(
@@ -61,10 +66,17 @@ def _rasterize_uv_surface(
     tri_img = np.full((res, res), -1, dtype=np.int32)
     bary_img = np.zeros((res, res, 3), dtype=np.float32)
 
-    uv_px = np.stack([uv[:, 0] * (res - 1), (1.0 - uv[:, 1]) * (res - 1)], axis=1)
+    per_corner = (uv.ndim == 3)
+    if per_corner:
+        uv_px = np.stack([uv[:, :, 0] * (res - 1), (1.0 - uv[:, :, 1]) * (res - 1)], axis=2)
+    else:
+        uv_px = np.stack([uv[:, 0] * (res - 1), (1.0 - uv[:, 1]) * (res - 1)], axis=1)
 
     for t_i, (i0, i1, i2) in enumerate(triangles):
-        p0, p1, p2 = uv_px[i0], uv_px[i1], uv_px[i2]
+        if per_corner:
+            p0, p1, p2 = uv_px[t_i, 0], uv_px[t_i, 1], uv_px[t_i, 2]
+        else:
+            p0, p1, p2 = uv_px[i0], uv_px[i1], uv_px[i2]
         x0 = max(0, int(np.floor(min(p0[0], p1[0], p2[0]))))
         x1 = min(res - 1, int(np.ceil(max(p0[0], p1[0], p2[0]))))
         y0 = max(0, int(np.floor(min(p0[1], p1[1], p2[1]))))
