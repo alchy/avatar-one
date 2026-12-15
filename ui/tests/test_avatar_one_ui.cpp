@@ -6,6 +6,7 @@
 
 #include "avatar_one/editor_controls.h"
 #include "avatar_one/job_event.h"
+#include "avatar_one/preview_data.h"
 #include "avatar_one/workflow_runner.h"
 
 #include <cstdlib>
@@ -168,4 +169,87 @@ TEST_CASE("WorkflowRunner invokes run-behavior on exported FaceGestureState JSON
     CHECK(res.exit_code == 0);
     CHECK(st.hasIntent());
     CHECK(st.lastIntent().gesture_hint == "nod");
+}
+
+TEST_CASE("ClipCatalog, PreviewClip (ithaca-preview/1), PlaybackState, and multi-cue Behavior draft") {
+    ClipCatalog cat;
+    const std::string clips_json = R"({
+        "format": "ithaca-clips/1",
+        "count": 2,
+        "clips": [
+            {"id": "101/0-105", "video": "101-shortclip", "segment": "0-105", "frames": 105, "arrays_path": "/tmp/a.npz"},
+            {"id": "011/0-90", "video": "011-intro", "segment": "0-90", "frames": 90, "arrays_path": "/tmp/b.npz"}
+        ]
+    })";
+    REQUIRE(cat.parseScanClipsJson(clips_json));
+    REQUIRE(cat.clips.size() == 2);
+    REQUIRE(cat.selected() != nullptr);
+    CHECK(cat.selected()->frames == 105);
+    cat.selectNext();
+    CHECK(cat.selected()->frames == 90);
+    cat.selectPrev();
+    CHECK(cat.selected()->frames == 105);
+
+    PreviewClip clip;
+    const std::string prev_json = R"({
+        "format": "ithaca-preview/1",
+        "label": "101-shortclip",
+        "fps": 30.0,
+        "keypoint_names": ["pelvis", "head"],
+        "edges": [[0, 1]],
+        "frames": [
+            {"frame": 0, "kp": [[0.0, 0.9, 0.0], [0.0, 1.7, 0.0]], "face": {"jaw_open": 0.2, "smile": 0.5}},
+            {"frame": 1, "kp": [[0.0, 0.9, 0.0], [0.02, 1.7, 0.0]], "face": {"jaw_open": 0.6, "smile": 0.7}},
+            {"frame": 2, "kp": [[0.0, 0.9, 0.0], [0.04, 1.7, 0.0]], "face": {"jaw_open": 0.1, "smile": 0.4}}
+        ],
+        "gestures": [{"id": "arm_gesture_1", "kind": "open_hands", "start_frame": 1, "end_frame": 2}]
+    })";
+    REQUIRE(clip.parseFromJson(prev_json));
+    CHECK(clip.frameCount() == 3);
+    CHECK(clip.head_joint_index == 1);
+    REQUIRE(clip.gestures.size() == 1);
+    CHECK(clip.gestures[0].start_frame == 1);
+
+    PlaybackState pb;
+    pb.playRange(1, 2, clip);
+    CHECK(pb.frame_index == 1);
+    pb.tick(0.033f, clip);
+    CHECK(pb.frame_index == 2);
+
+    FaceGestureState fg;
+    fg.triggerGesture("nod");
+    fg.addCurrentCue("Prvni veta");
+    fg.triggerGesture("shrug");
+    fg.addCurrentCue("Druha veta");
+    const std::string multi_json = fg.toBehaviorJson();
+    CHECK(multi_json.find("Prvni veta") != std::string::npos);
+    CHECK(multi_json.find("Druha veta") != std::string::npos);
+}
+
+TEST_CASE("WorkflowRunner live scan-clips and export-preview produce parseable ithaca-clips/1 and ithaca-preview/1") {
+    WorkflowConfig cfg;
+#ifdef AVATAR_ONE_REPO_ROOT
+    cfg.repo_root = AVATAR_ONE_REPO_ROOT;
+#endif
+    WorkflowRunner runner(cfg);
+    WorkflowState st;
+    const auto res = runner.runSync({"scan-clips"}, &st);
+    CHECK(res.exit_code == 0);
+
+    const auto clips_path = std::filesystem::path(cfg.repo_root) / "data/derived/editor/clips_index.json";
+    REQUIRE(std::filesystem::exists(clips_path));
+    ClipCatalog cat;
+    REQUIRE(cat.loadFromFile(clips_path.string()));
+    if (!cat.clips.empty() && !cat.clips[0].arrays_path.empty()) {
+        const auto tmp_prev = std::filesystem::temp_directory_path() / "avatar_one_ui_test_preview.json";
+        const auto res2 = runner.runSync({"export-preview", "--arrays", cat.clips[0].arrays_path, "--out", tmp_prev.string()}, &st);
+        CHECK(res2.exit_code == 0);
+        PreviewClip clip;
+        const bool ok = clip.loadFromFile(tmp_prev.string());
+        std::error_code ec;
+        std::filesystem::remove(tmp_prev, ec);
+        REQUIRE(ok);
+        CHECK(clip.frameCount() > 0);
+        CHECK(clip.frames[0].joints.size() >= 15);
+    }
 }

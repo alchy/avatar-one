@@ -28,6 +28,7 @@ ithaca_lib_require(VERSION 0.1)
 add_library(avatar_one_ui_core STATIC
     src/job_event.cpp
     src/editor_controls.cpp
+    src/preview_data.cpp
     src/workflow_runner.cpp)
 ithaca_target_defaults(avatar_one_ui_core)
 target_include_directories(avatar_one_ui_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")

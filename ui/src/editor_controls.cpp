@@ -71,35 +71,80 @@ void FaceGestureState::currentGesturePose(
     }
 }
 
+void FaceGestureState::addCurrentCue(const std::string& spoken_text) {
+    BehaviorCueDraft cue;
+    cue.gesture = active_gesture == "none" ? "nod" : active_gesture;
+    cue.spoken_text = spoken_text.empty()
+        ? ("Cue #" + std::to_string(cues.size() + 1) + " (" + cue.gesture + ")")
+        : spoken_text;
+    cue.duration_s = gesture_duration_s;
+    cue.jaw_open = jaw_open;
+    cue.smile = smile;
+    cue.brow_raise = brow_raise;
+    cue.blink = blink;
+    cue.gaze_yaw = gaze_yaw;
+    cues.push_back(std::move(cue));
+}
+
+void FaceGestureState::removeLastCue() {
+    if (!cues.empty()) cues.pop_back();
+}
+
+void FaceGestureState::clearCues() {
+    cues.clear();
+}
+
 std::string FaceGestureState::toBehaviorJson(const std::string& spoken_text) const {
     nlohmann::json j;
     j["format"] = "ithaca-behavior/1";
     j["name"] = "editor_interactive_program";
     j["description"] = "Interactive gesture and expression program exported from avatar-one-gui";
-    const double brow = static_cast<double>(std::clamp(brow_raise, -1.0f, 1.0f));
-    const double jaw = static_cast<double>(std::clamp(jaw_open, 0.0f, 1.0f));
-    j["cues"] = nlohmann::json::array({
-        {
-            {"t_s", 0.0},
-            {"duration_s", static_cast<double>(gesture_duration_s)},
+
+    auto makeCueJson = [](double t_s, const BehaviorCueDraft& c) {
+        const double brow = static_cast<double>(std::clamp(c.brow_raise, -1.0f, 1.0f));
+        const double jaw = static_cast<double>(std::clamp(c.jaw_open, 0.0f, 1.0f));
+        return nlohmann::json{
+            {"t_s", t_s},
+            {"duration_s", static_cast<double>(c.duration_s)},
             {"kind", "speak"},
-            {"spoken_text", spoken_text},
-            {"gesture", active_gesture == "none" ? "nod" : active_gesture},
-            {"gaze_hint", gaze_yaw > 0.25f ? "right" : (gaze_yaw < -0.25f ? "left" : "user")},
+            {"spoken_text", c.spoken_text},
+            {"gesture", c.gesture.empty() ? "nod" : c.gesture},
+            {"gaze_hint", c.gaze_yaw > 0.25f ? "right" : (c.gaze_yaw < -0.25f ? "left" : "user")},
             {"mood", {
-                {"valence", static_cast<double>(smile)},
-                {"smile", static_cast<double>(smile)},
+                {"valence", static_cast<double>(c.smile)},
+                {"smile", static_cast<double>(c.smile)},
                 {"brow_raise_l", std::max(0.0, brow)},
                 {"brow_raise_r", std::max(0.0, brow)},
                 {"brow_furrow", std::max(0.0, -brow)},
-                {"blink_trigger", static_cast<double>(blink)},
+                {"blink_trigger", static_cast<double>(c.blink)},
             }},
             {"visemes", nlohmann::json::array({
                 {{"t", 0.0}, {"viseme", "AA"}, {"weight", jaw > 0.05 ? jaw : 0.6}},
-                {{"t", static_cast<double>(gesture_duration_s) * 0.85}, {"viseme", "REST"}, {"weight", 0.0}},
+                {{"t", static_cast<double>(c.duration_s) * 0.85}, {"viseme", "REST"}, {"weight", 0.0}},
             })},
+        };
+    };
+
+    nlohmann::json arr = nlohmann::json::array();
+    if (!cues.empty()) {
+        double t_cur = 0.0;
+        for (const auto& c : cues) {
+            arr.push_back(makeCueJson(t_cur, c));
+            t_cur += static_cast<double>(c.duration_s) + 0.1;
         }
-    });
+    } else {
+        BehaviorCueDraft single;
+        single.gesture = active_gesture == "none" ? "nod" : active_gesture;
+        single.spoken_text = spoken_text;
+        single.duration_s = gesture_duration_s;
+        single.jaw_open = jaw_open;
+        single.smile = smile;
+        single.brow_raise = brow_raise;
+        single.blink = blink;
+        single.gaze_yaw = gaze_yaw;
+        arr.push_back(makeCueJson(0.0, single));
+    }
+    j["cues"] = std::move(arr);
     return j.dump(2);
 }
 

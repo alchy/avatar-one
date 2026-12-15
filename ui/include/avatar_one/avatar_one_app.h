@@ -1,13 +1,17 @@
 // @component avatar-one-ui-app
-// @purpose   Unified C++ editor (ithaca::view::IApp): 5 workflow tabs, gesture/expression controller, 3D preview.
+// @purpose   Real 3D AvatarOne editor over ithaca::view::IApp (real clip browser, 3D player + timeline, gesture/cue editor).
 // @depends   avatar-one-ui-core, gui, view
 #pragma once
 
 #include "avatar_one/editor_controls.h"
+#include "avatar_one/preview_data.h"
 #include "avatar_one/workflow_runner.h"
 
 #include <ithaca/gui/app.h>
 #include <ithaca/view/app.h>
+
+#include <string>
+#include <vector>
 
 namespace avatar_one::ui {
 
@@ -21,14 +25,33 @@ public:
     void onShutdown() override;
 
 private:
+    void startAction(const std::string& tag, const std::vector<std::string>& args);
+    void onJobFinished();
+    void reloadOutputsFromDisk();
+    void drawClipSelector(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
     void drawTabControls(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
-    void drawGestureController(ithaca::view::Ui& ui, ithaca::view::Box box);
+    void drawGestureController(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
+    void drawPlaybackBar(ithaca::view::Ui& ui, ithaca::view::Box box);
 
     ithaca::gui::AppServices& services_;
+    WorkflowConfig config_;
     WorkflowRunner runner_;
     FaceGestureState controls_;
-    int selected_tab_ = 0;
+    ClipCatalog catalog_;
+    PreviewClip preview_clip_;
+    PlaybackState playback_;
+    ExtractedGestureList gestures_;
+    HeadFitSummary head_summary_;
+
+    int selected_tab_ = 0;  // 0=Workflow, 1=Motion&Body, 2=Train NN, 3=Head&4K, 4=Behavior&Gestures
     double last_time_ = 0.0;
+    bool initial_scan_done_ = false;
+    bool was_running_ = false;
+    std::string active_action_tag_;
+    std::string clips_index_path_ = "data/derived/editor/clips_index.json";
+    std::string preview_json_path_ = "data/derived/editor/preview_frames.json";
+    std::string gestures_json_path_ = "data/derived/editor/gestures.json";
+    std::string head_summary_path_ = "data/derived/editor/head_fit_summary.json";
 };
 
 }  // namespace avatar_one::ui
