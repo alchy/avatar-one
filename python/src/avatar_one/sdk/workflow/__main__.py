@@ -298,59 +298,53 @@ def _cmd_fit_body(args) -> int:
 
 def _cmd_train_nn(args) -> int:
     import numpy as np
-    import torch
-    from avatar_one.sdk.nn import Kin, build_model, prepare_clip_inputs, train_step_teacher
-
-    torch.set_num_threads(4)
-    torch.manual_seed(0)
+    from avatar_one.sdk.nn import Kin, train_on_clips
 
     tpl = _default_template()
     kin = Kin(tpl)
     paths = [pathlib.Path(p) for p in (args.arrays or []) if p and pathlib.Path(p).is_file()]
-    clips = [_load_clip_from_arrays_npz(p) for p in paths] if paths else [_make_demo_clip(tpl, n_frames=16)]
+    if paths:
+        clip_inputs: list = paths
+    else:
+        clip = _make_demo_clip(tpl, n_frames=16)
+        cams, _, kp2d, sc = _build_cameras_and_kp2d(tpl, clip, None)
+        cam_tuple = (
+            np.array([c.f for c in cams], dtype=np.float32),
+            np.array([c.cx for c in cams], dtype=np.float32),
+            np.array([c.cy for c in cams], dtype=np.float32),
+        )
+        clip_inputs = [(clip, kp2d.astype(np.float32), sc.astype(np.float32), cam_tuple)]
 
-    emit_event("nn.init", "running", 0.1, f"připravuji FitNet teacher trénink ({len(clips)} klipů, steps={args.steps})")
-
-    prepared = []
-    for idx, clip in enumerate(clips):
-        npz_p = paths[idx] if idx < len(paths) else None
-        cams, _, kp2d, sc = _build_cameras_and_kp2d(tpl, clip, npz_p)
-        f_t = np.array([c.f for c in cams], dtype=np.float32)
-        cx_t = np.array([c.cx for c in cams], dtype=np.float32)
-        cy_t = np.array([c.cy for c in cams], dtype=np.float32)
-        inp = prepare_clip_inputs(kp2d, sc, f_t, cx_t, cy_t, kin)
-        prepared.append((inp, clip))
-
-    model = build_model()
-    opt = torch.optim.Adam(model.parameters(), lr=float(args.lr))
     steps = max(1, int(args.steps))
-    loss_first = None
-    loss_last = None
+    out_path = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "fitnet_teacher.pt")
+    emit_event("nn.init", "running", 0.1, f"připravuji FitNet teacher trénink ({len(clip_inputs)} klipů, steps={steps})")
 
-    for step in range(1, steps + 1):
-        inp, clip = prepared[(step - 1) % len(prepared)]
-        metrics = train_step_teacher(model, opt, inp, clip, kin)
-        tot = float(metrics.get("total", 0.0))
-        if loss_first is None:
-            loss_first = tot
-        loss_last = tot
-        if step == 1 or step == steps or step % max(1, steps // 4) == 0:
+    def _on_step(step: int, total: int, metrics: dict[str, float]) -> None:
+        if step == 1 or step == total or step % max(1, total // 4) == 0:
+            tot = float(metrics.get("total", 0.0))
             emit_event(
-                "nn.train", "running" if step < steps else "ok",
-                0.15 + 0.8 * (step / steps),
-                f"step {step}/{steps} loss={tot:.4f}",
-                {"step": step, "steps": steps, "loss": round(tot, 5)},
+                "nn.train", "running" if step < total else "ok",
+                0.15 + 0.8 * (step / max(total, 1)),
+                f"step {step}/{total} loss={tot:.4f}",
+                {"step": step, "steps": total, "loss": round(tot, 5)},
             )
 
-    out_path = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "fitnet_teacher.pt")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"state_dict": model.state_dict(), "version": VERSION, "steps": steps, "loss": loss_last}, out_path)
+    summary = train_on_clips(
+        clip_inputs,
+        steps=steps,
+        lr=float(args.lr),
+        ckpt_in=args.ckpt_in or None,
+        ckpt_out=out_path,
+        on_step=_on_step,
+        kin=kin,
+        threads=4,
+    )
 
     emit_event(
         "nn.done", "ok", 1.0,
-        f"FitNet uložen ({out_path.name}): loss {loss_first:.4f} -> {loss_last:.4f}",
-        {"checkpoint": str(out_path), "loss_first": round(float(loss_first or 0.0), 5),
-         "loss_last": round(float(loss_last or 0.0), 5)},
+        f"FitNet uložen ({out_path.name}): loss {summary['loss_start']:.4f} -> {summary['loss_end']:.4f}",
+        {"checkpoint": str(out_path), "loss_first": round(float(summary["loss_start"]), 5),
+         "loss_last": round(float(summary["loss_end"]), 5), "n_clips": int(summary["n_clips"])},
     )
     return 0
 
@@ -614,6 +608,7 @@ def main() -> None:
     p_nn.add_argument("--arrays", nargs="*", default=[], help="Jeden nebo více .arrays.npz klipů")
     p_nn.add_argument("--steps", type=int, default=8)
     p_nn.add_argument("--lr", type=float, default=1e-3)
+    p_nn.add_argument("--ckpt-in", type=str, default="", help="Volitelný vstupní checkpoint pro doučení")
     p_nn.add_argument("--out", type=str, default="")
 
     p_hd = sub.add_parser("fit-head", help="Multi-view fit 3D hlavy (+ volitelný 4K UV bake)")
