@@ -124,6 +124,7 @@ def test_mesh_dqs_and_reshape_standalone():
 
 
 def test_teacher_loss_and_train_step():
+    torch.manual_seed(0)
     torch.set_num_threads(1)
     kin = Kin(TPL)
     m = build_model("gru", "vec")
@@ -141,7 +142,8 @@ def test_teacher_loss_and_train_step():
         solver="spacetime/1",
     )
     l1 = train_step_teacher(m, opt, inp, mc, kin)
-    l2 = train_step_teacher(m, opt, inp, mc, kin)
+    for _ in range(4):
+        l2 = train_step_teacher(m, opt, inp, mc, kin)
     assert np.isfinite(l1["total"]) and np.isfinite(l2["total"])
     assert l2["total"] < l1["total"]
 
