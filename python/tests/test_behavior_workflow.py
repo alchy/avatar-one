@@ -155,3 +155,26 @@ def test_cli_scan_clips_and_export_preview(tmp_path: pathlib.Path):
     assert prev_data["n_frames"] == 24
     assert len(prev_data["edges"]) >= 18
     assert len(prev_data["frames"][0]["kp"]) == 25
+    assert len(prev_data["frames"][0]["capsules"]) >= 10
+    assert len(prev_data["frames"][0]["contact_feet"]) == 2
+    assert len(prev_data["frames"][0]["root_vel_xz"]) == 2
+
+
+def test_runtime_smooth_transition_between_clips():
+    tpl = load_template(TPL_PATH)
+    q_a = np.zeros((10, len(tpl.dofs)), dtype=float)
+    q_b = np.zeros((10, len(tpl.dofs)), dtype=float)
+    idx_sh = tpl.dof_index("shoulder_flexion_r")
+    q_a[:, idx_sh] = 0.0
+    q_b[:, idx_sh] = 1.0
+    c_a = MotionClip(frames=np.arange(10), fps=30.0, q=q_a, root_pos=np.zeros((10, 3)), root_rot=np.zeros((10, 3)))
+    c_b = MotionClip(frames=np.arange(10), fps=30.0, q=q_b, root_pos=np.zeros((10, 3)), root_rot=np.zeros((10, 3)))
+
+    rt = AvatarRuntime(tpl, clip=c_a)
+    f0 = rt.step(0.05)
+    assert abs(f0.pose.q[idx_sh]) < 0.05
+    rt.transition_to_clip(c_b, blend_s=0.4)
+    f_mid = rt.step(0.2)
+    assert 0.35 < f_mid.pose.q[idx_sh] < 0.65
+    f_end = rt.step(0.25)
+    assert f_end.pose.q[idx_sh] > 0.95

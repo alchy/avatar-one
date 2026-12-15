@@ -271,6 +271,30 @@ def export_clip_preview(
     Aw = Aw_world - offset[None, None, :]
     Bw = Bw_world - offset[None, None, :]
 
+    # 4) Kontakty chodidel (ukotvení na pásu) + horizontální rychlost kořene (pro nekonečný pás s mřížkou)
+    dt = 1.0 / max(float(clip.fps), 1.0)
+    root_xz = clip.root_pos[:, [0, 2]]
+    root_vel_xz = np.zeros((T, 2), dtype=float)
+    if T > 1:
+        root_vel_xz[:-1] = np.diff(root_xz, axis=0) / dt
+        root_vel_xz[-1] = root_vel_xz[-2]
+
+    if clip.contact_feet is not None and len(clip.contact_feet) == T:
+        c_feet = np.asarray(clip.contact_feet, dtype=bool)
+    else:
+        # Automatická detekce ukotvení levé/pravé nohy z výšky a rychlosti kotníků
+        c_feet = np.zeros((T, 2), dtype=bool)
+        for side_i, kname in enumerate(("ankle_l", "ankle_r")):
+            if kname in kp_names:
+                ki = kp_names.index(kname)
+                foot_y = pts[:, ki, 1]
+                y_low = foot_y < (float(np.percentile(foot_y, 20)) + 0.06)
+                v_f = np.zeros(T, dtype=float)
+                if T > 1:
+                    v_f[:-1] = np.linalg.norm(np.diff(pts[:, ki, :], axis=0), axis=-1) / dt
+                    v_f[-1] = v_f[-2]
+                c_feet[:, side_i] = y_low & (v_f < 0.35)
+
     frames_out = []
     for t in range(T):
         f_face = face_seq[t] if (face_seq is not None and t < len(face_seq)) else {
@@ -289,6 +313,8 @@ def export_clip_preview(
             "frame": int(clip.frames[t]),
             "kp": [[round(float(x), 4), round(float(y), 4), round(float(z), 4)] for x, y, z in pts[t]],
             "capsules": caps_t,
+            "contact_feet": [int(bool(c_feet[t, 0])), int(bool(c_feet[t, 1]))],
+            "root_vel_xz": [round(float(root_vel_xz[t, 0]), 4), round(float(root_vel_xz[t, 1]), 4)],
             "face": {k: round(float(v), 4) for k, v in f_face.items()},
         }
         if t < len(overlay_paths) and overlay_paths[t]:
@@ -336,21 +362,58 @@ def scan_available_clips(search_roots: list[pathlib.Path]) -> dict:
 
             n_frames = 0
             has_head = False
+            locomotion_m = 0.0
+            head_yaw_span_deg = 0.0
+            has_q_fit = False
             try:
                 with np.load(npz_p, allow_pickle=False) as d:
                     files = set(d.files)
-                    key = "q_fit" if "q_fit" in files else ("q_track" if "q_track" in files else None)
+                    has_q_fit = "q_fit" in files
+                    key = "q_fit" if has_q_fit else ("q_track" if "q_track" in files else None)
                     if key:
                         n_frames = int(d[key].shape[0])
                     has_head = "head_pos_cam" in files
+                    rp_k = "root_pos_fit" if "root_pos_fit" in files else ("root_pos" if "root_pos" in files else None)
+                    if rp_k and len(d[rp_k]) > 1:
+                        rp_arr = np.asarray(d[rp_k], float)
+                        locomotion_m = float(np.linalg.norm(rp_arr[-1, [0, 2]] - rp_arr[0, [0, 2]]))
+                    if "head_rot_cam" in files and len(d["head_rot_cam"]) > 1:
+                        hrc = np.asarray(d["head_rot_cam"], float)
+                        head_yaw_span_deg = float(np.degrees(np.ptp(hrc[:, 1])))
             except Exception:
                 continue
+
+            # Automatická klasifikace segmentu podle povahy pro 5-krokový editor
+            if has_head and head_yaw_span_deg >= 35.0 and locomotion_m < 0.75:
+                category = "face_head"
+                rec = ["fit-head", "face-mimic"]
+            elif locomotion_m >= 0.35 or n_frames >= 70:
+                category = "body_motion"
+                rec = ["fit-motion", "train-nn", "treadmill"]
+            else:
+                category = "gesture"
+                rec = ["fit-body", "gestures"]
+
+            score = 35
+            if n_frames >= 30:
+                score += 20
+            if has_q_fit:
+                score += 20
+            if has_head:
+                score += 15
+            if video_path:
+                score += 10
 
             clips.append({
                 "id": f"{video_name}/{seg_name}",
                 "video": video_name,
                 "segment": seg_name,
                 "frames": n_frames,
+                "category": category,
+                "quality_score": min(100, score),
+                "locomotion_m": round(locomotion_m, 3),
+                "head_yaw_span_deg": round(head_yaw_span_deg, 1),
+                "recommended_for": rec,
                 "has_head_pose": has_head,
                 "arrays_path": rp,
                 "meta_dir": str(meta_dir.resolve()),

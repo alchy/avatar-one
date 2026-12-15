@@ -102,9 +102,23 @@ class AvatarRuntime:
         self._smile = 0.0
         self._blink_timer = 0.0
         self._blink_phase = 0.0  # >0 = probíhá mrknutí (0..0.18 s)
+        # Stav plynulého přechodu (Motion Blending) mezi klipy
+        self._blend_from_pose: Pose | None = None
+        self._blend_elapsed: float = 0.0
+        self._blend_duration: float = 0.0
 
     def set_clip(self, clip: MotionClip) -> None:
         self.clip = clip
+        self._clip_t = 0.0
+        self._blend_from_pose = None
+        self._blend_duration = 0.0
+
+    def transition_to_clip(self, new_clip: MotionClip, blend_s: float = 0.45) -> None:
+        """Plynule přejde z aktuální pózy avatara do pohybu z nového klipu (`blend_s` sekund smoothstep)."""
+        self._blend_from_pose = self._sample_base_pose()
+        self._blend_elapsed = 0.0
+        self._blend_duration = max(float(blend_s), 0.0)
+        self.clip = new_clip
         self._clip_t = 0.0
 
     def apply_intent(self, intent: AvatarIntent) -> None:
@@ -163,6 +177,18 @@ class AvatarRuntime:
         self.t_s += dt
         self._clip_t += dt
         pose = self._sample_base_pose()
+        if self._blend_from_pose is not None and self._blend_duration > 1e-4:
+            self._blend_elapsed += dt
+            u = min(1.0, self._blend_elapsed / self._blend_duration)
+            w = u * u * (3.0 - 2.0 * u)  # C1 smoothstep
+            p0 = self._blend_from_pose
+            q_b = (1.0 - w) * p0.q + w * pose.q
+            rp_b = (1.0 - w) * p0.root_pos + w * pose.root_pos
+            rr_b = Slerp([0.0, 1.0], Rotation.from_rotvec([p0.root_rot, pose.root_rot]))([w])[0].as_rotvec()
+            pose = Pose(rp_b, rr_b, q_b, self.height)
+            if u >= 1.0:
+                self._blend_from_pose = None
+                self._blend_duration = 0.0
         q = pose.q.copy()
         events: list[AvatarPerception] = []
 
