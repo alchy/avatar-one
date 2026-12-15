@@ -133,7 +133,12 @@ void WorkflowState::applyIntent(const AvatarIntentSummary& intent) {
 void WorkflowState::appendLog(const std::string& line) {
     const std::string clean = trimLine(line);
     if (clean.empty()) return;
-    log_lines_.push_back(clean);
+    // Skip raw bulk JSON catalog dumps from the compact UI log tail
+    if (clean.find("\"ithaca-clips/1\"") != std::string::npos ||
+        clean.find("\"ithaca-actions/1\"") != std::string::npos) {
+        return;
+    }
+    log_lines_.push_back(clean.size() > 96 ? clean.substr(0, 93) + "..." : clean);
     if (log_lines_.size() > 120) {
         log_lines_.erase(log_lines_.begin(), log_lines_.begin() + static_cast<ptrdiff_t>(log_lines_.size() - 120));
     }

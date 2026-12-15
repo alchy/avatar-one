@@ -25,6 +25,27 @@ std::string resolveOutPath(const std::string& repo_root, const std::string& rel)
     return (std::filesystem::path(repo_root) / rel).string();
 }
 
+std::string truncateText(const std::string& s, size_t max_chars) {
+    if (s.size() <= max_chars) return s;
+    if (max_chars <= 3) return s.substr(0, max_chars);
+    return s.substr(0, max_chars - 3) + "...";
+}
+
+bool drawMatrixSlider(
+    Ui& ui,
+    const char* id,
+    const char* label,
+    float& val,
+    SliderSpec spec,
+    Box cell) {
+    char header[96];
+    std::snprintf(header, sizeof(header), "%s", label);
+    ui.place({cell.x, cell.y, cell.w, 15.f});
+    ui.textFont(Font::Label, header, Ink::Label);
+    ui.place({cell.x, cell.y + 16.f, cell.w, 20.f});
+    return ui.sliderFloat(id, "", val, spec).changed;
+}
+
 }  // namespace
 
 AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig config)
@@ -348,39 +369,43 @@ void AvatarOneApp::drawClipSelector(Ui& ui, Box box, bool busy) {
 
 void AvatarOneApp::drawGestureController(Ui& ui, Box box, bool busy) {
     float y = box.y;
-    // Studio locomotion & arm controls (Infinite Treadmill + live arm offsets)
-    const float sw = std::min(box.w * 0.48f, 260.f);
-    const float rx = box.x + sw + 12.f;
+    const float gap = 10.f;
+    const float cw = (box.w - gap) * 0.5f;
+    const float col1 = box.x;
+    const float col2 = box.x + cw + gap;
 
-    ui.place({box.x, y, 130.f, 22.f});
+    // Row 0: Treadmill toggle + Walk speed
+    ui.place({col1, y + 12.f, cw, 24.f});
     if (ui.button("btn_treadmill", controls_.treadmill_mode ? "Treadmill: ON" : "Treadmill: OFF").clicked) {
         controls_.treadmill_mode = !controls_.treadmill_mode;
     }
-    ui.place({box.x + 138.f, y, std::max(140.f, box.w - 140.f), 22.f});
-    ui.sliderFloat("sl_walk_spd", "Walk speed", controls_.walk_speed, SliderSpec{0.f, 2.5f, 1.f, "%.2fx"});
-    y += 26.f;
+    drawMatrixSlider(ui, "sl_walk_spd", "Walk speed (x)", controls_.walk_speed,
+                     SliderSpec{0.f, 2.5f, 1.f, "%.2fx"}, {col2, y, cw, 38.f});
+    y += 42.f;
 
-    ui.place({box.x, y, sw, 22.f});
-    ui.sliderFloat("sl_arm_l", "Arm L lift", controls_.arm_l_lift, SliderSpec{-0.5f, 1.f, 0.f, "%.2f"});
-    ui.place({rx, y, sw, 22.f});
-    ui.sliderFloat("sl_arm_r", "Arm R lift", controls_.arm_r_lift, SliderSpec{-0.5f, 1.f, 0.f, "%.2f"});
-    y += 26.f;
+    // Clean 2x3 matrix of sliders (labels above bars -> zero overlap!)
+    drawMatrixSlider(ui, "sl_arm_l", "Arm L lift", controls_.arm_l_lift,
+                     SliderSpec{-0.5f, 1.f, 0.f, "%.2f"}, {col1, y, cw, 38.f});
+    drawMatrixSlider(ui, "sl_arm_r", "Arm R lift", controls_.arm_r_lift,
+                     SliderSpec{-0.5f, 1.f, 0.f, "%.2f"}, {col2, y, cw, 38.f});
+    y += 42.f;
 
-    ui.place({box.x, y, sw, 22.f});
-    ui.sliderFloat("sl_arm_spr", "Arm spread", controls_.arm_spread, SliderSpec{-0.4f, 0.8f, 0.f, "%.2f"});
-    ui.place({rx, y, sw, 22.f});
-    ui.sliderFloat("sl_jaw", "Jaw open", controls_.jaw_open, SliderSpec{0.f, 1.f, 0.f, "%.2f"});
-    y += 26.f;
+    drawMatrixSlider(ui, "sl_arm_spr", "Arm spread", controls_.arm_spread,
+                     SliderSpec{-0.4f, 0.8f, 0.f, "%.2f"}, {col1, y, cw, 38.f});
+    drawMatrixSlider(ui, "sl_jaw", "Jaw open", controls_.jaw_open,
+                     SliderSpec{0.f, 1.f, 0.f, "%.2f"}, {col2, y, cw, 38.f});
+    y += 42.f;
 
-    ui.place({box.x, y, sw, 22.f});
-    ui.sliderFloat("sl_smile", "Smile", controls_.smile, SliderSpec{0.f, 1.f, 0.15f, "%.2f"});
-    ui.place({rx, y, sw, 22.f});
-    ui.sliderFloat("sl_brow", "Brow raise", controls_.brow_raise, SliderSpec{-1.f, 1.f, 0.f, "%.2f"});
-    y += 26.f;
+    drawMatrixSlider(ui, "sl_smile", "Smile", controls_.smile,
+                     SliderSpec{0.f, 1.f, 0.15f, "%.2f"}, {col1, y, cw, 38.f});
+    drawMatrixSlider(ui, "sl_brow", "Brow raise", controls_.brow_raise,
+                     SliderSpec{-1.f, 1.f, 0.f, "%.2f"}, {col2, y, cw, 38.f});
+    y += 42.f;
 
+    // Gesture matrix row (5 equal cells)
     const char* g_ids[5] = {"g_nod", "g_shake", "g_shrug", "g_tilt", "g_open"};
     const char* g_names[5] = {"nod", "shake", "shrug", "tilt", "open_hands"};
-    const float bw = std::min(104.f, (box.w - 32.f) / 5.f);
+    const float bw = (box.w - 24.f) / 5.f;
     for (int i = 0; i < 5; ++i) {
         ui.place({box.x + static_cast<float>(i) * (bw + 6.f), y, bw, 24.f});
         if (ui.button(g_ids[i], g_names[i]).clicked) {
@@ -389,19 +414,20 @@ void AvatarOneApp::drawGestureController(Ui& ui, Box box, bool busy) {
     }
     y += 30.f;
 
-    // Multi-cue Behavior editor bar
+    // Multi-cue Behavior editor row (4 aligned buttons)
     char cue_btn[64];
-    std::snprintf(cue_btn, sizeof(cue_btn), "+ Add Cue (%zu)", controls_.cues.size());
-    ui.place({box.x, y, 122.f, 24.f});
+    std::snprintf(cue_btn, sizeof(cue_btn), "+ Cue (%zu)", controls_.cues.size());
+    const float b4 = (box.w - 18.f) / 4.f;
+    ui.place({box.x, y, b4, 24.f});
     if (ui.button("btn_add_cue", cue_btn).clicked) {
         controls_.addCurrentCue();
     }
-    ui.place({box.x + 128.f, y, 68.f, 24.f});
-    if (ui.button("btn_undo_cue", "Undo").clicked) {
+    ui.place({box.x + (b4 + 6.f), y, b4, 24.f});
+    if (ui.button("btn_undo_cue", "Undo Cue").clicked) {
         controls_.removeLastCue();
     }
-    ui.place({box.x + 202.f, y, 74.f, 24.f});
-    if (ui.button("btn_reset_expr", "Reset").clicked) {
+    ui.place({box.x + 2.f * (b4 + 6.f), y, b4, 24.f});
+    if (ui.button("btn_reset_expr", "Reset All").clicked) {
         controls_.resetExpression();
         controls_.clearCues();
         controls_.walk_speed = 1.0f;
@@ -409,8 +435,8 @@ void AvatarOneApp::drawGestureController(Ui& ui, Box box, bool busy) {
         controls_.arm_r_lift = 0.0f;
         controls_.arm_spread = 0.0f;
     }
-    ui.place({box.x + 282.f, y, 195.f, 24.f});
-    if (ui.button("btn_export_beh", "Save & Run Behavior -> 3D").clicked && !busy) {
+    ui.place({box.x + 3.f * (b4 + 6.f), y, b4, 24.f});
+    if (ui.button("btn_export_beh", "Run Cues -> 3D").clicked && !busy) {
         const std::filesystem::path out_file = resolveOutPath(config_.repo_root, "out/editor_behavior.json");
         std::error_code ec;
         std::filesystem::create_directories(out_file.parent_path(), ec);
@@ -432,7 +458,7 @@ void AvatarOneApp::drawGestureController(Ui& ui, Box box, bool busy) {
     // Real extracted gestures from preview_frames.json / gestures.json
     if (!gestures_.items.empty()) {
         const size_t max_show = std::min<size_t>(gestures_.items.size(), 4);
-        const float gw = std::min(140.f, (box.w - 24.f) / static_cast<float>(max_show));
+        const float gw = (box.w - 6.f * static_cast<float>(max_show - 1)) / static_cast<float>(max_show);
         for (size_t i = 0; i < max_show; ++i) {
             const auto& g = gestures_.items[i];
             char gid[32];
@@ -556,40 +582,41 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
 
 void AvatarOneApp::drawPlaybackBar(Ui& ui, Box box) {
     float y = box.y;
-    // Camera orbit controls
-    const float half_w = (box.w - 8.f) * 0.5f;
-    ui.place({box.x, y, half_w, 22.f});
-    ui.sliderFloat("sl_cam_yaw", "Yaw", controls_.cam_yaw_deg, SliderSpec{-180.f, 180.f, 12.f, "%.0f deg"});
-    ui.place({box.x + half_w + 8.f, y, half_w, 22.f});
-    ui.sliderFloat("sl_cam_pitch", "Pitch", controls_.cam_pitch_deg, SliderSpec{-45.f, 45.f, -6.f, "%.0f deg"});
-    y += 26.f;
+    const float half_w = (box.w - 10.f) * 0.5f;
+    // Row 0: clean 2-column camera orbit matrix (labels above bars -> never overflows right edge)
+    drawMatrixSlider(ui, "sl_cam_yaw", "Camera Yaw (deg)", controls_.cam_yaw_deg,
+                     SliderSpec{-180.f, 180.f, 12.f, "%.0f"}, {box.x, y, half_w, 38.f});
+    drawMatrixSlider(ui, "sl_cam_pitch", "Camera Pitch (deg)", controls_.cam_pitch_deg,
+                     SliderSpec{-45.f, 45.f, -6.f, "%.0f"}, {box.x + half_w + 10.f, y, half_w, 38.f});
+    y += 42.f;
 
-    // Transport + 3D view mode buttons (Rag-doll / Outline / Textured / Video)
-    ui.place({box.x, y, 56.f, 24.f});
+    // Row 1: 6-button equal-width matrix (Play/Pause, Loop, Rag-doll, Outline, Textured, Video)
+    const float bw = (box.w - 20.f) / 6.f;
+    ui.place({box.x, y, bw, 24.f});
     if (ui.button("btn_play_pause", playback_.playing ? "Pause" : "Play").clicked) {
         playback_.playing = !playback_.playing;
     }
-    ui.place({box.x + 60.f, y, 54.f, 24.f});
+    ui.place({box.x + (bw + 4.f), y, bw, 24.f});
     if (ui.button("btn_loop", playback_.loop ? "Loop" : "Once").clicked) {
         playback_.loop = !playback_.loop;
     }
-    ui.place({box.x + 118.f, y, 66.f, 24.f});
-    if (ui.button("btn_vm_rag", "Rag-doll").clicked) {
+    ui.place({box.x + 2.f * (bw + 4.f), y, bw, 24.f});
+    if (ui.button("btn_vm_rag", "Ragdoll").clicked) {
         view_mode_ = ViewMode::Ragdoll;
         show_capsules_ = true;
         show_video_compare_ = false;
     }
-    ui.place({box.x + 188.f, y, 60.f, 24.f});
+    ui.place({box.x + 3.f * (bw + 4.f), y, bw, 24.f});
     if (ui.button("btn_vm_out", "Outline").clicked) {
         view_mode_ = ViewMode::Outline;
         show_video_compare_ = true;
     }
-    ui.place({box.x + 252.f, y, 68.f, 24.f});
-    if (ui.button("btn_vm_tex", "Textured").clicked) {
+    ui.place({box.x + 4.f * (bw + 4.f), y, bw, 24.f});
+    if (ui.button("btn_vm_tex", "Texture").clicked) {
         view_mode_ = ViewMode::Textured;
         show_video_compare_ = false;
     }
-    ui.place({box.x + 324.f, y, 56.f, 24.f});
+    ui.place({box.x + 5.f * (bw + 4.f), y, bw, 24.f});
     if (ui.button("btn_vm_vid", "Video").clicked) {
         view_mode_ = ViewMode::VideoCompare;
         show_capsules_ = true;
@@ -597,12 +624,14 @@ void AvatarOneApp::drawPlaybackBar(Ui& ui, Box box) {
     }
     y += 28.f;
 
-    // Timeline scrub slider
+    // Row 2: Timeline scrub slider with label above bar
     if (!preview_clip_.empty() && preview_clip_.frameCount() > 1) {
+        char tlbl[64];
+        std::snprintf(tlbl, sizeof(tlbl), "Timeline (frame %d / %d, %.1f fps)",
+                      playback_.frame_index, preview_clip_.frameCount() - 1, preview_clip_.fps);
         float f_val = static_cast<float>(playback_.frame_index);
         const float f_max = static_cast<float>(preview_clip_.frameCount() - 1);
-        ui.place({box.x, y, box.w, 22.f});
-        if (ui.sliderFloat("sl_timeline", "Timeline", f_val, SliderSpec{0.f, f_max, 0.f, "frame %.0f"}).changed) {
+        if (drawMatrixSlider(ui, "sl_timeline", tlbl, f_val, SliderSpec{0.f, f_max, 0.f, "%.0f"}, {box.x, y, box.w, 38.f})) {
             playback_.playing = false;
             playback_.setFrame(static_cast<int>(std::lround(f_val)), preview_clip_);
         }
@@ -709,18 +738,20 @@ void AvatarOneApp::draw(Ui& ui) {
         ui.text(hbuf);
         y += 26.f;
     } else if (selected_tab_ == 4) {
-        drawGestureController(ui, {left_col.x, y, left_col.w, 250.f}, busy);
-        y += 254.f;
+        drawGestureController(ui, {left_col.x, y, left_col.w, 290.f}, busy);
+        y += 294.f;
     }
 
+    const size_t max_chars = static_cast<size_t>(std::max(36.f, left_col.w / 7.5f));
     // Workflow stage table
     for (const auto& st : snap.stages()) {
         if (y + 22.f > left_col.y + left_col.h - 90.f) break;
         char buf[256];
         std::snprintf(buf, sizeof(buf), "%-15s [%s] %3.0f%%  %s",
                       st.stage.c_str(), st.status.c_str(), st.progress * 100.0, st.detail.c_str());
+        const std::string clipped = truncateText(buf, max_chars);
         ui.place({left_col.x, y, left_col.w, 20.f});
-        ui.text(buf);
+        ui.text(clipped.c_str());
         y += 22.f;
     }
 
@@ -730,24 +761,26 @@ void AvatarOneApp::draw(Ui& ui) {
         std::snprintf(ibuf, sizeof(ibuf), "Intent [%s] gesture=%s gaze=%s: %s",
                       intent.phase.c_str(), intent.gesture_hint.c_str(),
                       intent.gaze_hint.c_str(), intent.spoken_text.c_str());
+        const std::string clipped = truncateText(ibuf, max_chars);
         ui.place({left_col.x, y + 2.f, left_col.w, 20.f});
-        ui.text(ibuf);
+        ui.text(clipped.c_str());
         y += 24.f;
     }
 
-    // Rolling NDJSON / stderr log tail
+    // Rolling NDJSON / stderr log tail (strictly clipped to left_col width)
     y += 4.f;
     const auto& logs = snap.logLines();
     const size_t start_i = logs.size() > 7 ? logs.size() - 7 : 0;
     for (size_t i = start_i; i < logs.size() && y + 17.f < left_col.y + left_col.h; ++i) {
+        const std::string clipped = truncateText(logs[i], max_chars);
         ui.place({left_col.x, y, left_col.w, 17.f});
-        ui.hint(logs[i].c_str());
+        ui.hint(clipped.c_str());
         y += 17.f;
     }
 
-    // Right column: playback bar + real 3D player + Video Compare / 4K Head Texture
+    // Right column: matrix playback bar + full 3D / photoreal preview
     syncOverlayImage();
-    const float pb_h = 84.f;
+    const float pb_h = 112.f;
     drawPlaybackBar(ui, {right_col.x, right_col.y + 2.f, right_col.w, pb_h});
     PreviewRenderOptions ropts;
     ropts.view_mode = view_mode_;
