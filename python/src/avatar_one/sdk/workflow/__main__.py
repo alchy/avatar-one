@@ -279,6 +279,7 @@ def _cmd_fit_motion(args) -> int:
                 errs.append(np.linalg.norm(uv[valid] - kp2d_arr[t][valid], axis=-1))
         return float(np.median(np.concatenate(errs))) if errs else 0.0
 
+    kp_orig = _median_kp_err(clip.root_pos, clip.root_rot, clip.q)
     kp_before = _median_kp_err(clip.root_pos, clip.root_rot, q_init)
 
     cfg = SpaceTimeConfig(
@@ -287,7 +288,7 @@ def _cmd_fit_motion(args) -> int:
         use_viterbi=False if not (npz_path and npz_path.is_file()) else True,
     )
     emit_event("fit.solve", "running", 0.48,
-               f"spacetime/1 (iters={cfg.max_iters}, flow={'ano' if grays else 'ne'}, kp_before={kp_before:.1f}px)")
+               f"spacetime/1 (iters={cfg.max_iters}, flow={'ano' if grays else 'ne'}, kp_orig={kp_orig:.1f}px, kp_ws={kp_before:.1f}px)")
 
     res = solve_spacetime(
         tpl, clip.root_pos, clip.root_rot, q_init, kp_list, cams,
@@ -314,21 +315,44 @@ def _cmd_fit_motion(args) -> int:
         root_pos=res["root_pos"], root_rot=res["root_rot"],
         height=clip.height, solver="spacetime/1",
     )
+
+    # Atomický zápis zpět do zdrojového .arrays.npz při --in-place (jen pokud zlepšil nebo udržel přesnost!)
+    updated_in_place = False
+    if getattr(args, "in_place", False) and npz_path is not None and npz_path.is_file():
+        if kp_after <= kp_orig * 1.05 or kp_after <= 4.0:
+            c_pts, c_feet = fitted_clip.compute_contacts(tpl)
+            kp3d_new = km.fk_batch(res["root_pos"], res["root_rot"], res["q"], clip.height)["K"].astype(np.float32)
+            with np.load(npz_path, allow_pickle=False) as d_old:
+                merged = {k: d_old[k] for k in d_old.files}
+            merged["q_fit"] = res["q"].astype(np.float32)
+            merged["root_pos_fit"] = res["root_pos"].astype(np.float32)
+            merged["root_rot_fit"] = res["root_rot"].astype(np.float32)
+            merged["kp3d_fit"] = kp3d_new
+            merged["contact_pts"] = c_pts
+            merged["contact_feet"] = c_feet
+            merged["solver"] = np.array("spacetime/1")
+            tmp_p = npz_path.with_suffix(".tmp.npz")
+            np.savez_compressed(tmp_p, **merged)
+            tmp_p.replace(npz_path)
+            updated_in_place = True
+
     prev_path = REPO / "data" / "derived" / "editor" / "preview_frames.json"
-    export_clip_preview(tpl, fitted_clip, prev_path,
-                        label=npz_path.stem if npz_path else "spacetime_demo",
-                        arrays_npz=npz_path)
+    if not getattr(args, "no_preview", False):
+        export_clip_preview(tpl, fitted_clip, prev_path,
+                            label=npz_path.stem if npz_path else "spacetime_demo",
+                            arrays_npz=npz_path)
 
     emit_event(
         "fit.done", "ok", 1.0,
-        f"spacetime/1 hotov: kp {kp_before:.1f} -> {kp_after:.1f} px (iters={res['iters']}, cost {res['cost_init']:.1f} -> {res['cost_final']:.1f})",
+        f"spacetime/1 hotov: kp {kp_orig:.1f} -> {kp_after:.1f} px (iters={res['iters']}, in_place={updated_in_place})",
         {
             "out": str(out_path),
             "preview_file": str(prev_path),
             "frames": int(clip.T),
             "iters": int(res["iters"]),
-            "kp_err_before_px": round(kp_before, 2),
+            "kp_err_before_px": round(kp_orig, 2),
             "kp_err_after_px": round(kp_after, 2),
+            "updated_in_place": updated_in_place,
             "cost_init": round(float(res["cost_init"]), 4),
             "cost_final": round(float(res["cost_final"]), 4),
             "proportions": {k: round(float(v), 4) for k, v in res.get("proportions", {}).items()},
@@ -866,6 +890,56 @@ def _cmd_runtime_demo(args) -> int:
     return 0
 
 
+def _cmd_import_video(args) -> int:
+    import cv2
+    from avatar_one.sdk.runtime.preview import scan_available_clips
+
+    vp = pathlib.Path(args.video)
+    if not vp.is_file():
+        emit_event("import.error", "error", 1.0, f"video neexistuje: {vp}")
+        return 1
+    cap = cv2.VideoCapture(str(vp))
+    if not cap.isOpened():
+        emit_event("import.error", "error", 1.0, f"nelze otevřít video: {vp}")
+        return 1
+    fps = float(cap.get(cv2.CAP_PROP_FPS) or 30.0)
+    n_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+    cap.release()
+
+    # Registrujeme video do clips_index.json (pokud už není, přidáme jako 'imported')
+    idx_path = REPO / "data" / "derived" / "editor" / "clips_index.json"
+    idx = scan_available_clips([
+        REPO / "data" / "derived",
+        REPO.parent / "ithaca-avatar3" / "data" / "derived" / "avatar" / "meta",
+    ])
+    v_abs = str(vp.resolve())
+    if not any(c.get("video_path") == v_abs for c in idx["clips"]):
+        idx["clips"].insert(0, {
+            "id": f"{vp.stem}/full",
+            "video": vp.stem,
+            "segment": f"0-{n_frames}",
+            "frames": n_frames,
+            "category": "body_motion",
+            "quality_score": 80,
+            "locomotion_m": 0.0,
+            "head_yaw_span_deg": 0.0,
+            "recommended_for": ["fit-motion", "fit-body"],
+            "has_head_pose": False,
+            "arrays_path": "",
+            "meta_dir": "",
+            "video_path": v_abs,
+        })
+        idx["count"] = len(idx["clips"])
+    idx_path.parent.mkdir(parents=True, exist_ok=True)
+    idx_path.write_text(json.dumps(idx, ensure_ascii=False, indent=2), encoding="utf-8")
+    emit_event("import.done", "ok", 1.0,
+               f"importováno {vp.name} ({w}x{h}, {fps:.1f} fps, {n_frames} snímků)",
+               {"video": v_abs, "width": w, "height": h, "fps": round(fps, 2), "frames": n_frames})
+    return 0
+
+
 def _cmd_demo_tour(args) -> int:
     from avatar_one.sdk.workflow.editor_api import EditorController
 
@@ -898,6 +972,8 @@ def main() -> None:
     p_fm.add_argument("--warm-start", type=str, default="", help="Volitelný FitNet .nn.npz warm-start")
     p_fm.add_argument("--fit-proportions", action="store_true", help="Optimalizovat sdílené proporce postavy")
     p_fm.add_argument("--max-iters", type=int, default=15)
+    p_fm.add_argument("--in-place", action="store_true", help="Atomicky aktualizuje zdrojový .arrays.npz")
+    p_fm.add_argument("--no-preview", action="store_true", help="Přeskočí generování preview_frames.json")
     p_fm.add_argument("--out", type=str, default="")
 
     p_fb = sub.add_parser("fit-body", help="Fit proporcí postavy + extrakce knihovny gest")
@@ -937,6 +1013,9 @@ def main() -> None:
     p_rt.add_argument("--frames", type=int, default=45)
     p_rt.add_argument("--fps", type=float, default=30.0)
 
+    p_iv = sub.add_parser("import-video", help="Importuje a zaregistruje nové zdrojové video (.mp4/.mov)")
+    p_iv.add_argument("--video", type=str, required=True, help="Cesta k video souboru")
+
     p_dt = sub.add_parser("demo-tour", help="Živá automatická demonstrace běžícího avatar-one-gui přes Control API")
     p_dt.add_argument("--pause", type=float, default=1.8, help="Pauza mezi kroky demonstrace (s)")
 
@@ -955,6 +1034,7 @@ def main() -> None:
         "fit-head": _cmd_fit_head,
         "run-behavior": _cmd_run_behavior,
         "runtime-demo": _cmd_runtime_demo,
+        "import-video": _cmd_import_video,
         "demo-tour": _cmd_demo_tour,
     }
     if args.cmd in dispatch:
