@@ -226,3 +226,21 @@ def test_infer_nn_cli_exports_preview_json(tmp_path):
     assert prev["n_frames"] == T and len(prev["frames"]) == T
     assert "FitNet" in prev["label"]
     assert '"infer.done"' in cp.stdout
+
+
+def test_find_default_checkpoint_env(tmp_path, monkeypatch=None):
+    import os
+    from avatar_one.sdk.nn import find_default_checkpoint
+
+    fake = tmp_path / "m2s.pt"
+    fake.write_bytes(b"ok")
+    assert find_default_checkpoint(fake) == fake
+    old = os.environ.get("AVATAR_ONE_FITNET_CKPT")
+    try:
+        os.environ["AVATAR_ONE_FITNET_CKPT"] = str(fake)
+        assert find_default_checkpoint(None) == fake
+    finally:
+        if old is None:
+            os.environ.pop("AVATAR_ONE_FITNET_CKPT", None)
+        else:
+            os.environ["AVATAR_ONE_FITNET_CKPT"] = old

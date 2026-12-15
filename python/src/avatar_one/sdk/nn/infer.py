@@ -120,6 +120,33 @@ def predict_clip(
     return mc
 
 
+def find_default_checkpoint(ckpt_path: str | os.PathLike | None = None) -> pathlib.Path | None:
+    """Dohledá checkpoint FitNet: explicitní cesta → AVATAR_ONE_FITNET_CKPT → data/models/m2s.pt →
+    ../ithaca-avatar4/data/nn/ckpt/m2s.pt (s fallbackem na m2r.pt)."""
+    if ckpt_path is not None and str(ckpt_path).strip():
+        p = pathlib.Path(ckpt_path)
+        if p.is_file():
+            return p
+    env_p = os.environ.get("AVATAR_ONE_FITNET_CKPT", "").strip()
+    if env_p:
+        p = pathlib.Path(env_p)
+        if p.is_file():
+            return p
+    repo = pathlib.Path(__file__).resolve().parents[5]
+    candidates = []
+    for name in ("m2s.pt", "m2r.pt"):
+        candidates.extend([
+            repo / "data" / "models" / name,
+            repo.parent / "ithaca-avatar4" / "data" / "nn" / "ckpt" / name,
+            repo.parent.parent / "ithaca-avatar4" / "data" / "nn" / "ckpt" / name,
+            pathlib.Path.home() / "Projects" / "ithaca-avatar4" / "data" / "nn" / "ckpt" / name,
+        ])
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
 def infer_on_arrays(
     arrays_path: str | os.PathLike,
     ckpt_path: str | os.PathLike | None = None,
@@ -128,6 +155,7 @@ def infer_on_arrays(
     threads: int = 2,
     template=None,
     device: str = "cpu",
+    auto_ckpt: bool = True,
 ) -> MotionClip:
     """Načte `.arrays.npz`, spustí FitNet + `refine_segment` a vrátí kanonický `MotionClip/1`."""
     torch.set_num_threads(max(1, min(int(threads), 7)))
@@ -142,14 +170,20 @@ def infer_on_arrays(
     cx_t = z["cam_cx"] if "cam_cx" in z.files else np.full(T, 960.0, np.float32)
     cy_t = z["cam_cy"] if "cam_cy" in z.files else np.full(T, 540.0, np.float32)
 
-    if ckpt_path is not None and str(ckpt_path) and pathlib.Path(ckpt_path).is_file():
-        ck = torch.load(ckpt_path, weights_only=False, map_location=device)
+    resolved = find_default_checkpoint(ckpt_path) if auto_ckpt else (
+        pathlib.Path(ckpt_path) if ckpt_path and pathlib.Path(ckpt_path).is_file() else None
+    )
+    if resolved is not None:
+        ck = torch.load(resolved, weights_only=False, map_location=device)
         model = FN.load_checkpoint(ck, device=device).eval()
     else:
         model = FN.build_model(FN.DEFAULT["core"], FN.DEFAULT["img"]).to(device).eval()
 
     kin = Kin(template=template, device=device)
-    return predict_clip(
+    mc = predict_clip(
         kp2d, sc, f_t, cx_t, cy_t, model, kin=kin, frames=fr, fps=fps,
         viterbi_r=viterbi_r, refine_steps=refine_steps,
     )
+    if resolved is not None:
+        mc.solver = f"fitnet/{resolved.stem}+refine" if refine_steps > 0 else f"fitnet/{resolved.stem}"
+    return mc
