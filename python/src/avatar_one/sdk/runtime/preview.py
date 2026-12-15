@@ -66,6 +66,113 @@ def _find_video_for_meta(meta_dir: pathlib.Path, video_name: str, extra_root: pa
     return ""
 
 
+def _find_base_rig() -> pathlib.Path | None:
+    """Najde sdílený 5061-vrcholový DQS rig (`base_rig.npz`) pro skutečný 3D mesh render."""
+    repo = pathlib.Path(__file__).resolve().parents[5]
+    cands = [
+        repo / "data" / "models" / "base_rig.npz",
+        repo.parent / "ithaca-avatar3" / "data" / "derived" / "avatar" / "_base" / "base_rig.npz",
+        repo.parent / "ithaca-avatar4" / "data" / "ext" / "avatar" / "_base" / "base_rig.npz",
+    ]
+    for p in cands:
+        if p.is_file():
+            return p
+    return None
+
+
+def _compute_dqs_mesh(clip: MotionClip) -> tuple[np.ndarray, np.ndarray] | tuple[None, None]:
+    """Vypočte 3D vrcholy `(T, N_v, 3)` a trojúhelníky `(N_f, 3)` lidského DQS meshe pro celý klip."""
+    rig_p = _find_base_rig()
+    if rig_p is None:
+        return None, None
+    try:
+        import torch
+        from scipy.spatial.transform import Rotation
+        from avatar_one.sdk.nn.mesh import Mesh
+
+        torch.set_num_threads(4)
+        mesh = Mesh.from_rig(rig_p, coarse=True, device="cpu")
+        T = clip.T
+        q_t = torch.tensor(clip.q, dtype=torch.float32)
+        rp_t = torch.tensor(clip.root_pos, dtype=torch.float32)
+        rr_t = torch.tensor(Rotation.from_rotvec(clip.root_rot).as_matrix(), dtype=torch.float32)
+        H_t = torch.full((T,), float(clip.height), dtype=torch.float32)
+        with torch.no_grad():
+            V = mesh.vertices(rr_t, rp_t, q_t, H_t).cpu().numpy()
+        F = mesh.T.cpu().numpy()
+        return V, F
+    except Exception:
+        return None, None
+
+
+def _rasterize_dqs_mesh(
+    V_t: np.ndarray,
+    faces: np.ndarray,
+    R_cw: np.ndarray,
+    t_cw: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    scale: float,
+    W: int,
+    H: int,
+    src_img: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Rychlý 3D z-sorted rasterizér DQS meshe: vrací `(mesh_mask, shaded_clay, shaded_textured)`."""
+    import cv2
+
+    pc = V_t @ R_cw.T + t_cw  # (N_v, 3) v rámu kamery (x doprava, y dolů, z dopředu)
+    z = np.maximum(pc[:, 2], 1e-4)
+    u = (fx * pc[:, 0] / z + cx) * scale
+    v = (fy * pc[:, 1] / z + cy) * scale
+
+    v0 = pc[faces[:, 0]]
+    v1 = pc[faces[:, 1]]
+    v2 = pc[faces[:, 2]]
+    n = np.cross(v1 - v0, v2 - v0)
+    n_len = np.linalg.norm(n, axis=-1, keepdims=True)
+    n_u = n / np.maximum(n_len, 1e-8)
+
+    # Přední trojúhelníky (směřující ke kameře: n_z < 0 v OpenCV rámu kamery)
+    z_tri = (pc[faces[:, 0], 2] + pc[faces[:, 1], 2] + pc[faces[:, 2], 2]) / 3.0
+    front = (n_u[:, 2] < 0.0) & (z_tri > 0.25)
+    f_idx = np.where(front)[0]
+    order = f_idx[np.argsort(-z_tri[f_idx])]  # painter's algorithm: odzadu dopředu
+
+    # Směrové studiové světlo (lehce shora a zleva)
+    light = np.array([-0.25, -0.45, -0.86], dtype=np.float32)
+    light /= np.linalg.norm(light)
+    ndotl = np.clip(np.einsum("fi,i->f", n_u[order], light), 0.0, 1.0)
+    shade = (0.28 + 0.72 * ndotl).astype(np.float32)
+
+    pts2d = np.stack([u, v], axis=-1)
+    tri_pts = np.round(pts2d[faces[order]]).astype(np.int32)  # (M, 3, 2)
+
+    # Těžiště trojúhelníku v obraze -> vzorkování reálné barvy/textury z videa
+    cent = np.clip(tri_pts.mean(axis=1).astype(np.int32), [0, 0], [W - 1, H - 1])
+    tex_bgr = src_img[cent[:, 1], cent[:, 0]].astype(np.float32)
+    # 3D stínování textury z videa (zachová fotorealistické barvy + přidá 3D hloubku)
+    tex_shaded = np.clip(tex_bgr * (0.62 + 0.48 * shade[:, None]), 0, 255).astype(np.uint8)
+    # 3D stínovaný clay mesh (teplý odstín jako v spacetime_compare / vystupy.html)
+    clay_base = np.array([155.0, 185.0, 225.0], dtype=np.float32)  # BGR
+    clay_shaded = np.clip(clay_base[None, :] * shade[:, None], 0, 255).astype(np.uint8)
+
+    mesh_mask = np.zeros((H, W), dtype=np.uint8)
+    clay_img = np.zeros((H, W, 3), dtype=np.uint8)
+    tex_img = np.zeros((H, W, 3), dtype=np.uint8)
+
+    for k in range(len(order)):
+        pts = tri_pts[k]
+        cv2.fillConvexPoly(mesh_mask, pts, 255)
+        c_cl = clay_shaded[k]
+        cv2.fillConvexPoly(clay_img, pts, (int(c_cl[0]), int(c_cl[1]), int(c_cl[2])))
+        c_tx = tex_shaded[k]
+        cv2.fillConvexPoly(tex_img, pts, (int(c_tx[0]), int(c_tx[1]), int(c_tx[2])))
+
+    return mesh_mask, clay_img, tex_img
+
+
 def _render_video_overlays(
     video_path: pathlib.Path,
     clip: MotionClip,
@@ -84,6 +191,8 @@ def _render_video_overlays(
     kp2d_score: np.ndarray | None,
     overlay_dir: pathlib.Path,
     textured_dir: pathlib.Path | None = None,
+    dqs_V: np.ndarray | None = None,
+    dqs_F: np.ndarray | None = None,
     max_width: int = 640,
 ) -> tuple[list[str], list[str], list[list[list[float]]]]:
     """Vyrenderuje srovnávací snímky videa (outline + kostra) a 3D model s texturou z videa."""
@@ -135,28 +244,39 @@ def _render_video_overlays(
                 uv = np.stack([fx * pc[:, 0] / z + cx, fy * pc[:, 1] / z + cy], axis=-1)
                 return uv, pc[:, 2]
 
-            # 1) Maska 3D kapslí těla -> čistá kontura (outline) pohybu
-            mask = np.zeros((H, W), dtype=np.uint8)
-            uv_a, z_a = _proj(Aw_world[t])
-            uv_b, z_b = _proj(Bw_world[t])
-            for c_i in range(len(R_cap)):
-                z_m = 0.5 * (float(z_a[c_i]) + float(z_b[c_i]))
-                if z_m <= 0.2 or not (np.isfinite(uv_a[c_i]).all() and np.isfinite(uv_b[c_i]).all()):
-                    continue
-                rad_px = max(2, int(round(float(R_cap[c_i]) * fx / z_m * scale)))
-                pa = (int(round(uv_a[c_i, 0] * scale)), int(round(uv_a[c_i, 1] * scale)))
-                pb = (int(round(uv_b[c_i, 0] * scale)), int(round(uv_b[c_i, 1] * scale)))
-                cv2.line(mask, pa, pb, 255, thickness=max(2, 2 * rad_px), lineType=cv2.LINE_AA)
-                cv2.circle(mask, pa, rad_px, 255, -1, lineType=cv2.LINE_AA)
-                cv2.circle(mask, pb, rad_px, 255, -1, lineType=cv2.LINE_AA)
+            # 1) Skutečný 3D DQS lidský mesh (5061 vrcholů) pokud je dostupný, jinak fallback na kapsle
+            clay_img = None
+            tex_mesh_img = None
+            if dqs_V is not None and dqs_F is not None:
+                mask, clay_img, tex_mesh_img = _rasterize_dqs_mesh(
+                    dqs_V[t], dqs_F, R_cw, t_cw, fx, fy, cx, cy, scale, W, H, src_img,
+                )
+            else:
+                mask = np.zeros((H, W), dtype=np.uint8)
+                uv_a, z_a = _proj(Aw_world[t])
+                uv_b, z_b = _proj(Bw_world[t])
+                for c_i in range(len(R_cap)):
+                    z_m = 0.5 * (float(z_a[c_i]) + float(z_b[c_i]))
+                    if z_m <= 0.2 or not (np.isfinite(uv_a[c_i]).all() and np.isfinite(uv_b[c_i]).all()):
+                        continue
+                    rad_px = max(2, int(round(float(R_cap[c_i]) * fx / z_m * scale)))
+                    pa = (int(round(uv_a[c_i, 0] * scale)), int(round(uv_a[c_i, 1] * scale)))
+                    pb = (int(round(uv_b[c_i, 0] * scale)), int(round(uv_b[c_i, 1] * scale)))
+                    cv2.line(mask, pa, pb, 255, thickness=max(2, 2 * rad_px), lineType=cv2.LINE_AA)
+                    cv2.circle(mask, pa, rad_px, 255, -1, lineType=cv2.LINE_AA)
+                    cv2.circle(mask, pb, rad_px, 255, -1, lineType=cv2.LINE_AA)
 
-            # Průhledná výplň siluety 3D těla + ostrá tyrkysová kontura (outline)
+            # Průhledný stínovaný 3D mesh přes video + ostrá kontura (outline) celého lidského meshe
             tint = img.copy()
-            tint[mask > 0] = (tint[mask > 0].astype(np.float32) * 0.76 + np.array([220, 180, 30], np.float32) * 0.24).astype(np.uint8)
+            if clay_img is not None:
+                m_on = mask > 0
+                tint[m_on] = (tint[m_on].astype(np.float32) * 0.58 + clay_img[m_on].astype(np.float32) * 0.42).astype(np.uint8)
+            else:
+                tint[mask > 0] = (tint[mask > 0].astype(np.float32) * 0.76 + np.array([220, 180, 30], np.float32) * 0.24).astype(np.uint8)
             img = tint
 
             contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            cv2.drawContours(img, contours, -1, (220, 175, 0), 2, lineType=cv2.LINE_AA)
+            cv2.drawContours(img, contours, -1, (60, 235, 130), 2, lineType=cv2.LINE_AA)
 
             # Zjednodušená normalizovaná kontura pro vektorový 2D/3D náhled
             best_poly: list[list[float]] = []
@@ -197,47 +317,35 @@ def _render_video_overlays(
             cv2.imwrite(str(out_jpg), img, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
             overlay_paths.append(str(out_jpg.resolve()))
 
-            # 4) Fotorealistický 3D model s texturou na čistém studiovém pozadí (bez bílého hala!)
+            # 4) Fotorealistický 3D DQS mesh s texturou z videa + 3D Lambert stínování na studiové mřížce
             if textured_dir is not None:
                 studio = np.full((H, W, 3), (24, 28, 36), dtype=np.uint8)
-                # Studiová podlahová mřížka s perspektivou v dolní části
                 gy0 = int(H * 0.80)
                 for gy in range(gy0, H, 18):
                     cv2.line(studio, (0, gy), (W, gy), (42, 50, 64), 1, cv2.LINE_AA)
                 for gx in range(0, W, 36):
                     cv2.line(studio, (gx, gy0), (gx, H), (42, 50, 64), 1, cv2.LINE_AA)
 
-                # Čistá maska popředí (odstranění bílého/jednolitého pozadí uvnitř 3D kapslí -> žádné bílé halo!)
-                bg_corners = np.concatenate([
-                    src_img[:12, :12].reshape(-1, 3),
-                    src_img[:12, -12:].reshape(-1, 3),
-                    src_img[-12:, :12].reshape(-1, 3),
-                    src_img[-12:, -12:].reshape(-1, 3),
-                ], axis=0).astype(np.float32)
-                bg_med = np.median(bg_corners, axis=0)
-                bg_std = float(np.std(bg_corners))
-                fg_mask = (mask > 0).astype(np.uint8)
-                if bg_std < 18.0:
-                    # Jednolité studiové pozadí (např. bílé v 101/100/102) -> přesný ořez na pixel
-                    diff_bg = np.linalg.norm(src_img.astype(np.float32) - bg_med[None, None, :], axis=-1)
-                    fg_clean = ((diff_bg > 22.0) & (mask > 0)).astype(np.uint8) * 255
-                    # Uzavření drobných děr uvnitř oblečení/odlesků
-                    k_cl = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-                    fg_clean = cv2.morphologyEx(fg_clean, cv2.MORPH_CLOSE, k_cl)
-                    fg_clean = cv2.morphologyEx(fg_clean, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3)))
-                    if int((fg_clean > 0).sum()) > int((mask > 0).sum() * 0.25):
-                        fg_mask = (fg_clean > 0).astype(np.uint8)
-
-                # Jemný stín pod chodidly + měkký okraj bez halo
-                dist = cv2.distanceTransform(fg_mask, cv2.DIST_L2, 5)
-                dmax = max(float(dist.max()), 1.0)
-                shade = np.clip(0.78 + 0.28 * np.sqrt(dist / dmax), 0.72, 1.06)[..., None]
-                tex_fg = np.clip(src_img.astype(np.float32) * shade, 0, 255).astype(np.uint8)
-                alpha = cv2.GaussianBlur(fg_mask.astype(np.float32), (3, 3), 0)[..., None]
-                studio = np.clip(studio.astype(np.float32) * (1.0 - alpha) + tex_fg.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
+                if tex_mesh_img is not None:
+                    # Skutečný 3D DQS mesh s texturou z videa a Lambertovým stínováním (bez bílého hala!)
+                    m_fg = (mask > 0).astype(np.float32)
+                    alpha = cv2.GaussianBlur(m_fg, (3, 3), 0)[..., None]
+                    studio = np.clip(
+                        studio.astype(np.float32) * (1.0 - alpha) + tex_mesh_img.astype(np.float32) * alpha,
+                        0, 255,
+                    ).astype(np.uint8)
+                    title_txt = f"3D DQS Textured Mesh | frame {f_num} ({clip.solver})"
+                else:
+                    fg_mask = (mask > 0).astype(np.uint8)
+                    alpha = cv2.GaussianBlur(fg_mask.astype(np.float32), (3, 3), 0)[..., None]
+                    studio = np.clip(
+                        studio.astype(np.float32) * (1.0 - alpha) + src_img.astype(np.float32) * alpha,
+                        0, 255,
+                    ).astype(np.uint8)
+                    title_txt = f"Photoreal 3D View | frame {f_num} ({clip.solver})"
 
                 cv2.rectangle(studio, (0, 0), (W, 28), (18, 22, 30), -1)
-                cv2.putText(studio, f"Photoreal 3D View | frame {f_num} ({clip.solver})", (10, 19),
+                cv2.putText(studio, title_txt, (10, 19),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.50, (235, 245, 255), 1, cv2.LINE_AA)
                 out_tex = textured_dir / f"t_{t:04d}.jpg"
                 cv2.imwrite(str(out_tex), studio, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
@@ -300,6 +408,7 @@ def export_clip_preview(
                     t_hw = np.asarray(d["head_pos_world"], float)
                     t_hc = np.asarray(d["head_pos_cam"], float)
                     t_cw_seq = t_hc - np.einsum("tij,tj->ti", R_cw_seq, t_hw)
+                dqs_V, dqs_F = _compute_dqs_mesh(clip)
                 overlay_dir = pathlib.Path(out_path).parent / "overlay_frames"
                 textured_dir = pathlib.Path(out_path).parent / "textured_frames"
                 overlay_paths, textured_paths, outlines_2d = _render_video_overlays(
@@ -320,6 +429,8 @@ def export_clip_preview(
                     kp2d_score=np.asarray(d["kp2d_det_score"], float) if "kp2d_det_score" in files else None,
                     overlay_dir=overlay_dir,
                     textured_dir=textured_dir,
+                    dqs_V=dqs_V,
+                    dqs_F=dqs_F,
                 )
 
     # 3) Vycentrování pro 3D náhled (počáteční XZ -> 0, podlaha Y -> 0)
