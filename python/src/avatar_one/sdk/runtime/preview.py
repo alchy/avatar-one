@@ -199,7 +199,7 @@ def _render_video_overlays(
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
-        return [], [], [[] for _ in range(clip.T)]
+        return [], [], [[] for _ in range(clip.T)], {"iou": 0.0, "kp_err_px": 0.0}
 
     overlay_dir.mkdir(parents=True, exist_ok=True)
     for old in overlay_dir.glob("f_*.jpg"):
@@ -212,6 +212,8 @@ def _render_video_overlays(
     overlay_paths: list[str] = []
     textured_paths: list[str] = []
     outlines_2d: list[list[list[float]]] = []
+    iou_vals: list[float] = []
+    kp_err_vals: list[float] = []
     try:
         for t in range(clip.T):
             f_num = int(clip.frames[t])
@@ -316,6 +318,10 @@ def _render_video_overlays(
                             err_px_list.append(float(np.hypot(du - uv_kp[ki, 0], dv - uv_kp[ki, 1])))
 
             err_txt = f" | kp {np.median(err_px_list):.1f}px" if err_px_list else ""
+            if err_px_list:
+                kp_err_vals.append(float(np.median(err_px_list)))
+            if iou_pct > 0:
+                iou_vals.append(float(iou_pct) / 100.0)
             iou_txt = f" | IoU {iou_pct:.1f}%" if iou_pct > 0 else ""
             cv2.rectangle(img, (0, 0), (W, 28), (22, 26, 34), -1)
             cv2.putText(img, f"frame {f_num} ({clip.solver}){iou_txt}{err_txt}", (10, 19),
@@ -358,7 +364,11 @@ def _render_video_overlays(
                 textured_paths.append("")
     finally:
         cap.release()
-    return overlay_paths, textured_paths, outlines_2d
+    stats = {
+        "iou": round(float(np.mean(iou_vals)), 4) if iou_vals else 0.0,
+        "kp_err_px": round(float(np.median(kp_err_vals)), 2) if kp_err_vals else 0.0,
+    }
+    return overlay_paths, textured_paths, outlines_2d, stats
 
 
 def export_clip_preview(
@@ -393,6 +403,7 @@ def export_clip_preview(
     overlay_paths: list[str] = []
     textured_paths: list[str] = []
     outlines_2d: list[list[list[float]]] = [[] for _ in range(T)]
+    render_stats: dict = {"iou": 0.0, "kp_err_px": 0.0}
     R_cw_seq: np.ndarray | None = None
     t_cw_seq: np.ndarray | None = None
     vp_resolved = pathlib.Path(video_path) if video_path else None
@@ -429,7 +440,7 @@ def export_clip_preview(
                 dqs_V, dqs_F = _compute_dqs_mesh(clip, bone=bone_shape, girth=girth_shape)
                 overlay_dir = pathlib.Path(out_path).parent / "overlay_frames"
                 textured_dir = pathlib.Path(out_path).parent / "textured_frames"
-                overlay_paths, textured_paths, outlines_2d = _render_video_overlays(
+                overlay_paths, textured_paths, outlines_2d, render_stats = _render_video_overlays(
                     video_path=vp_resolved,
                     clip=clip,
                     Aw_world=Aw_world,
@@ -532,6 +543,8 @@ def export_clip_preview(
         "solver": clip.solver,
         "fps": float(clip.fps),
         "n_frames": int(T),
+        "iou": render_stats.get("iou", 0.0),
+        "kp_err_px": render_stats.get("kp_err_px", 0.0),
         "has_video_overlay": bool(any(overlay_paths)),
         "has_textured_preview": bool(any(textured_paths)),
         "video_path": str(vp_resolved.resolve()) if (vp_resolved and vp_resolved.is_file()) else "",
