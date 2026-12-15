@@ -814,7 +814,8 @@ def _cmd_export_preview(args) -> int:
 
 
 def _cmd_infer_nn(args) -> int:
-    from avatar_one.sdk.nn import find_default_checkpoint, infer_on_arrays
+    import numpy as np
+    from avatar_one.sdk.nn import find_default_checkpoint, infer_on_arrays, load_body_shape
     from avatar_one.sdk.runtime.behavior import extract_gestures_from_clip
     from avatar_one.sdk.runtime.preview import export_clip_preview
 
@@ -833,11 +834,49 @@ def _cmd_infer_nn(args) -> int:
         label = "demo (FitNet)"
     gestures = extract_gestures_from_clip(tpl, clip)["gestures"]
     out_p = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "preview_frames.json")
-    export_clip_preview(tpl, clip, out_p, gestures=gestures, label=label)
+
+    # Tvar těla pro přesný DQS mesh: 1) explicitní --body-shape, 2) body_shape.json pro dané video, 3) FitNet odhad
+    video_stem = None
+    if getattr(args, "video", ""):
+        video_stem = pathlib.Path(args.video).stem
+    elif npz_path and npz_path.is_file():
+        meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
+        video_stem = meta_dir.name
+
+    bone_shape, girth_shape, bs_src = None, None, "default"
+    if getattr(args, "body_shape", ""):
+        bone_shape, girth_shape, bs_p = load_body_shape(args.body_shape, video_stem=video_stem, strict_video=False)
+        if bs_p is not None:
+            bs_src = bs_p.name
+    if bone_shape is None:
+        search_dirs = [out_p.parent, REPO / "data" / "derived" / "editor"]
+        if npz_path and npz_path.is_file():
+            meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
+            search_dirs.extend([meta_dir, npz_path.parent])
+        for sd in search_dirs:
+            bone_shape, girth_shape, bs_p = load_body_shape(sd, video_stem=video_stem, strict_video=True)
+            if bs_p is not None:
+                bs_src = bs_p.name
+                break
+    if bone_shape is None and isinstance(clip.meta, dict) and "fitnet_shape" in clip.meta:
+        fs = clip.meta["fitnet_shape"]
+        bone_shape = np.asarray(fs["bone_vec"], dtype=np.float32)
+        girth_shape = np.asarray(fs["girth_vec"], dtype=np.float32)
+        bs_src = "fitnet"
+
+    payload = export_clip_preview(
+        tpl, clip, out_p, gestures=gestures, label=label,
+        arrays_npz=npz_path,
+        video_path=getattr(args, "video", "") or None,
+        bone_shape=bone_shape,
+        girth_shape=girth_shape,
+    )
     emit_event("infer.done", "ok", 1.0,
-               f"FitNet 3D náhled ({clip.T} snímků, {len(gestures)} gest, {clip.solver}) -> {out_p.name}",
+               f"FitNet 3D náhled ({clip.T} snímků, {len(gestures)} gest, {clip.solver}, shape={bs_src}) -> {out_p.name}",
                {"preview_file": str(out_p), "frames": int(clip.T), "solver": clip.solver,
-                "ckpt": str(ckpt_path) if ckpt_path else "", "gesture_count": len(gestures)})
+                "ckpt": str(ckpt_path) if ckpt_path else "", "shape_source": bs_src,
+                "has_video_overlay": bool(payload.get("has_video_overlay", False)),
+                "gesture_count": len(gestures)})
     return 0
 
 
@@ -989,6 +1028,8 @@ def main() -> None:
 
     p_in = sub.add_parser("infer-nn", help="Rychlá predikce FitNet + refine.py -> preview_frames.json")
     p_in.add_argument("--arrays", type=str, default="", help="Cesta k .arrays.npz")
+    p_in.add_argument("--video", type=str, default="", help="Volitelná cesta k videu pro DQS overlay")
+    p_in.add_argument("--body-shape", type=str, default="", help="Volitelná cesta k body_shape.json")
     p_in.add_argument("--ckpt", type=str, default="", help="Volitelná cesta k .pt checkpointu FitNet")
     p_in.add_argument("--refine", type=int, default=35, help="Kroky refine.py (0 = surový FitNet)")
     p_in.add_argument("--out", type=str, default="", help="Výstupní preview_frames.json")
