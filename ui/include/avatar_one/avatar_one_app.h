@@ -69,17 +69,21 @@ private:
     std::string gestures_json_path_ = "data/derived/editor/gestures.json";
     std::string head_summary_path_ = "data/derived/editor/head_fit_summary.json";
     std::string head_texture_path_ = "data/derived/editor/head_texture.png";
+    std::string head_render_path_ = "data/derived/editor/head_render.png";
 
     ViewMode view_mode_ = ViewMode::VideoCompare;
     bool show_capsules_ = true;
     bool show_video_compare_ = true;
-    bool head_view_3d_ = false;
+    int head_view_mode_ = 0;  // 0=3D Render, 1=4K UV, 2=3D Points
+    ithaca::view::DialogId import_dialog_id_ = 0;
     std::string loaded_overlay_path_;
     ithaca::view::ImageId overlay_image_id_{};
     std::string loaded_textured_path_;
     ithaca::view::ImageId textured_image_id_{};
     std::string loaded_head_tex_path_;
     ithaca::view::ImageId head_texture_id_{};
+    std::string loaded_head_render_path_;
+    ithaca::view::ImageId head_render_id_{};
 };
 
 }  // namespace avatar_one::ui

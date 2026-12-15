@@ -59,6 +59,7 @@ AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig co
     gestures_json_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/gestures.json");
     head_summary_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/head_fit_summary.json");
     head_texture_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/head_texture.png");
+    head_render_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/head_render.png");
     reloadOutputsFromDisk();
     // Default UX: start with 1:1 camera alignment when Video Compare is active
     controls_.cam_yaw_deg = 0.0f;
@@ -86,6 +87,11 @@ void AvatarOneApp::releaseImages() {
         services_.images().release(head_texture_id_);
         head_texture_id_ = {};
         loaded_head_tex_path_.clear();
+    }
+    if (head_render_id_.valid()) {
+        services_.images().release(head_render_id_);
+        head_render_id_ = {};
+        loaded_head_render_path_.clear();
     }
 }
 
@@ -140,6 +146,17 @@ void AvatarOneApp::syncOverlayImage() {
         auto res = services_.images().load(head_texture_path_);
         if (res.ok()) {
             head_texture_id_ = res.value();
+        }
+    }
+    if (selected_tab_ == 2 && std::filesystem::exists(head_render_path_) && loaded_head_render_path_ != head_render_path_) {
+        if (head_render_id_.valid()) {
+            services_.images().release(head_render_id_);
+            head_render_id_ = {};
+        }
+        loaded_head_render_path_ = head_render_path_;
+        auto res = services_.images().load(head_render_path_);
+        if (res.ok()) {
+            head_render_id_ = res.value();
         }
     }
 }
@@ -214,8 +231,9 @@ void AvatarOneApp::checkDiskAutoReload() {
         }
     }
     if (changed) {
-        // Force reload of head texture if it was regenerated
+        // Force reload of head textures if they were regenerated
         loaded_head_tex_path_.clear();
+        loaded_head_render_path_.clear();
         reloadOutputsFromDisk();
     }
 }
@@ -384,6 +402,27 @@ void AvatarOneApp::onFrameBegin(const FrameInfo& frame) {
     was_running_ = running_now;
 
     pollControlApi();
+    if (import_dialog_id_ != 0) {
+        std::vector<std::string> picked;
+        if (services_.dialogs().take(import_dialog_id_, picked)) {
+            import_dialog_id_ = 0;
+            if (!picked.empty()) {
+                const std::filesystem::path src(picked.front());
+                const std::filesystem::path raw_dir = resolveOutPath(config_.repo_root, "data/raw");
+                std::error_code ec;
+                std::filesystem::create_directories(raw_dir, ec);
+                const std::filesystem::path dst = raw_dir / src.filename();
+                if (!std::filesystem::exists(dst, ec)) {
+                    std::filesystem::create_symlink(src, dst, ec);
+                    if (ec) {
+                        ec.clear();
+                        std::filesystem::copy_file(src, dst, ec);
+                    }
+                }
+                startAction("scan-clips", {"scan-clips"});
+            }
+        }
+    }
     if (frame.time - last_mtime_check_time_ >= 0.4) {
         last_mtime_check_time_ = frame.time;
         checkDiskAutoReload();
@@ -552,8 +591,11 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
             startAction("scan-clips", {"scan-clips"});
         }
         ui.place({box.x + 138.f, box.y, 118.f, 30.f});
-        if (ui.button("btn_import_vid", "Import Video").clicked) {
-            startAction("scan-clips", {"scan-clips"});
+        if (ui.button("btn_import_vid", "Import Video").clicked && import_dialog_id_ == 0) {
+            import_dialog_id_ = services_.dialogs().openFile(
+                {{"Videos", "mp4;mov;mkv;avi"}},
+                resolveOutPath(config_.repo_root, "data/raw"),
+                false);
         }
         ui.place({box.x + 262.f, box.y, 122.f, 30.f});
         if (ui.button("btn_list_actions", "SDK Actions").clicked) {
@@ -602,19 +644,20 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
             }
             startAction("fit-head", args);
         }
-        ui.place({box.x + 208.f, box.y, 150.f, 30.f});
-        if (ui.button("btn_head_view", head_view_3d_ ? "View: 3D Head" : "View: 4K UV").clicked) {
-            head_view_3d_ = !head_view_3d_;
+        ui.place({box.x + 208.f, box.y, 165.f, 30.f});
+        const char* hv_lbl = head_view_mode_ == 0 ? "View: 3D Render" : (head_view_mode_ == 1 ? "View: 4K UV" : "View: 3D Points");
+        if (ui.button("btn_head_view", hv_lbl).clicked) {
+            head_view_mode_ = (head_view_mode_ + 1) % 3;
         }
     } else if (selected_tab_ == 3) {
         const auto checked = catalog_.checkedArraysPaths();
         char tlbl[64];
         if (!checked.empty()) {
-            std::snprintf(tlbl, sizeof(tlbl), "Train NN (%zu checked clips)", checked.size());
+            std::snprintf(tlbl, sizeof(tlbl), "Train NN (%zu checked)", checked.size());
         } else {
-            std::snprintf(tlbl, sizeof(tlbl), "Train NN (selected clip)");
+            std::snprintf(tlbl, sizeof(tlbl), "Train NN (selected)");
         }
-        ui.place({box.x, box.y, 205.f, 30.f});
+        ui.place({box.x, box.y, 165.f, 30.f});
         if (ui.button("btn_train_nn", tlbl).clicked) {
             std::vector<std::string> args = {"train-nn", "--steps", "20"};
             if (!checked.empty()) {
@@ -626,9 +669,13 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
             }
             startAction("train-nn", args);
         }
-        ui.place({box.x + 213.f, box.y, 170.f, 30.f});
+        ui.place({box.x + 171.f, box.y, 148.f, 30.f});
         if (ui.button("btn_infer_nn", "Infer FitNet -> 3D").clicked && sel != nullptr && !sel->arrays_path.empty()) {
             startAction("infer-nn", {"infer-nn", "--arrays", sel->arrays_path, "--out", preview_json_path_});
+        }
+        ui.place({box.x + 325.f, box.y, 165.f, 30.f});
+        if (ui.button("btn_cmp_st", "Compare: spacetime/1").clicked && sel != nullptr && !sel->arrays_path.empty()) {
+            startAction("export-preview", {"export-preview", "--arrays", sel->arrays_path, "--out", preview_json_path_});
         }
     } else if (selected_tab_ == 4) {
         ui.place({box.x, box.y, 195.f, 30.f});
@@ -863,11 +910,13 @@ void AvatarOneApp::draw(Ui& ui) {
     ropts.view_mode = view_mode_;
     ropts.show_capsules = show_capsules_;
     ropts.show_video_compare = show_video_compare_;
-    ropts.show_head_texture = (selected_tab_ == 2 && !head_view_3d_ && head_texture_id_.valid());
-    ropts.show_head_3d = (selected_tab_ == 2 && head_view_3d_ && head_summary_.loaded && !head_summary_.preview_points.empty());
+    const ithaca::view::ImageId active_head_img =
+        (head_view_mode_ == 0 && head_render_id_.valid()) ? head_render_id_ : head_texture_id_;
+    ropts.show_head_texture = (selected_tab_ == 2 && head_view_mode_ != 2 && active_head_img.valid());
+    ropts.show_head_3d = (selected_tab_ == 2 && head_view_mode_ == 2 && head_summary_.loaded && !head_summary_.preview_points.empty());
     ropts.overlay_image_id = overlay_image_id_;
     ropts.textured_image_id = textured_image_id_;
-    ropts.head_texture_id = head_texture_id_;
+    ropts.head_texture_id = active_head_img;
     drawAvatarPreview3D(
         ui,
         {right_col.x, right_col.y + pb_h + 4.f, right_col.w, right_col.h - pb_h - 6.f},

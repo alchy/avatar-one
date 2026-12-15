@@ -525,6 +525,7 @@ def _cmd_fit_head(args) -> int:
         HeadViewObservation,
         build_default_head_basis,
         fit_head_multiview,
+        render_head_preview_sheet,
         resolve_default_head_template,
         run_turnaround_head_fit_and_bake,
     )
@@ -584,6 +585,14 @@ def _cmd_fit_head(args) -> int:
             import cv2
             rgb_u8 = np.clip(bake_res.color_rgb * 255.0, 0.0, 255.0).astype(np.uint8)
             cv2.imwrite(str(out_dir / "head_texture.png"), cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2BGR))
+        render_path = render_head_preview_sheet(
+            fit_res.positions,
+            triangles,
+            uv,
+            bake_res.color_rgb if bake_res is not None else None,
+            out_dir / "head_render.png",
+            size=512,
+        )
         # Normalize top-level metrics for avatar-one-gui HeadFitSummary
         holdout_after = summary.get("holdout_after") or summary.get("fit_after") or {}
         step = max(1, len(fit_res.positions) // 220)
@@ -593,6 +602,7 @@ def _cmd_fit_head(args) -> int:
         summary["flips"] = int(summary.get("flipped_triangles", 0))
         summary["bake_coverage"] = float(summary.get("bake_coverage_pct") or 0.0) / 100.0
         summary["n_views"] = int(summary.get("views_selected", 0))
+        summary["render_image"] = str(render_path)
         summary["preview_points"] = np.round(fit_res.positions[::step], 4).tolist()
     else:
         # Syntetická multi-view demonstrace pro rychlé ověření v editoru bez nutnosti 4K videa
