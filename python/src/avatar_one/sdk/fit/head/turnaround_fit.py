@@ -336,3 +336,124 @@ def run_turnaround_head_fit_and_bake(
         "bake_frames_used": int(bake_res.frames_used) if bake_res is not None else 0,
     }
     return fit_res, bake_res, summary
+
+
+def load_head_template_obj(obj_path: str | pathlib.Path) -> tuple[np.ndarray, np.ndarray, dict[str, int], np.ndarray | None]:
+    """Load a template head OBJ mesh and derive canonical landmarks dynamically from geometry."""
+    verts: list[list[float]] = []
+    uvs: list[list[float]] = []
+    tris: list[list[int]] = []
+    tri_uvs: list[list[int]] = []
+    has_uv = True
+
+    with open(obj_path, "r", encoding="utf-8", errors="ignore") as f:
+        for raw in f:
+            if raw.startswith("v "):
+                parts = raw.split()
+                if len(parts) >= 4:
+                    verts.append([float(parts[1]), float(parts[2]), float(parts[3])])
+            elif raw.startswith("vt "):
+                parts = raw.split()
+                if len(parts) >= 3:
+                    uvs.append([float(parts[1]), float(parts[2])])
+            elif raw.startswith("f "):
+                parts = raw.split()[1:]
+                v_idx: list[int] = []
+                t_idx: list[int] = []
+                for tok in parts:
+                    comps = tok.split("/")
+                    vi = int(comps[0])
+                    v_idx.append(vi - 1 if vi > 0 else len(verts) + vi)
+                    if len(comps) >= 2 and comps[1]:
+                        ti = int(comps[1])
+                        t_idx.append(ti - 1 if ti > 0 else len(uvs) + ti)
+                    else:
+                        has_uv = False
+                for k in range(1, len(v_idx) - 1):
+                    tris.append([v_idx[0], v_idx[k], v_idx[k + 1]])
+                    if has_uv and len(t_idx) == len(v_idx):
+                        tri_uvs.append([t_idx[0], t_idx[k], t_idx[k + 1]])
+
+    pos = np.asarray(verts, dtype=np.float64)
+    if pos.size == 0 or not tris:
+        raise ValueError(f"Empty OBJ mesh: {obj_path}")
+
+    # Normalize units to meters (human head height ~0.22-0.35 m):
+    # > 80 -> millimeters (* 0.001), > 1.5 -> centimeters (* 0.01)
+    span_y = float(pos[:, 1].max() - pos[:, 1].min())
+    if span_y > 80.0:
+        pos = pos * 0.001
+    elif span_y > 1.5:
+        pos = pos * 0.01
+    # Center mesh around its bounding-box midpoint
+    center = 0.5 * (pos.min(axis=0) + pos.max(axis=0))
+    pos = pos - center[None, :]
+
+    tri_arr = np.asarray(tris, dtype=np.int32)
+    uv_arr: np.ndarray | None = None
+    if has_uv and uvs and len(tri_uvs) == len(tris):
+        uv_table = np.asarray(uvs, dtype=np.float64)
+        uv_arr = uv_table[np.asarray(tri_uvs, dtype=np.int32)]  # (M, 3, 2) per-corner UV
+
+    # Dynamically derive canonical facial landmarks from geometry (template-agnostic)
+    x, y, z = pos[:, 0], pos[:, 1], pos[:, 2]
+    rx = max(float(x.max() - x.min()), 1e-4)
+    ry = max(float(y.max() - y.min()), 1e-4)
+    rz = max(float(z.max() - z.min()), 1e-4)
+
+    v_nose = int(np.argmax(z - 1.2 * np.abs(x)))
+    v_top = int(np.argmax(y))
+    v_ear_l = int(np.argmax(x - 0.5 * np.abs(y)))
+    v_ear_r = int(np.argmin(x + 0.5 * np.abs(y)))
+    # Approximate inner eye corners above nose tip and slightly lateral
+    eye_y_target = float(y[v_nose]) + 0.14 * ry
+    eye_z_target = float(z[v_nose]) - 0.08 * rz
+    eye_x_off = 0.12 * rx
+    v_eye_l = int(np.argmin((x - eye_x_off) ** 2 + (y - eye_y_target) ** 2 + (z - eye_z_target) ** 2))
+    v_eye_r = int(np.argmin((x + eye_x_off) ** 2 + (y - eye_y_target) ** 2 + (z - eye_z_target) ** 2))
+
+    landmarks = {
+        "pronasale": v_nose,
+        "vertex": v_top,
+        "ear_l": v_ear_l,
+        "ear_r": v_ear_r,
+        "endocanthion_l": v_eye_l,
+        "endocanthion_r": v_eye_r,
+    }
+    return pos, tri_arr, landmarks, uv_arr
+
+
+def resolve_default_head_template(repo_root: pathlib.Path) -> pathlib.Path | None:
+    """Locate an existing head_template.npz or auto-build and cache it from a real OBJ head mesh."""
+    import json
+
+    cache_npz = repo_root / "data" / "derived" / "editor" / "head_template.npz"
+    if cache_npz.is_file():
+        return cache_npz
+
+    candidates_npz = [
+        repo_root / "data" / "models" / "head_template.npz",
+    ]
+    for p in candidates_npz:
+        if p.is_file():
+            return p
+
+    candidates_obj = [
+        pathlib.Path("/Users/j/AvatarBanks/011-model-intro_hlava/head.obj"),
+        pathlib.Path("/Users/j/AvatarBanks/112-video-test_hlava/head.obj"),
+        pathlib.Path("/Users/j/AvatarBanks/199-china/head.obj"),
+    ]
+    for obj_p in candidates_obj:
+        if obj_p.is_file():
+            pos, tris, lm, uv = load_head_template_obj(obj_p)
+            cache_npz.parent.mkdir(parents=True, exist_ok=True)
+            save_kw: dict = {
+                "positions": pos.astype(np.float32),
+                "triangles": tris.astype(np.int32),
+                "landmarks": np.array(json.dumps(lm)),
+            }
+            if uv is not None:
+                save_kw["uv"] = uv.astype(np.float32)
+            np.savez_compressed(str(cache_npz), **save_kw)
+            return cache_npz
+    return None
