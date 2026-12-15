@@ -24,7 +24,13 @@ struct Vec3 {
     float z = 0.0f;
 };
 
-Pt project3D(Vec3 p, float yaw_rad, float pitch_rad, float cx, float cy, float scale) {
+struct Proj3D {
+    Pt pt{};
+    float depth = 0.0f;
+    float persp = 1.0f;
+};
+
+Proj3D project3DEx(Vec3 p, float yaw_rad, float pitch_rad, float cx, float cy, float scale) {
     const float cyaw = std::cos(yaw_rad);
     const float syaw = std::sin(yaw_rad);
     const float x1 = p.x * cyaw + p.z * syaw;
@@ -36,7 +42,11 @@ Pt project3D(Vec3 p, float yaw_rad, float pitch_rad, float cx, float cy, float s
     const float z2 = p.y * sp + z1 * cp;
 
     const float persp = 3.2f / std::max(1.2f, 3.2f - z2);
-    return Pt{cx + x1 * scale * persp, cy - y2 * scale * persp};
+    return Proj3D{Pt{cx + x1 * scale * persp, cy - y2 * scale * persp}, z2, persp};
+}
+
+Pt project3D(Vec3 p, float yaw_rad, float pitch_rad, float cx, float cy, float scale) {
+    return project3DEx(p, yaw_rad, pitch_rad, cx, cy, scale).pt;
 }
 
 void drawFloorGrid(Canvas& c, float yaw_rad, float pitch_rad, float cx, float cy, float scale, float floor_y) {
@@ -134,23 +144,26 @@ void drawAvatarPreview3D(
     const FaceGestureState& state,
     const PreviewClip* clip,
     const PlaybackState* playback,
-    const HeadFitSummary* head_summary) {
+    const HeadFitSummary* head_summary,
+    const PreviewRenderOptions& opts) {
+    const float pad = 10.f;
+    const float body_h = box.h * 0.56f;
+    const Box body_box{box.x + pad, box.y + pad, box.w - 2.f * pad, body_h - pad};
+    const Box bottom_box{box.x + pad, box.y + body_h + 4.f, box.w - 2.f * pad, box.h - body_h - pad - 4.f};
+
+    const bool draw_head_tex = opts.show_head_texture && opts.head_texture_id.valid();
+    const bool draw_overlay_img = !draw_head_tex && opts.show_video_compare && opts.overlay_image_id.valid();
+
     Canvas& c = ui.canvas("avatar_preview_3d", box);
     c.rect(box, Ink::Panel, 6.f);
     c.frame(box, Ink::Line, 6.f, 1.f);
-
-    const float pad = 10.f;
-    const float body_h = box.h * 0.60f;
-    const Box body_box{box.x + pad, box.y + pad, box.w - 2.f * pad, body_h - pad};
-    const Box face_box{box.x + pad, box.y + body_h + 4.f, box.w - 2.f * pad, box.h - body_h - pad - 4.f};
-
     c.frame(body_box, Ink::LineSoft, 4.f, 1.f);
-    c.frame(face_box, Ink::LineSoft, 4.f, 1.f);
+    c.frame(bottom_box, Ink::LineSoft, 4.f, 1.f);
 
     const float cam_yaw = state.cam_yaw_deg * 3.14159265f / 180.0f;
     const float cam_pitch = state.cam_pitch_deg * 3.14159265f / 180.0f;
     const float bcx = body_box.x + body_box.w * 0.5f;
-    const float bcy = body_box.y + body_box.h * 0.56f;
+    const float bcy = body_box.y + body_box.h * 0.54f;
     const float bscale = std::min(body_box.w, body_box.h) * 0.44f;
 
     float face_jaw = state.jaw_open;
@@ -161,11 +174,13 @@ void drawAvatarPreview3D(
     float face_gpitch = state.gaze_pitch;
 
     const bool has_real_clip = (clip != nullptr && !clip->empty());
+    const PreviewFrame* active_pf = nullptr;
     if (has_real_clip) {
         const int fidx = playback != nullptr
             ? std::clamp(playback->frame_index, 0, clip->frameCount() - 1)
             : 0;
         const PreviewFrame& pf = clip->frames[static_cast<size_t>(fidx)];
+        active_pf = &pf;
 
         // Center horizontally on root (joint 0) and compute vertical bounds so character always fits cleanly
         Vec3 root{0.f, 0.f, 0.f};
@@ -185,11 +200,42 @@ void drawAvatarPreview3D(
 
         // Ground shadow disc under root
         const Pt shadow_pt = project3D({0.f, floor_rel_y, 0.f}, cam_yaw, cam_pitch, bcx, bcy, bscale);
-        c.disc(shadow_pt, 10.0f, Ink::Trough);
+        c.disc(shadow_pt, 12.0f, Ink::Trough);
 
         auto toLocal = [&](const std::array<float, 3>& pt) -> Vec3 {
             return {pt[0] - root.x, pt[1] - mid_y, pt[2] - root.z};
         };
+
+        // Volumetric 3D body capsules (depth-sorted back-to-front)
+        if (opts.show_capsules && !pf.capsules.empty()) {
+            struct DrawCap {
+                Proj3D a;
+                Proj3D b;
+                float r_px;
+                float z_mid;
+            };
+            std::vector<DrawCap> dcaps;
+            dcaps.reserve(pf.capsules.size());
+            for (const auto& cap : pf.capsules) {
+                const Proj3D pa = project3DEx(toLocal({cap.ax, cap.ay, cap.az}), cam_yaw, cam_pitch, bcx, bcy, bscale);
+                const Proj3D pb = project3DEx(toLocal({cap.bx, cap.by, cap.bz}), cam_yaw, cam_pitch, bcx, bcy, bscale);
+                const float r_px = std::max(2.5f, cap.r * bscale * 0.5f * (pa.persp + pb.persp));
+                dcaps.push_back(DrawCap{pa, pb, r_px, 0.5f * (pa.depth + pb.depth)});
+            }
+            std::sort(dcaps.begin(), dcaps.end(), [](const DrawCap& x, const DrawCap& y) {
+                return x.z_mid < y.z_mid;
+            });
+            for (const auto& dc : dcaps) {
+                // Soft outer silhouette border
+                c.line(dc.a.pt, dc.b.pt, Ink::Cerulean, dc.r_px * 2.0f + 2.0f);
+                c.disc(dc.a.pt, dc.r_px + 1.0f, Ink::Cerulean);
+                c.disc(dc.b.pt, dc.r_px + 1.0f, Ink::Cerulean);
+                // Inner volumetric body fill
+                c.line(dc.a.pt, dc.b.pt, Ink::Fill, dc.r_px * 2.0f);
+                c.disc(dc.a.pt, dc.r_px, Ink::Fill);
+                c.disc(dc.b.pt, dc.r_px, Ink::Fill);
+            }
+        }
 
         std::vector<Pt> proj;
         proj.reserve(pf.joints.size());
@@ -198,13 +244,14 @@ void drawAvatarPreview3D(
         }
 
         // Draw skeleton edges
+        const float edge_w = (opts.show_capsules && !pf.capsules.empty()) ? 1.5f : 2.2f;
         for (const auto& ed : clip->edges) {
             if (ed.first >= 0 && ed.second >= 0 &&
                 ed.first < static_cast<int>(proj.size()) &&
                 ed.second < static_cast<int>(proj.size())) {
                 c.line(proj[static_cast<size_t>(ed.first)],
                        proj[static_cast<size_t>(ed.second)],
-                       Ink::Aqua, 2.2f);
+                       Ink::Aqua, edge_w);
             }
         }
 
@@ -215,7 +262,7 @@ void drawAvatarPreview3D(
                 c.circle(proj[i], bscale * 0.11f, Ink::Text, 1.8f);
                 c.disc(proj[i], 3.2f, Ink::Apricot);
             } else {
-                c.disc(proj[i], 2.8f, Ink::Cerulean);
+                c.disc(proj[i], 2.5f, Ink::Text);
             }
         }
 
@@ -286,7 +333,21 @@ void drawAvatarPreview3D(
         c.line(head_pt, P(nose), Ink::Apricot, 2.0f);
     }
 
-    drawFaceRig(c, face_box, face_jaw, face_smile, face_brow, face_blink, face_gyaw, face_gpitch, head_summary);
+    if (draw_head_tex) {
+        ui.image(opts.head_texture_id, bottom_box.inset(4.f), ithaca::view::ImageFit::Contain);
+    } else if (draw_overlay_img) {
+        ui.image(opts.overlay_image_id, bottom_box.inset(4.f), ithaca::view::ImageFit::Contain);
+    } else if (opts.show_video_compare && active_pf != nullptr && !active_pf->outline_2d.empty()) {
+        // Pure vector 2D body outline fallback when overlay image is absent
+        std::vector<Pt> pts;
+        pts.reserve(active_pf->outline_2d.size());
+        for (const auto& uv : active_pf->outline_2d) {
+            pts.push_back({bottom_box.x + uv[0] * bottom_box.w, bottom_box.y + uv[1] * bottom_box.h});
+        }
+        c.polyline(pts.data(), static_cast<int>(pts.size()), Ink::Aqua, 2.0f, true);
+    } else {
+        drawFaceRig(c, bottom_box, face_jaw, face_smile, face_brow, face_blink, face_gyaw, face_gpitch, head_summary);
+    }
 }
 
 }  // namespace avatar_one::ui

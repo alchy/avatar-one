@@ -191,6 +191,39 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
                     }
                 }
 
+                if (fr.contains("capsules") && fr["capsules"].is_array()) {
+                    pf.capsules.reserve(fr["capsules"].size());
+                    for (const auto& cap : fr["capsules"]) {
+                        if (cap.is_array() && cap.size() >= 7 &&
+                            cap[0].is_number() && cap[1].is_number() && cap[2].is_number() &&
+                            cap[3].is_number() && cap[4].is_number() && cap[5].is_number() &&
+                            cap[6].is_number()) {
+                            Capsule3D c3;
+                            c3.ax = static_cast<float>(cap[0].get<double>());
+                            c3.ay = static_cast<float>(cap[1].get<double>());
+                            c3.az = static_cast<float>(cap[2].get<double>());
+                            c3.bx = static_cast<float>(cap[3].get<double>());
+                            c3.by = static_cast<float>(cap[4].get<double>());
+                            c3.bz = static_cast<float>(cap[5].get<double>());
+                            c3.r = static_cast<float>(cap[6].get<double>());
+                            pf.capsules.push_back(c3);
+                        }
+                    }
+                }
+
+                pf.overlay_image = getStr(fr, "overlay_image");
+                if (fr.contains("outline_2d") && fr["outline_2d"].is_array()) {
+                    pf.outline_2d.reserve(fr["outline_2d"].size());
+                    for (const auto& pt : fr["outline_2d"]) {
+                        if (pt.is_array() && pt.size() >= 2 && pt[0].is_number() && pt[1].is_number()) {
+                            pf.outline_2d.push_back({
+                                static_cast<float>(pt[0].get<double>()),
+                                static_cast<float>(pt[1].get<double>()),
+                            });
+                        }
+                    }
+                }
+
                 if (fr.contains("face") && fr["face"].is_object()) {
                     const auto& fc = fr["face"];
                     pf.face.has_face_channels = true;

@@ -28,6 +28,8 @@ private:
     void startAction(const std::string& tag, const std::vector<std::string>& args);
     void onJobFinished();
     void reloadOutputsFromDisk();
+    void syncOverlayImage();
+    void releaseImages();
     void drawClipSelector(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
     void drawTabControls(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
     void drawGestureController(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
@@ -52,6 +54,14 @@ private:
     std::string preview_json_path_ = "data/derived/editor/preview_frames.json";
     std::string gestures_json_path_ = "data/derived/editor/gestures.json";
     std::string head_summary_path_ = "data/derived/editor/head_fit_summary.json";
+    std::string head_texture_path_ = "data/derived/editor/head_texture.png";
+
+    bool show_capsules_ = true;
+    bool show_video_compare_ = true;
+    std::string loaded_overlay_path_;
+    ithaca::view::ImageId overlay_image_id_{};
+    std::string loaded_head_tex_path_;
+    ithaca::view::ImageId head_texture_id_{};
 };
 
 }  // namespace avatar_one::ui

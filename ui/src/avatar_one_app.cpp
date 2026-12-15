@@ -33,11 +33,62 @@ AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig co
     preview_json_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/preview_frames.json");
     gestures_json_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/gestures.json");
     head_summary_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/head_fit_summary.json");
+    head_texture_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/head_texture.png");
     reloadOutputsFromDisk();
 }
 
 AvatarOneApp::~AvatarOneApp() {
     runner_.cancel();
+}
+
+void AvatarOneApp::releaseImages() {
+    if (overlay_image_id_.valid()) {
+        services_.images().release(overlay_image_id_);
+        overlay_image_id_ = {};
+        loaded_overlay_path_.clear();
+    }
+    if (head_texture_id_.valid()) {
+        services_.images().release(head_texture_id_);
+        head_texture_id_ = {};
+        loaded_head_tex_path_.clear();
+    }
+}
+
+void AvatarOneApp::syncOverlayImage() {
+    std::string want_overlay;
+    if (show_video_compare_ && !preview_clip_.empty()) {
+        const int idx = std::clamp(playback_.frame_index, 0, preview_clip_.frameCount() - 1);
+        const std::string& raw = preview_clip_.frames[static_cast<size_t>(idx)].overlay_image;
+        if (!raw.empty()) {
+            const std::filesystem::path p(raw);
+            want_overlay = p.is_absolute() ? raw : resolveOutPath(config_.repo_root, raw);
+        }
+    }
+    if (want_overlay != loaded_overlay_path_) {
+        if (overlay_image_id_.valid()) {
+            services_.images().release(overlay_image_id_);
+            overlay_image_id_ = {};
+        }
+        loaded_overlay_path_ = want_overlay;
+        if (!want_overlay.empty() && std::filesystem::exists(want_overlay)) {
+            auto res = services_.images().load(want_overlay);
+            if (res.ok()) {
+                overlay_image_id_ = res.value();
+            }
+        }
+    }
+
+    if (selected_tab_ == 3 && std::filesystem::exists(head_texture_path_) && loaded_head_tex_path_ != head_texture_path_) {
+        if (head_texture_id_.valid()) {
+            services_.images().release(head_texture_id_);
+            head_texture_id_ = {};
+        }
+        loaded_head_tex_path_ = head_texture_path_;
+        auto res = services_.images().load(head_texture_path_);
+        if (res.ok()) {
+            head_texture_id_ = res.value();
+        }
+    }
 }
 
 void AvatarOneApp::startAction(const std::string& tag, const std::vector<std::string>& args) {
@@ -126,6 +177,7 @@ void AvatarOneApp::onFrameBegin(const FrameInfo& frame) {
 
 void AvatarOneApp::onShutdown() {
     runner_.cancel();
+    releaseImages();
 }
 
 void AvatarOneApp::drawClipSelector(Ui& ui, Box box, bool busy) {
@@ -353,29 +405,27 @@ void AvatarOneApp::drawPlaybackBar(Ui& ui, Box box) {
     ui.sliderFloat("sl_cam_pitch", "Pitch", controls_.cam_pitch_deg, SliderSpec{-45.f, 45.f, -6.f, "%.0f deg"});
     y += 26.f;
 
-    // Transport buttons
-    ui.place({box.x, y, 78.f, 24.f});
+    // Transport + view mode buttons
+    ui.place({box.x, y, 66.f, 24.f});
     if (ui.button("btn_play_pause", playback_.playing ? "Pause" : "Play").clicked) {
         playback_.playing = !playback_.playing;
     }
-    ui.place({box.x + 84.f, y, 86.f, 24.f});
-    if (ui.button("btn_loop", playback_.loop ? "Loop: ON" : "Loop: OFF").clicked) {
+    ui.place({box.x + 70.f, y, 68.f, 24.f});
+    if (ui.button("btn_loop", playback_.loop ? "Loop" : "Once").clicked) {
         playback_.loop = !playback_.loop;
     }
-    ui.place({box.x + 176.f, y, 78.f, 24.f});
-    if (ui.button("btn_full_rng", "Full Clip").clicked && !preview_clip_.empty()) {
+    ui.place({box.x + 142.f, y, 76.f, 24.f});
+    if (ui.button("btn_body_mode", show_capsules_ ? "3D Body" : "Wire").clicked) {
+        show_capsules_ = !show_capsules_;
+    }
+    ui.place({box.x + 222.f, y, 86.f, 24.f});
+    if (ui.button("btn_vid_cmp", show_video_compare_ ? "Video: ON" : "Face Rig").clicked) {
+        show_video_compare_ = !show_video_compare_;
+    }
+    ui.place({box.x + 312.f, y, 62.f, 24.f});
+    if (ui.button("btn_full_rng", "Full").clicked && !preview_clip_.empty()) {
         playback_.resetForClip(preview_clip_);
     }
-
-    char fbuf[96];
-    if (!preview_clip_.empty()) {
-        std::snprintf(fbuf, sizeof(fbuf), "%d/%d (%.1f fps)",
-                      playback_.frame_index, preview_clip_.frameCount() - 1, preview_clip_.fps);
-    } else {
-        std::snprintf(fbuf, sizeof(fbuf), "procedural (no clip)");
-    }
-    ui.place({box.x + 260.f, y + 3.f, std::max(80.f, box.w - 260.f), 20.f});
-    ui.hint(fbuf);
     y += 28.f;
 
     // Timeline scrub slider
@@ -502,16 +552,24 @@ void AvatarOneApp::draw(Ui& ui) {
         y += 17.f;
     }
 
-    // Right column: playback bar + real 3D player
+    // Right column: playback bar + real 3D player + Video Compare / 4K Head Texture
+    syncOverlayImage();
     const float pb_h = 84.f;
     drawPlaybackBar(ui, {right_col.x, right_col.y + 2.f, right_col.w, pb_h});
+    PreviewRenderOptions ropts;
+    ropts.show_capsules = show_capsules_;
+    ropts.show_video_compare = show_video_compare_;
+    ropts.show_head_texture = (selected_tab_ == 3 && head_texture_id_.valid());
+    ropts.overlay_image_id = overlay_image_id_;
+    ropts.head_texture_id = head_texture_id_;
     drawAvatarPreview3D(
         ui,
         {right_col.x, right_col.y + pb_h + 4.f, right_col.w, right_col.h - pb_h - 6.f},
         controls_,
         preview_clip_.empty() ? nullptr : &preview_clip_,
         &playback_,
-        head_summary_.loaded ? &head_summary_ : nullptr);
+        head_summary_.loaded ? &head_summary_ : nullptr,
+        ropts);
 
     // Status bar
     const Box sb = layout.row(3);

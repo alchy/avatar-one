@@ -1,5 +1,5 @@
 // @component avatar-one-ui-app
-// @purpose   Real 3D skeleton + head/face player over ithaca::view::Canvas (no raw OpenGL/ImGui).
+// @purpose   Real 3D volumetric capsule body + skeleton + video outline compare + head/face player over ithaca::view.
 // @depends   avatar-one-ui-core, view
 #pragma once
 
@@ -10,12 +10,21 @@
 
 namespace avatar_one::ui {
 
+struct PreviewRenderOptions {
+    bool show_capsules = true;
+    bool show_video_compare = true;
+    bool show_head_texture = false;
+    ithaca::view::ImageId overlay_image_id{};
+    ithaca::view::ImageId head_texture_id{};
+};
+
 void drawAvatarPreview3D(
     ithaca::view::Ui& ui,
     ithaca::view::Box box,
     const FaceGestureState& state,
     const PreviewClip* clip = nullptr,
     const PlaybackState* playback = nullptr,
-    const HeadFitSummary* head_summary = nullptr);
+    const HeadFitSummary* head_summary = nullptr,
+    const PreviewRenderOptions& opts = {});
 
 }  // namespace avatar_one::ui
