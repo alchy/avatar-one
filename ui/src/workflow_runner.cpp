@@ -82,8 +82,20 @@ ithaca::process::ProcessSpec buildWorkflowSpec(
     const std::string repo = config.repo_root.empty() ? defaultRepoRoot() : config.repo_root;
     const std::filesystem::path py_src = std::filesystem::path(repo) / "python" / "src";
 
+    std::string py_exe = config.python_exe;
+    if (py_exe.empty()) {
+        if (const char* env_py = std::getenv("AVATAR_ONE_PYTHON"); env_py != nullptr && env_py[0] != '\0') {
+            py_exe = env_py;
+        } else if (const auto venv_py = std::filesystem::path(repo) / ".venv" / "bin" / "python";
+                   std::filesystem::exists(venv_py)) {
+            py_exe = venv_py.string();
+        } else {
+            py_exe = "python3";
+        }
+    }
+
     ithaca::process::ProcessSpec spec;
-    spec.args.push_back(config.python_exe.empty() ? "python3" : config.python_exe);
+    spec.args.push_back(py_exe);
     spec.args.push_back("-m");
     spec.args.push_back("avatar_one.sdk.workflow");
     for (const auto& a : workflow_args) spec.args.push_back(a);

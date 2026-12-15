@@ -16,7 +16,7 @@
 namespace avatar_one::ui {
 
 struct WorkflowConfig {
-    std::string python_exe = "python3";
+    std::string python_exe;  // empty -> AVATAR_ONE_PYTHON -> <repo>/.venv/bin/python -> python3
     std::string repo_root;
 };
 

@@ -55,11 +55,7 @@ TEST_CASE("parseAvatarIntentLine parses ithaca-avatar-intent/1 NDJSON from avata
 
 TEST_CASE("WorkflowRunner invokes python -m avatar_one.sdk.workflow --version") {
     WorkflowConfig cfg;
-    if (const char* py = std::getenv("AVATAR_ONE_PYTHON"); py != nullptr && py[0] != '\0') {
-        cfg.python_exe = py;
-    } else {
-        cfg.python_exe = "python3";
-    }
+    // Empty python_exe lets WorkflowRunner auto-detect AVATAR_ONE_PYTHON -> <repo>/.venv/bin/python -> python3
 #ifdef AVATAR_ONE_REPO_ROOT
     cfg.repo_root = AVATAR_ONE_REPO_ROOT;
 #endif
@@ -73,11 +69,7 @@ TEST_CASE("WorkflowRunner invokes python -m avatar_one.sdk.workflow --version") 
 
 TEST_CASE("WorkflowRunner invokes runtime-demo and streams ithaca-job-events/1 + AvatarIntent/1") {
     WorkflowConfig cfg;
-    if (const char* py = std::getenv("AVATAR_ONE_PYTHON"); py != nullptr && py[0] != '\0') {
-        cfg.python_exe = py;
-    } else {
-        cfg.python_exe = "python3";
-    }
+    // Empty python_exe lets WorkflowRunner auto-detect AVATAR_ONE_PYTHON -> <repo>/.venv/bin/python -> python3
 #ifdef AVATAR_ONE_REPO_ROOT
     cfg.repo_root = AVATAR_ONE_REPO_ROOT;
 #endif
