@@ -252,7 +252,9 @@ def _cmd_fit_motion(args) -> int:
         height=clip.height, solver="spacetime/1",
     )
     prev_path = REPO / "data" / "derived" / "editor" / "preview_frames.json"
-    export_clip_preview(tpl, fitted_clip, prev_path, label=npz_path.stem if npz_path else "spacetime_demo")
+    export_clip_preview(tpl, fitted_clip, prev_path,
+                        label=npz_path.stem if npz_path else "spacetime_demo",
+                        arrays_npz=npz_path)
 
     emit_event(
         "fit.done", "ok", 1.0,
@@ -309,7 +311,8 @@ def _cmd_fit_body(args) -> int:
     from avatar_one.sdk.runtime.preview import export_clip_preview
     prev_path = REPO / "data" / "derived" / "editor" / "preview_frames.json"
     export_clip_preview(tpl, clip, prev_path, gestures=gestures["gestures"],
-                        label=npz_path.stem if npz_path else "body_demo")
+                        label=npz_path.stem if npz_path else "body_demo",
+                        arrays_npz=npz_path)
 
     emit_event(
         "body.done", "ok", 1.0,
@@ -629,10 +632,16 @@ def _cmd_export_preview(args) -> int:
     clip = _load_clip_from_arrays_npz(npz_path) if (npz_path and npz_path.is_file()) else _make_demo_clip(tpl, n_frames=24)
     gestures = extract_gestures_from_clip(tpl, clip)["gestures"]
     out_p = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "preview_frames.json")
-    export_clip_preview(tpl, clip, out_p, gestures=gestures, label=npz_path.stem if npz_path else "demo")
+    payload = export_clip_preview(
+        tpl, clip, out_p, gestures=gestures,
+        label=npz_path.stem if npz_path else "demo",
+        arrays_npz=npz_path,
+        video_path=args.video or None,
+    )
     emit_event("preview.done", "ok", 1.0,
-               f"vyexportován 3D náhled ({clip.T} snímků, {len(gestures)} gest) -> {out_p.name}",
-               {"preview_file": str(out_p), "frames": int(clip.T), "gesture_count": len(gestures)})
+               f"vyexportován 3D náhled ({clip.T} snímků, {len(gestures)} gest, overlay={'ano' if payload['has_video_overlay'] else 'ne'}) -> {out_p.name}",
+               {"preview_file": str(out_p), "frames": int(clip.T), "gesture_count": len(gestures),
+                "has_video_overlay": bool(payload["has_video_overlay"])})
     return 0
 
 
@@ -696,8 +705,9 @@ def main() -> None:
     p_sc.add_argument("--root", type=str, default="", help="Volitelná kořenová složka k prohledání")
     p_sc.add_argument("--out", type=str, default="", help="Volitelná cesta k uložení clips_index.json")
 
-    p_ep = sub.add_parser("export-preview", help="Vyexportuje 3D trajektorii 25 kloubů do preview_frames.json")
+    p_ep = sub.add_parser("export-preview", help="Vyexportuje 3D trajektorii 25 kloubů, kapslí těla a video overlay do preview_frames.json")
     p_ep.add_argument("--arrays", type=str, default="", help="Cesta k .arrays.npz")
+    p_ep.add_argument("--video", type=str, default="", help="Volitelná cesta k reálnému videu pro overlay s konturou")
     p_ep.add_argument("--program", type=str, default="", help="Volitelný scénář chování JSON")
     p_ep.add_argument("--out", type=str, default="", help="Výstupní JSON (výchozí preview_frames.json)")
 
