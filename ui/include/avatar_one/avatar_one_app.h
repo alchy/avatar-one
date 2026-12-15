@@ -11,6 +11,7 @@
 #include <ithaca/gui/app.h>
 #include <ithaca/view/app.h>
 
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,8 @@ private:
     void startAction(const std::string& tag, const std::vector<std::string>& args);
     void onJobFinished();
     void reloadOutputsFromDisk();
+    void checkDiskAutoReload();
+    void applyTabViewDefaults(int tab);
     void syncOverlayImage();
     void releaseImages();
     void pollControlApi();
@@ -52,6 +55,11 @@ private:
     int selected_tab_ = 0;  // 0=Import, 1=Body&Motion, 2=Head&Mimic, 3=TrainNN, 4=3DStudio
     double last_time_ = 0.0;
     double last_state_write_time_ = -1.0;
+    double last_mtime_check_time_ = -1.0;
+    std::filesystem::file_time_type preview_mtime_{};
+    bool has_preview_mtime_ = false;
+    std::filesystem::file_time_type head_summary_mtime_{};
+    bool has_head_summary_mtime_ = false;
     int ctl_commands_processed_ = 0;
     bool initial_scan_done_ = false;
     bool was_running_ = false;
@@ -65,6 +73,7 @@ private:
     ViewMode view_mode_ = ViewMode::VideoCompare;
     bool show_capsules_ = true;
     bool show_video_compare_ = true;
+    bool head_view_3d_ = false;
     std::string loaded_overlay_path_;
     ithaca::view::ImageId overlay_image_id_{};
     std::string loaded_textured_path_;

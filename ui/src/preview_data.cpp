@@ -207,8 +207,20 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
 
         PreviewClip parsed;
         parsed.source_name = getStr(j, "label", getStr(j, "source", getStr(j, "name", "clip")));
+        parsed.solver = getStr(j, "solver");
         parsed.fps = static_cast<float>(getNum(j, "fps", 30.0));
         if (parsed.fps <= 1e-3f) parsed.fps = 30.0f;
+        parsed.mean_iou_pct = static_cast<float>(getNum(j, "mean_iou_pct", getNum(j, "iou_pct", 0.0)));
+        parsed.mean_kp_err_px = static_cast<float>(getNum(j, "mean_kp_err_px", getNum(j, "kp_err_px", 0.0)));
+        if (j.contains("metrics") && j["metrics"].is_object()) {
+            const auto& mt = j["metrics"];
+            if (parsed.mean_iou_pct <= 0.0f) {
+                parsed.mean_iou_pct = static_cast<float>(getNum(mt, "iou_pct", getNum(mt, "mean_iou_pct", 0.0)));
+            }
+            if (parsed.mean_kp_err_px <= 0.0f) {
+                parsed.mean_kp_err_px = static_cast<float>(getNum(mt, "kp_err_px", getNum(mt, "mean_kp_err_px", 0.0)));
+            }
+        }
 
         const char* jn_key = j.contains("keypoint_names") ? "keypoint_names" : (j.contains("joint_names") ? "joint_names" : nullptr);
         if (jn_key != nullptr && j[jn_key].is_array()) {
@@ -364,6 +376,22 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
         }
 
         if (parsed.frames.empty()) return false;
+
+        // Compute horizontal trajectory midpoint for 1:1 non-treadmill video comparison
+        float min_rx = 1e9f, max_rx = -1e9f, min_rz = 1e9f, max_rz = -1e9f;
+        for (const auto& fr : parsed.frames) {
+            if (!fr.joints.empty()) {
+                min_rx = std::min(min_rx, fr.joints[0][0]);
+                max_rx = std::max(max_rx, fr.joints[0][0]);
+                min_rz = std::min(min_rz, fr.joints[0][2]);
+                max_rz = std::max(max_rz, fr.joints[0][2]);
+            }
+        }
+        if (min_rx <= max_rx) {
+            parsed.center_x = 0.5f * (min_rx + max_rx);
+            parsed.center_z = 0.5f * (min_rz + max_rz);
+        }
+
         *this = std::move(parsed);
         return true;
     } catch (...) {

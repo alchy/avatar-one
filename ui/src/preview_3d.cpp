@@ -91,12 +91,12 @@ void drawAvatarPreview3D(
     const PlaybackState* playback,
     const HeadFitSummary* head_summary,
     const PreviewRenderOptions& opts) {
-    (void)head_summary;
     const float pad = 8.f;
 
-    const bool draw_head_tex = opts.show_head_texture && opts.head_texture_id.valid();
-    const bool draw_textured_full = !draw_head_tex && (opts.view_mode == ViewMode::Textured) && opts.textured_image_id.valid();
-    const bool draw_overlay_img = !draw_head_tex && !draw_textured_full &&
+    const bool draw_head_3d = opts.show_head_3d && head_summary != nullptr && !head_summary->preview_points.empty();
+    const bool draw_head_tex = !draw_head_3d && opts.show_head_texture && opts.head_texture_id.valid();
+    const bool draw_textured_full = !draw_head_3d && !draw_head_tex && (opts.view_mode == ViewMode::Textured) && opts.textured_image_id.valid();
+    const bool draw_overlay_img = !draw_head_3d && !draw_head_tex && !draw_textured_full &&
         (opts.view_mode == ViewMode::VideoCompare || opts.view_mode == ViewMode::Outline) &&
         opts.overlay_image_id.valid();
     const bool draw_outline_only = (opts.view_mode == ViewMode::Outline);
@@ -104,6 +104,23 @@ void drawAvatarPreview3D(
     Canvas& c = ui.canvas("avatar_preview_3d", box);
     c.rect(box, Ink::Panel, 6.f);
     c.frame(box, Ink::Line, 6.f, 1.f);
+
+    // Interactive rotatable 3D head point cloud from head_fit_summary.json (Head & Mimic tab)
+    if (draw_head_3d) {
+        const Box hb = box.inset(pad);
+        c.frame(hb, Ink::LineSoft, 4.f, 1.f);
+        const float hyaw = state.cam_yaw_deg * 3.14159265f / 180.0f;
+        const float hpitch = state.cam_pitch_deg * 3.14159265f / 180.0f;
+        const float hcx = hb.x + hb.w * 0.5f;
+        const float hcy = hb.y + hb.h * 0.52f;
+        const float hscale = std::min(hb.w, hb.h) * 2.4f;
+        for (const auto& pt : head_summary->preview_points) {
+            const Proj3D p = project3DEx({pt[0], pt[1], pt[2]}, hyaw, hpitch, hcx, hcy, hscale);
+            const Ink ink = p.depth >= 0.0f ? Ink::Aqua : Ink::Cerulean;
+            c.disc(p.pt, p.depth >= 0.0f ? 2.6f : 1.7f, ink);
+        }
+        return;
+    }
 
     // Full-panel photorealistic head UV texture (Head & Mimic tab)
     if (draw_head_tex) {
@@ -171,19 +188,26 @@ void drawAvatarPreview3D(
         const float sz = (state.treadmill_mode && playback != nullptr) ? playback->treadmill_z : 0.0f;
         drawFloorGrid(c, cam_yaw, cam_pitch, bcx, bcy, bscale, floor_rel_y, sx, sz);
 
-        const Pt shadow_pt = project3D({0.f, floor_rel_y, 0.f}, cam_yaw, cam_pitch, bcx, bcy, bscale);
-        c.disc(shadow_pt, 12.0f, Ink::Trough);
+        // In treadmill mode, center horizontally on current root; in 1:1 Video Compare mode,
+        // center on clip midpoint so left-to-right walking matches the bottom video 1:1!
+        const float ref_x = state.treadmill_mode ? root.x : clip->center_x;
+        const float ref_z = state.treadmill_mode ? root.z : clip->center_z;
 
         auto toLocal = [&](const std::array<float, 3>& pt) -> Vec3 {
-            return {pt[0] - root.x, pt[1] - mid_y, pt[2] - root.z};
+            return {pt[0] - ref_x, pt[1] - mid_y, pt[2] - ref_z};
         };
+
+        // Ground shadow disc directly under current root projection
+        const Pt shadow_pt = project3D({root.x - ref_x, floor_rel_y, root.z - ref_z}, cam_yaw, cam_pitch, bcx, bcy, bscale);
+        c.disc(shadow_pt, 14.0f, Ink::Trough);
+        c.circle(shadow_pt, 14.0f, Ink::LineSoft, 1.0f);
 
         auto drawFootAnchor = [&](int foot_idx, float contact) {
             if (contact > 0.5f && foot_idx >= 0 && foot_idx < static_cast<int>(pf.joints.size())) {
                 const Vec3 fl = toLocal(pf.joints[static_cast<size_t>(foot_idx)]);
                 const Pt fp = project3D({fl.x, floor_rel_y, fl.z}, cam_yaw, cam_pitch, bcx, bcy, bscale);
-                c.circle(fp, 9.0f, Ink::Sage, 2.2f);
-                c.disc(fp, 3.5f, Ink::Sage);
+                c.circle(fp, 11.0f, Ink::Sage, 2.4f);
+                c.disc(fp, 4.2f, Ink::Sage);
             }
         };
         drawFootAnchor(clip->left_foot_index, pf.contact_feet[0]);
