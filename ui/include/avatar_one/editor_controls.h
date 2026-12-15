@@ -1,0 +1,44 @@
+// @component avatar-one-ui-core
+// @purpose   Interactive gesture & facial expression controller state + ithaca-behavior/1 JSON export.
+// @depends   io, core
+#pragma once
+
+#include <string>
+
+namespace avatar_one::ui {
+
+struct FaceGestureState {
+    // Facial expression sliders
+    float jaw_open = 0.0f;     // [0, 1]
+    float smile = 0.15f;       // [0, 1]
+    float brow_raise = 0.0f;   // [-1, 1]
+    float blink = 0.0f;        // [0, 1]
+    float gaze_yaw = 0.0f;     // [-0.6, 0.6] rad
+    float gaze_pitch = 0.0f;   // [-0.4, 0.4] rad
+
+    // Body/head gesture playback ("none" | "nod" | "shake" | "shrug" | "tilt" | "open_hands")
+    std::string active_gesture = "none";
+    float gesture_time_s = 0.0f;
+    float gesture_duration_s = 1.4f;
+
+    // Preview camera orbit
+    float cam_yaw_deg = 12.0f;
+    float cam_pitch_deg = -6.0f;
+
+    // Selected scenario & clip paths (relative to repo root or absolute)
+    std::string behavior_path = "examples/behaviors/studio_welcome.json";
+    std::string clip_path;
+
+    void triggerGesture(const std::string& name);
+    void resetExpression();
+    void tick(float dt_s);
+
+    // Current animated head angles [yaw_rad, pitch_rad, roll_rad] and shoulder lift [0..1].
+    void currentGesturePose(float& head_yaw_rad, float& head_pitch_rad, float& head_roll_rad,
+                            float& shoulder_lift, float& hand_open) const;
+
+    // Export current interactive pose & gesture as an ithaca-behavior/1 JSON string.
+    std::string toBehaviorJson(const std::string& spoken_text = "Ahoj z avatar-one editoru!") const;
+};
+
+}  // namespace avatar_one::ui

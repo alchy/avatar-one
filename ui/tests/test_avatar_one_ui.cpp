@@ -4,6 +4,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest.h>
 
+#include "avatar_one/editor_controls.h"
 #include "avatar_one/job_event.h"
 #include "avatar_one/workflow_runner.h"
 
@@ -85,4 +86,40 @@ TEST_CASE("WorkflowRunner invokes runtime-demo and streams ithaca-job-events/1 +
         }
     }
     CHECK(has_runtime_done);
+}
+
+TEST_CASE("FaceGestureState animates gestures, resets expression, and exports ithaca-behavior/1 JSON") {
+    FaceGestureState fg;
+    fg.jaw_open = 0.45f;
+    fg.smile = 0.7f;
+    fg.brow_raise = 0.25f;
+    fg.blink = 0.1f;
+    fg.gaze_yaw = 0.2f;
+    fg.gaze_pitch = -0.1f;
+
+    fg.triggerGesture("nod");
+    CHECK(fg.active_gesture == "nod");
+    fg.tick(0.35f);
+    float yaw = 0.0f, pitch = 0.0f, roll = 0.0f, shoulder = 0.0f, hand = 0.0f;
+    fg.currentGesturePose(yaw, pitch, roll, shoulder, hand);
+    CHECK(pitch != doctest::Approx(0.0f));
+
+    fg.triggerGesture("shrug");
+    fg.tick(0.4f);
+    fg.currentGesturePose(yaw, pitch, roll, shoulder, hand);
+    CHECK(shoulder > 0.05f);
+
+    const std::string json = fg.toBehaviorJson("Test pozdrav");
+    CHECK(json.find("\"ithaca-behavior/1\"") != std::string::npos);
+    CHECK(json.find("\"shrug\"") != std::string::npos);
+    CHECK(json.find("Test pozdrav") != std::string::npos);
+
+    for (int i = 0; i < 20; ++i) {
+        fg.tick(0.1f);
+    }
+    CHECK(fg.active_gesture == "none");
+
+    fg.resetExpression();
+    CHECK(fg.jaw_open == doctest::Approx(0.0f));
+    CHECK(fg.blink == doctest::Approx(0.0f));
 }
