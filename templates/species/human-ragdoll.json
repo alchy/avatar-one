@@ -1,0 +1,893 @@
+{
+ "id": "human-ragdoll",
+ "version": 1,
+ "id_namespace": "ta2",
+ "default_height": 1.7,
+ "description": "Rag-doll člověka pro ukotvení ve fotce (ADR 0010). Délky v násobcích výšky H podle antropometrických podílů (Winter, Biomechanics and Motor Control of Human Movement), ROM ve stupních podle běžných klinických tabulek (AAOS). Osy: +X vlevo, +Y nahoru, +Z dopředu. Hmotnosti segmentů jako podíl hmotnosti těla a poloha těžiště podél kapsle (Winter, tab. 4.1).",
+ "segments": [
+  {
+   "name": "pelvis",
+   "parent": null,
+   "offset": [
+    0,
+    0.53,
+    0
+   ],
+   "capsule": {
+    "a": [
+     -0.055,
+     0,
+     0
+    ],
+    "b": [
+     0.055,
+     0,
+     0
+    ],
+    "r": 0.065
+   },
+   "mass_frac": 0.142,
+   "com_frac": 0.5
+  },
+  {
+   "name": "spine_lower",
+   "parent": "pelvis",
+   "offset": [
+    0,
+    0.06,
+    -0.01
+   ],
+   "joint": {
+    "name": "lumbar",
+    "dofs": [
+     {
+      "name": "flexion",
+      "axis": [
+       1,
+       0,
+       0
+      ],
+      "range": [
+       -25,
+       50
+      ]
+     },
+     {
+      "name": "bend",
+      "axis": [
+       0,
+       0,
+       -1
+      ],
+      "range": [
+       -20,
+       20
+      ]
+     },
+     {
+      "name": "twist",
+      "axis": [
+       0,
+       1,
+       0
+      ],
+      "range": [
+       -10,
+       10
+      ]
+     }
+    ]
+   },
+   "capsule": {
+    "a": [
+     0,
+     0,
+     0
+    ],
+    "b": [
+     0,
+     0.1,
+     0.005
+    ],
+    "r": 0.07
+   },
+   "mass_frac": 0.139,
+   "com_frac": 0.5,
+   "capsule_collides": false,
+   "capsules_extra": [
+    {
+     "a": [
+      -0.022,
+      0.05,
+      0.0
+     ],
+     "b": [
+      0.022,
+      0.05,
+      0.0
+     ],
+     "r": 0.054
+    }
+   ]
+  },
+  {
+   "name": "spine_upper",
+   "parent": "spine_lower",
+   "offset": [
+    0,
+    0.1,
+    0.005
+   ],
+   "joint": {
+    "name": "thoracic",
+    "dofs": [
+     {
+      "name": "flexion",
+      "axis": [
+       1,
+       0,
+       0
+      ],
+      "range": [
+       -10,
+       30
+      ]
+     },
+     {
+      "name": "bend",
+      "axis": [
+       0,
+       0,
+       -1
+      ],
+      "range": [
+       -15,
+       15
+      ]
+     },
+     {
+      "name": "twist",
+      "axis": [
+       0,
+       1,
+       0
+      ],
+      "range": [
+       -30,
+       30
+      ]
+     }
+    ]
+   },
+   "capsule": {
+    "a": [
+     0,
+     0.02,
+     0
+    ],
+    "b": [
+     0,
+     0.11,
+     -0.005
+    ],
+    "r": 0.085
+   },
+   "mass_frac": 0.216,
+   "com_frac": 0.5,
+   "capsules_extra": [
+    {
+     "a": [
+      -0.028,
+      0.085,
+      -0.005
+     ],
+     "b": [
+      0.028,
+      0.085,
+      -0.005
+     ],
+     "r": 0.056
+    },
+    {
+     "a": [
+      -0.026,
+      0.035,
+      0.0
+     ],
+     "b": [
+      0.026,
+      0.035,
+      0.0
+     ],
+     "r": 0.058
+    }
+   ],
+   "capsule_collides": false
+  },
+  {
+   "name": "neck",
+   "parent": "spine_upper",
+   "offset": [
+    0,
+    0.13,
+    -0.01
+   ],
+   "joint": {
+    "name": "cervical",
+    "dofs": [
+     {
+      "name": "flexion",
+      "axis": [
+       1,
+       0,
+       0
+      ],
+      "range": [
+       -60,
+       50
+      ]
+     },
+     {
+      "name": "bend",
+      "axis": [
+       0,
+       0,
+       -1
+      ],
+      "range": [
+       -40,
+       40
+      ]
+     },
+     {
+      "name": "twist",
+      "axis": [
+       0,
+       1,
+       0
+      ],
+      "range": [
+       -70,
+       70
+      ]
+     }
+    ]
+   },
+   "capsule": {
+    "a": [
+     0,
+     0,
+     0
+    ],
+    "b": [
+     0,
+     0.06,
+     0.01
+    ],
+    "r": 0.03
+   },
+   "mass_frac": 0.012,
+   "com_frac": 0.5
+  },
+  {
+   "name": "head",
+   "parent": "neck",
+   "offset": [
+    0,
+    0.06,
+    0.01
+   ],
+   "joint": {
+    "name": "atlanto",
+    "dofs": [
+     {
+      "name": "nod",
+      "axis": [
+       1,
+       0,
+       0
+      ],
+      "range": [
+       -20,
+       20
+      ]
+     }
+    ]
+   },
+   "capsule": {
+    "a": [
+     0,
+     0.04,
+     0.01
+    ],
+    "b": [
+     0,
+     0.085,
+     0.005
+    ],
+    "r": 0.058
+   },
+   "mass_frac": 0.069,
+   "com_frac": 0.5
+  },
+  {
+   "name": "clavicle",
+   "side": "l",
+   "parent": "spine_upper",
+   "offset": [
+    0.015,
+    0.105,
+    0.03
+   ],
+   "joint": {
+    "name": "sternoclavicular",
+    "dofs": [
+     {
+      "name": "elevation",
+      "axis": [
+       0,
+       0,
+       1
+      ],
+      "range": [
+       -10,
+       40
+      ]
+     },
+     {
+      "name": "protraction",
+      "axis": [
+       0,
+       -1,
+       0
+      ],
+      "range": [
+       -20,
+       20
+      ]
+     }
+    ]
+   },
+   "capsule": {
+    "a": [
+     0,
+     0,
+     0
+    ],
+    "b": [
+     0.115,
+     0.023,
+     -0.03
+    ],
+    "r": 0.018
+   },
+   "mass_frac": 0.0,
+   "com_frac": 0.5,
+   "capsules_extra": [
+    {
+     "a": [
+      0.095,
+      0.0,
+      -0.085
+     ],
+     "b": [
+      0.045,
+      -0.065,
+      -0.095
+     ],
+     "r": 0.016
+    }
+   ]
+  },
+  {
+   "name": "upperarm",
+   "side": "l",
+   "parent": "clavicle",
+   "offset": [
+    0.115,
+    0.023,
+    -0.03
+   ],
+   "joint": {
+    "name": "shoulder",
+    "dofs": [
+     {
+      "name": "flexion",
+      "axis": [
+       -1,
+       0,
+       0
+      ],
+      "range": [
+       -60,
+       180
+      ]
+     },
+     {
+      "name": "abduction",
+      "axis": [
+       0,
+       0,
+       1
+      ],
+      "range": [
+       -30,
+       180
+      ]
+     },
+     {
+      "name": "int_rotation",
+      "axis": [
+       0,
+       -1,
+       0
+      ],
+      "range": [
+       -90,
+       70
+      ]
+     }
+    ]
+   },
+   "capsule": {
+    "a": [
+     0,
+     0,
+     0
+    ],
+    "b": [
+     0,
+     -0.186,
+     0
+    ],
+    "r": 0.03
+   },
+   "mass_frac": 0.028,
+   "com_frac": 0.436
+  },
+  {
+   "name": "forearm",
+   "side": "l",
+   "parent": "upperarm",
+   "offset": [
+    0,
+    -0.186,
+    0
+   ],
+   "joint": {
+    "name": "elbow",
+    "dofs": [
+     {
+      "name": "flexion",
+      "axis": [
+       -1,
+       0,
+       0
+      ],
+      "range": [
+       0,
+       150
+      ]
+     },
+     {
+      "name": "pronation",
+      "axis": [
+       0,
+       -1,
+       0
+      ],
+      "range": [
+       0,
+       155
+      ]
+     }
+    ]
+   },
+   "capsule": {
+    "a": [
+     0,
+     0,
+     0
+    ],
+    "b": [
+     0,
+     -0.146,
+     0
+    ],
+    "r": 0.024
+   },
+   "mass_frac": 0.016,
+   "com_frac": 0.43
+  },
+  {
+   "name": "hand",
+   "side": "l",
+   "parent": "forearm",
+   "offset": [
+    0,
+    -0.146,
+    0
+   ],
+   "joint": {
+    "name": "wrist",
+    "dofs": [
+     {
+      "name": "flexion",
+      "axis": [
+       -1,
+       0,
+       0
+      ],
+      "range": [
+       -70,
+       80
+      ]
+     },
+     {
+      "name": "radial_dev",
+      "axis": [
+       0,
+       0,
+       1
+      ],
+      "range": [
+       -30,
+       20
+      ]
+     }
+    ]
+   },
+   "capsule": {
+    "a": [
+     0,
+     -0.01,
+     0
+    ],
+    "b": [
+     0,
+     -0.095,
+     0
+    ],
+    "r": 0.02
+   },
+   "mass_frac": 0.006,
+   "com_frac": 0.506
+  },
+  {
+   "name": "thigh",
+   "side": "l",
+   "parent": "pelvis",
+   "offset": [
+    0.05,
+    0,
+    0
+   ],
+   "joint": {
+    "name": "hip",
+    "dofs": [
+     {
+      "name": "flexion",
+      "axis": [
+       -1,
+       0,
+       0
+      ],
+      "range": [
+       -20,
+       120
+      ]
+     },
+     {
+      "name": "abduction",
+      "axis": [
+       0,
+       0,
+       1
+      ],
+      "range": [
+       -30,
+       45
+      ]
+     },
+     {
+      "name": "int_rotation",
+      "axis": [
+       0,
+       -1,
+       0
+      ],
+      "range": [
+       -45,
+       45
+      ]
+     }
+    ]
+   },
+   "capsule": {
+    "a": [
+     0,
+     0,
+     0
+    ],
+    "b": [
+     0,
+     -0.245,
+     0
+    ],
+    "r": 0.045
+   },
+   "mass_frac": 0.1,
+   "com_frac": 0.433
+  },
+  {
+   "name": "shank",
+   "side": "l",
+   "parent": "thigh",
+   "offset": [
+    0,
+    -0.245,
+    0
+   ],
+   "joint": {
+    "name": "knee",
+    "dofs": [
+     {
+      "name": "flexion",
+      "axis": [
+       1,
+       0,
+       0
+      ],
+      "range": [
+       0,
+       140
+      ]
+     }
+    ]
+   },
+   "capsule": {
+    "a": [
+     0,
+     0,
+     0
+    ],
+    "b": [
+     0,
+     -0.246,
+     0
+    ],
+    "r": 0.033
+   },
+   "mass_frac": 0.0465,
+   "com_frac": 0.433
+  },
+  {
+   "name": "foot",
+   "side": "l",
+   "parent": "shank",
+   "offset": [
+    0,
+    -0.246,
+    0
+   ],
+   "joint": {
+    "name": "ankle",
+    "dofs": [
+     {
+      "name": "dorsiflexion",
+      "axis": [
+       -1,
+       0,
+       0
+      ],
+      "range": [
+       -50,
+       20
+      ]
+     },
+     {
+      "name": "inversion",
+      "axis": [
+       0,
+       0,
+       -1
+      ],
+      "range": [
+       -15,
+       35
+      ]
+     }
+    ]
+   },
+   "capsule": {
+    "a": [
+     0,
+     -0.025,
+     -0.03
+    ],
+    "b": [
+     0,
+     -0.025,
+     0.1
+    ],
+    "r": 0.022
+   },
+   "mass_frac": 0.0145,
+   "com_frac": 0.5
+  }
+ ],
+ "keypoints": {
+  "nose": {
+   "segment": "head",
+   "offset": [
+    0,
+    0.055,
+    0.058
+   ]
+  },
+  "eye": {
+   "segment": "head",
+   "side": "l",
+   "offset": [
+    0.018,
+    0.065,
+    0.05
+   ]
+  },
+  "ear": {
+   "segment": "head",
+   "side": "l",
+   "offset": [
+    0.042,
+    0.055,
+    0.0
+   ]
+  },
+  "head_top": {
+   "segment": "head",
+   "offset": [
+    0,
+    0.12,
+    0
+   ]
+  },
+  "neck": {
+   "segment": "neck",
+   "offset": [
+    0,
+    0,
+    0
+   ]
+  },
+  "shoulder": {
+   "segment": "upperarm",
+   "side": "l"
+  },
+  "elbow": {
+   "segment": "forearm",
+   "side": "l"
+  },
+  "wrist": {
+   "segment": "hand",
+   "side": "l"
+  },
+  "hand_tip": {
+   "segment": "hand",
+   "side": "l",
+   "offset": [
+    0,
+    -0.108,
+    0
+   ]
+  },
+  "hip": {
+   "segment": "thigh",
+   "side": "l"
+  },
+  "knee": {
+   "segment": "shank",
+   "side": "l"
+  },
+  "ankle": {
+   "segment": "foot",
+   "side": "l"
+  },
+  "heel": {
+   "segment": "foot",
+   "side": "l",
+   "offset": [
+    0,
+    -0.039,
+    -0.04
+   ]
+  },
+  "toe": {
+   "segment": "foot",
+   "side": "l",
+   "offset": [
+    0,
+    -0.039,
+    0.112
+   ]
+  }
+ },
+ "detector_maps": {
+  "halpe26": {
+   "nose": "nose",
+   "left_eye": "eye_l",
+   "right_eye": "eye_r",
+   "left_ear": "ear_l",
+   "right_ear": "ear_r",
+   "head": "head_top",
+   "neck": "neck",
+   "left_shoulder": "shoulder_l",
+   "left_elbow": "elbow_l",
+   "left_wrist": "wrist_l",
+   "left_hip": "hip_l",
+   "left_knee": "knee_l",
+   "left_ankle": "ankle_l",
+   "left_heel": "heel_l",
+   "right_shoulder": "shoulder_r",
+   "right_elbow": "elbow_r",
+   "right_wrist": "wrist_r",
+   "right_hip": "hip_r",
+   "right_knee": "knee_r",
+   "right_ankle": "ankle_r",
+   "right_heel": "heel_r",
+   "left_big_toe": "toe_l",
+   "right_big_toe": "toe_r"
+  },
+  "coco17": {
+   "nose": "nose",
+   "left_eye": "eye_l",
+   "right_eye": "eye_r",
+   "left_ear": "ear_l",
+   "right_ear": "ear_r",
+   "left_shoulder": "shoulder_l",
+   "left_elbow": "elbow_l",
+   "left_wrist": "wrist_l",
+   "left_hip": "hip_l",
+   "left_knee": "knee_l",
+   "left_ankle": "ankle_l",
+   "right_shoulder": "shoulder_r",
+   "right_elbow": "elbow_r",
+   "right_wrist": "wrist_r",
+   "right_hip": "hip_r",
+   "right_knee": "knee_r",
+   "right_ankle": "ankle_r"
+  }
+ },
+ "default_mass": 65.0,
+ "regions": {
+  "hand": {
+   "segment": "hand",
+   "side": "l",
+   "center": [
+    0,
+    -0.054,
+    0
+   ],
+   "radius": 0.08,
+   "detector": "rtmpose-hand21"
+  },
+  "foot": {
+   "segment": "foot",
+   "side": "l",
+   "center": [
+    0,
+    -0.035,
+    0.036
+   ],
+   "radius": 0.09
+  },
+  "head": {
+   "segment": "head",
+   "center": [
+    0,
+    0.065,
+    0.02
+   ],
+   "radius": 0.09
+  }
+ }
+}
