@@ -4,8 +4,20 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace avatar_one::ui {
+
+struct BehaviorCueDraft {
+    std::string gesture = "nod";
+    std::string spoken_text;
+    float duration_s = 1.4f;
+    float jaw_open = 0.0f;
+    float smile = 0.15f;
+    float brow_raise = 0.0f;
+    float blink = 0.0f;
+    float gaze_yaw = 0.0f;
+};
 
 struct FaceGestureState {
     // Facial expression sliders
@@ -28,10 +40,14 @@ struct FaceGestureState {
     // Selected scenario & clip paths (relative to repo root or absolute)
     std::string behavior_path = "examples/behaviors/studio_welcome.json";
     std::string clip_path;
+    std::vector<BehaviorCueDraft> cues;
 
     void triggerGesture(const std::string& name);
     void resetExpression();
     void tick(float dt_s);
+    void addCurrentCue(const std::string& spoken_text = "");
+    void removeLastCue();
+    void clearCues();
 
     // Current animated head angles [yaw_rad, pitch_rad, roll_rad] and shoulder lift [0..1].
     void currentGesturePose(float& head_yaw_rad, float& head_pitch_rad, float& head_roll_rad,
