@@ -60,7 +60,15 @@ def prepare_clip_inputs(
     shape_in = torch.zeros(1, len(FN.SHAPE_IN), dtype=torch.float32, device=device)
     im_in = torch.zeros(1, T, len(FN.IMG_CH), *FN.CROP, dtype=torch.float32, device=device) if is_cnn \
         else torch.zeros(1, T, FN.D_VEC_IMG, dtype=torch.float32, device=device)
-    return {"kp_in": kp_in, "im_in": im_in, "cam_in": cam_in, "shape_in": shape_in}
+    return {
+        "kp_in": kp_in, "im_in": im_in, "cam_in": cam_in, "shape_in": shape_in,
+        "kp2d": torch.tensor(kp_c, dtype=torch.float32, device=device),
+        "w2d": torch.tensor(w_c, dtype=torch.float32, device=device),
+        "f_t": torch.tensor(f_t, dtype=torch.float32, device=device),
+        "cx_t": torch.tensor(cx_t, dtype=torch.float32, device=device),
+        "cy_t": torch.tensor(cy_t, dtype=torch.float32, device=device),
+        "img_h": float(max(height, 1.0)),
+    }
 
 
 def train_step_teacher(
@@ -71,11 +79,12 @@ def train_step_teacher(
     kin: Kin,
     w_q: float = 1.0,
     w_contact: float = 0.2,
+    w_reproj: float = 6.0,
     w_collision: float = 2.0,
     w_footprint: float = 1.0,
     grad_clip: float = 1.0,
 ) -> dict[str, float]:
-    """Jeden trénovací krok destilace FitNet z kanonického `MotionClip/1` (`spacetime/1`) s physics losses."""
+    """Jeden trénovací krok destilace FitNet z `MotionClip/1` (`spacetime/1`) s 2D reprojekcí a physics losses."""
     model.train()
     dev = inputs["kp_in"].device
     out = model(inputs["kp_in"], inputs["im_in"], inputs["cam_in"], inputs["shape_in"])
@@ -84,7 +93,7 @@ def train_step_teacher(
     loss_dict = L.teacher_loss(out, q_fit, c_pts, kin=kin, w_q=w_q, w_contact=w_contact)
     tot = loss_dict["total"]
 
-    if w_collision > 0.0 or w_footprint > 0.0:
+    if w_reproj > 0.0 or w_collision > 0.0 or w_footprint > 0.0:
         q_all, _, _, _, conf = FN.unpack(out["hyp"])
         w_k = torch.softmax(conf[0], dim=-1)
         q_hat = (w_k.unsqueeze(-1) * q_all[0]).sum(dim=1)
@@ -94,6 +103,22 @@ def train_step_teacher(
         Ht = torch.full((T,), float(clip.height), dtype=torch.float32, device=dev)
         Rw, Pw, sf = kin.fk(rr_t, rp_t, q_hat, Ht)
         kp3 = kin.keypoints(Rw, Pw, sf, Ht)
+        if w_reproj > 0.0 and "kp2d" in inputs and "w2d" in inputs and "R_cw" in inputs and "t_cw" in inputs:
+            R_cw_t = inputs["R_cw"][:T]
+            t_cw_t = inputs["t_cw"][:T]
+            pc = torch.einsum("tij,tkj->tki", R_cw_t, kp3) + t_cw_t[:, None, :]
+            z_c = pc[..., 2].clamp(min=0.15)
+            fa = inputs["f_t"][:T, None]
+            ca = inputs["cx_t"][:T, None]
+            da = inputs["cy_t"][:T, None]
+            uv = torch.stack([fa * pc[..., 0] / z_c + ca, fa * pc[..., 1] / z_c + da], dim=-1)
+            w2 = inputs["w2d"][:T]
+            if float(w2.sum()) > 1.0:
+                d2 = (uv - inputs["kp2d"][:T]).norm(dim=-1) / float(inputs.get("img_h", 1080.0))
+                h2 = torch.where(d2 < 0.02, 0.5 * d2 * d2 / 0.02, d2 - 0.01)
+                l_rep = (w2 * h2).sum() / w2.sum().clamp(min=1.0)
+                loss_dict["reproj_2d"] = l_rep
+                tot = tot + float(w_reproj) * l_rep
         if w_collision > 0.0:
             l_coll = capsule_self_collision_torch(kp3, kin.kp_names, height=float(clip.height))
             loss_dict["collision"] = l_coll
@@ -137,7 +162,17 @@ def _load_clip_sample(item, kin: Kin, is_cnn: bool, device="cpu") -> tuple[dict[
         f_t = z["cam_fx"] if "cam_fx" in z.files else np.full(T, 1200.0, np.float32)
         cx_t = z["cam_cx"] if "cam_cx" in z.files else np.full(T, 960.0, np.float32)
         cy_t = z["cam_cy"] if "cam_cy" in z.files else np.full(T, 540.0, np.float32)
-        inp = prepare_clip_inputs(kp2d, sc, f_t, cx_t, cy_t, kin, is_cnn=is_cnn, device=device)
+        est_w = max(64.0, float(np.median(cx_t)) * 2.0)
+        est_h = max(64.0, float(np.median(cy_t)) * 2.0)
+        inp = prepare_clip_inputs(kp2d, sc, f_t, cx_t, cy_t, kin, width=est_w, height=est_h, is_cnn=is_cnn, device=device)
+        if {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= set(z.files):
+            from scipy.spatial.transform import Rotation as _Rot
+            R_hw = _Rot.from_rotvec(np.asarray(z["head_rot_world"], float)).as_matrix()
+            R_hc = _Rot.from_rotvec(np.asarray(z["head_rot_cam"], float)).as_matrix()
+            R_cw = np.einsum("tij,tkj->tik", R_hc, R_hw)
+            t_cw = np.asarray(z["head_pos_cam"], float) - np.einsum("tij,tj->ti", R_cw, np.asarray(z["head_pos_world"], float))
+            inp["R_cw"] = torch.tensor(R_cw, dtype=torch.float32, device=device)
+            inp["t_cw"] = torch.tensor(t_cw, dtype=torch.float32, device=device)
         return inp, mc
 
     if isinstance(item, dict):

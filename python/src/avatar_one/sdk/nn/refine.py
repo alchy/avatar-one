@@ -13,6 +13,7 @@ import math
 import numpy as np
 import torch
 
+from avatar_one.sdk.fit.physics_losses import capsule_self_collision_torch
 from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
 
 
@@ -264,10 +265,19 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
     w_y = torch.as_tensor(w_y_np, dtype=torch.float32, device=dev)
 
     w_t_eff = w_t.clone()
+    # Zvýšená váha koncových kloubů (zápěstí, lokty, kotníky, kolena, nos) pro přesné přichycení končetin k videu
+    limb_boost = {
+        "wrist_l": 1.7, "wrist_r": 1.7, "elbow_l": 1.45, "elbow_r": 1.45,
+        "ankle_l": 1.6, "ankle_r": 1.6, "knee_l": 1.45, "knee_r": 1.45,
+        "nose": 1.4, "shoulder_l": 1.3, "shoulder_r": 1.3,
+    }
+    for kname, mult in limb_boost.items():
+        if kname in ix:
+            w_t_eff[:, ix[kname]] = w_t_eff[:, ix[kname]] * float(mult)
     for fi_loc, fn_ in enumerate(("heel_l", "heel_r", "toe_l", "toe_r")):
-        w_t_eff[:, ix[fn_]] = w_t[:, ix[fn_]] * (1.0 - 0.85 * w_xz[:, fi_loc])
-    w_t_eff[:, ix["ankle_l"]] = w_t[:, ix["ankle_l"]] * (1.0 - 0.65 * torch.maximum(w_xz[:, 0], w_xz[:, 2]))
-    w_t_eff[:, ix["ankle_r"]] = w_t[:, ix["ankle_r"]] * (1.0 - 0.65 * torch.maximum(w_xz[:, 1], w_xz[:, 3]))
+        w_t_eff[:, ix[fn_]] = w_t_eff[:, ix[fn_]] * (1.0 - 0.65 * w_xz[:, fi_loc])
+    w_t_eff[:, ix["ankle_l"]] = w_t_eff[:, ix["ankle_l"]] * (1.0 - 0.35 * torch.maximum(w_xz[:, 0], w_xz[:, 2]))
+    w_t_eff[:, ix["ankle_r"]] = w_t_eff[:, ix["ankle_r"]] * (1.0 - 0.35 * torch.maximum(w_xz[:, 1], w_xz[:, 3]))
 
     ih_l, ih_r = ix["hip_l"], ix["hip_r"]
     is_l, is_r = ix["shoulder_l"], ix["shoulder_r"]
@@ -285,14 +295,14 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         return torch.atan2(cr, dt + 1e-8).abs() * fps
 
     opt = torch.optim.Adam([
-        {"params": [q], "lr": 0.02},
-        {"params": [d_rot], "lr": 0.01},
-        {"params": [pel], "lr": 0.01},
+        {"params": [q], "lr": 0.045},
+        {"params": [d_rot], "lr": 0.025},
+        {"params": [pel], "lr": 0.025},
     ])
 
     for st in range(steps):
-        scale = 0.02 + 0.98 * 0.5 * (1.0 + math.cos(math.pi * st / max(1, steps - 1)))
-        for pg, base_lr in zip(opt.param_groups, (0.02, 0.01, 0.01)):
+        scale = 0.03 + 0.97 * 0.5 * (1.0 + math.cos(math.pi * st / max(1, steps - 1)))
+        for pg, base_lr in zip(opt.param_groups, (0.045, 0.025, 0.025)):
             pg["lr"] = base_lr * scale
 
         R = Rt0 @ rotvec_to_R(d_rot)
@@ -302,45 +312,46 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         z_c = kp3[..., 2].clamp(min=0.1)
         uv = torch.stack([fa * kp3[..., 0] / z_c + ca, fa * kp3[..., 1] / z_c + da], -1)
         d2 = (uv - uv_t).norm(dim=-1) / hpx_t
-        h2 = torch.where(d2 < 0.02, 0.5 * d2 * d2 / 0.02, d2 - 0.01)
+        h2 = torch.where(d2 < 0.015, 0.5 * d2 * d2 / 0.015, d2 - 0.0075)
         L_2d = (w_t_eff * h2).sum() / w_t_eff.sum().clamp(min=1.0)
-        L_anc = 0.22 * (q - qt0).pow(2).mean() + 3.0 * d_rot.pow(2).mean() + 4.0 * (pel - pel_ls_t).pow(2).mean()
+        L_anc = 0.05 * (q - qt0).pow(2).mean() + 0.35 * d_rot.pow(2).mean() + 0.60 * (pel - pel_ls_t).pow(2).mean()
 
         F_cur = kp3[:, f_idx]
         exz = (F_cur[..., [0, 2]] - f_tgt[..., [0, 2]]).pow(2).sum(-1)
         ey = (F_cur[..., 1] - f_tgt[..., 1]).pow(2)
-        L_foot = 20.0 * (w_xz * exz).sum() / w_xz.sum().clamp(min=1.0) \
-            + 40.0 * (w_y * ey).sum() / w_y.sum().clamp(min=1.0)
+        L_foot = 16.0 * (w_xz * exz).sum() / w_xz.sum().clamp(min=1.0) \
+            + 30.0 * (w_y * ey).sum() / w_y.sum().clamp(min=1.0)
         if T > 1:
             w_xz_m = torch.minimum(w_xz[1:], w_xz[:-1])
             w_y_m = torch.minimum(w_y[1:], w_y[:-1])
             vxz = ((F_cur[1:, :, [0, 2]] - F_cur[:-1, :, [0, 2]]) * fps).pow(2).sum(-1)
             vy = ((F_cur[1:, :, 1] - F_cur[:-1, :, 1]) * fps).pow(2)
-            L_foot = L_foot + 6.0 * (w_xz_m * vxz).sum() / w_xz_m.sum().clamp(min=1.0) \
-                + 8.0 * (w_y_m * vy).sum() / w_y_m.sum().clamp(min=1.0)
+            L_foot = L_foot + 4.0 * (w_xz_m * vxz).sum() / w_xz_m.sum().clamp(min=1.0) \
+                + 6.0 * (w_y_m * vy).sum() / w_y_m.sum().clamp(min=1.0)
 
         R_rel = R[:-1].transpose(-1, -2) @ R[1:]
         tr = R_rel[:, 0, 0] + R_rel[:, 1, 1] + R_rel[:, 2, 2]
         ang_s = torch.acos(((tr - 1.0) * 0.5).clamp(-1.0 + 1e-6, 1.0 - 1e-6)) * fps
         L_rot = (torch.relu(ang_s - yaw_lim_rad_s).pow(2).mean()
                  + torch.relu(_yaw_rate_t(kp3, ih_r, ih_l) - yaw_lim_rad_s).pow(2).mean()
-                 + torch.relu(_yaw_rate_t(kp3, is_r, is_l) - yaw_lim_rad_s).pow(2).mean()) * 4.0
+                 + torch.relu(_yaw_rate_t(kp3, is_r, is_l) - yaw_lim_rad_s).pow(2).mean()) * 2.5
         if T > 2:
-            L_rot = L_rot + (R_rel[1:] - R_rel[:-1]).pow(2).mean() * 25.0
+            L_rot = L_rot + (R_rel[1:] - R_rel[:-1]).pow(2).mean() * 10.0
 
         L_sm = torch.tensor(0.0, device=dev)
         if T > 2:
             qa = q[2:] - 2.0 * q[1:-1] + q[:-2]
             pa = pel[2:] - 2.0 * pel[1:-1] + pel[:-2]
-            L_sm = 4.0 * qa.pow(2).mean() + 60.0 * pa.pow(2).mean()
+            L_sm = 1.2 * qa.pow(2).mean() + 18.0 * pa.pow(2).mean()
 
         L_side = torch.tensor(0.0, device=dev)
         if side_mask.any():
             wp = (uv[:, ih_l, 0] - uv[:, ih_r, 0]) + (uv[:, is_l, 0] - uv[:, is_r, 0])
             L_side = torch.relu(0.02 - side_sign[side_mask] * wp[side_mask] / hpx_t[side_mask, 0]).mean()
 
+        L_coll = capsule_self_collision_torch(kp3, kin.kp_names, height=float(H))
         L_rom = (torch.relu(kin.rom_lo - q) + torch.relu(q - kin.rom_hi)).pow(2).mean()
-        loss = 2.0 * L_2d + L_anc + L_foot + L_rot + L_sm + 1.5 * L_side + 5.0 * L_rom
+        loss = 22.0 * L_2d + L_anc + L_foot + L_rot + L_sm + 1.5 * L_side + 3.0 * L_coll + 6.0 * L_rom
         if not torch.isfinite(loss):
             break
         opt.zero_grad()
@@ -377,20 +388,25 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                 q_cur[:, leg_idx] = q_leg
                 pel_cur = pel_fix + dpel
                 Rw2, Pw2, sf2 = kin.fk(R_fix, pel_cur - (R_fix @ off0), q_cur, Hh, bt)
-                Fc = kin.keypoints(Rw2, Pw2, sf2, Hh)[:, f_idx]
+                kp3_2 = kin.keypoints(Rw2, Pw2, sf2, Hh)
+                Fc = kp3_2[:, f_idx]
+                z2 = kp3_2[..., 2].clamp(min=0.1)
+                uv2 = torch.stack([fa * kp3_2[..., 0] / z2 + ca, fa * kp3_2[..., 1] / z2 + da], -1)
+                d2_2 = (uv2 - uv_t).norm(dim=-1) / hpx_t
+                L_2d_2 = (w_t_eff * d2_2).sum() / w_t_eff.sum().clamp(min=1.0)
                 exz = (Fc[..., [0, 2]] - f_tgt2[..., [0, 2]]).pow(2).sum(-1)
                 ey = (Fc[..., 1] - f_tgt2[..., 1]).pow(2)
-                Lf = 20.0 * (w_xz2 * exz).sum() / w_xz2.sum().clamp(min=1.0) \
-                    + 45.0 * (w_y2 * ey).sum() / w_y2.sum().clamp(min=1.0)
+                Lf = 16.0 * (w_xz2 * exz).sum() / w_xz2.sum().clamp(min=1.0) \
+                    + 35.0 * (w_y2 * ey).sum() / w_y2.sum().clamp(min=1.0)
                 if T > 1:
                     vxz = ((Fc[1:, :, [0, 2]] - Fc[:-1, :, [0, 2]]) * fps).pow(2).sum(-1)
                     vy = ((Fc[1:, :, 1] - Fc[:-1, :, 1]) * fps).pow(2)
-                    Lf = Lf + 10.0 * (w_xz2_m * vxz).sum() / w_xz2_m.sum().clamp(min=1.0) \
-                        + 12.0 * (w_y2_m * vy).sum() / w_y2_m.sum().clamp(min=1.0)
+                    Lf = Lf + 8.0 * (w_xz2_m * vxz).sum() / w_xz2_m.sum().clamp(min=1.0) \
+                        + 10.0 * (w_y2_m * vy).sum() / w_y2_m.sum().clamp(min=1.0)
                 L_keep = 0.05 * (q_leg - q_fix[:, leg_idx]).pow(2).mean() + 0.2 * dpel.pow(2).mean()
                 L_rom2 = (torch.relu(kin.rom_lo[leg_idx] - q_leg) + torch.relu(q_leg - kin.rom_hi[leg_idx])).pow(2).mean() * 10.0
                 L_sm2 = (q_leg[2:] - 2.0 * q_leg[1:-1] + q_leg[:-2]).pow(2).mean() * 1.5 if T > 2 else 0.0
-                loss2 = Lf + L_keep + L_rom2 + L_sm2
+                loss2 = 12.0 * L_2d_2 + Lf + L_keep + L_rom2 + L_sm2
                 if not torch.isfinite(loss2):
                     break
                 opt2.zero_grad()

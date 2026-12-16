@@ -63,6 +63,30 @@ AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig co
     preview_mesh_bin_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/preview_mesh.bin");
     preview_mesh_json_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/preview_mesh.json");
 
+    {
+        std::error_code ec;
+        const auto cwd = std::filesystem::current_path(ec);
+        launch_dir_ = ec ? std::string(".") : cwd.string();
+        const auto rp = config_.repo_root.empty() ? cwd : std::filesystem::path(config_.repo_root);
+        repo_name_ = rp.filename().empty() ? rp.string() : rp.filename().string();
+        git_branch_ = "no-git";
+        std::ifstream hfs(rp / ".git" / "HEAD");
+        if (hfs) {
+            std::string line;
+            if (std::getline(hfs, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) {
+                    line.pop_back();
+                }
+                const std::string pfx = "ref: refs/heads/";
+                if (line.rfind(pfx, 0) == 0) {
+                    git_branch_ = line.substr(pfx.size());
+                } else if (line.size() >= 7) {
+                    git_branch_ = line.substr(0, 7);
+                }
+            }
+        }
+    }
+
     viewport_3d_ = std::make_unique<ithaca::view3d::Viewport>(services_);
     viewport_3d_->setBackground({0.10f, 0.12f, 0.16f, 1.0f});
     camera_3d_.target = {0.0f, 0.92f, 0.0f};
@@ -1291,12 +1315,15 @@ void AvatarOneApp::draw(Ui& ui) {
         {grid::px(38.f), grid::px(34.f), grid::fr(1.f), grid::px(22.f)},
         8.f);
 
-    // Header
+    // Header: Brand + Repo [Branch] + Launch CWD + Save Shot
     const Box hdr = layout.row(0);
     ui.place({hdr.x, hdr.y + 4.f, 192.f, 28.f});
     ui.brand("AVATAR ONE");
+    char hdr_info[320];
+    std::snprintf(hdr_info, sizeof(hdr_info), "%s [%s]  |  cwd: %s",
+                  repo_name_.c_str(), git_branch_.c_str(), launch_dir_.c_str());
     ui.place({hdr.x + 206.f, hdr.y + 7.f, std::max(120.f, hdr.w - 322.f), 22.f});
-    ui.textFont(Font::Title, "Unified 3D Motion, NN, Body, Head & Behavior Editor", Ink::Text);
+    ui.textFont(Font::Title, hdr_info, Ink::Text);
     ui.place({hdr.x + hdr.w - 108.f, hdr.y + 4.f, 108.f, 26.f});
     if (ui.button("btn_save_shot", "Save Shot").clicked) {
         const auto shot_path = resolveOutPath(config_.repo_root, "out/editor_shot.png");

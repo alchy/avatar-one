@@ -97,11 +97,11 @@ def predict_clip(
         )
         cp_model = torch.sigmoid(out["contact"][0]).cpu().numpy() if "contact" in out else np.full((T, 4), 0.5, np.float32)
 
-    if refine_steps > 0:
-        q_sel, R_sel, pel_sel = refine_segment(
-            q_sel, R_sel, pel_sel, bone, kp_c, w_c, f_t, cx_t, cy_t,
-            kin, fps=fps, contact_prob=cp_model if "contact" in out else None, steps=refine_steps, H=height_m,
-        )
+    # Vždy zarovnáme 3D kořen přes přesnou 3x3 IRLS soustavu (i pro refine_steps=0 / FitNet Fast!)
+    q_sel, R_sel, pel_sel = refine_segment(
+        q_sel, R_sel, pel_sel, bone, kp_c, w_c, f_t, cx_t, cy_t,
+        kin, fps=fps, contact_prob=cp_model if "contact" in out else None, steps=max(0, int(refine_steps)), H=height_m,
+    )
 
     # OpenCV kamera → buď přesně do world rámu přes (R_cw, t_cw), nebo SDK kamera (×(-1,-1,1)) → rám podlahy
     off0 = kin.offset[0].cpu().numpy() * height_m
@@ -242,8 +242,11 @@ def infer_on_arrays(
         t_cw_seq = t_hc - np.einsum("tij,tj->ti", R_cw_seq, t_hw)
 
     kin = Kin(template=template, device=device)
+    est_w = max(64.0, float(np.median(cx_t)) * 2.0)
+    est_h = max(64.0, float(np.median(cy_t)) * 2.0)
     mc = predict_clip(
         kp2d, sc, f_t, cx_t, cy_t, model, kin=kin, frames=fr, fps=fps,
+        width=est_w, height=est_h,
         viterbi_r=viterbi_r, refine_steps=refine_steps, R_cw=R_cw_seq, t_cw=t_cw_seq,
     )
     if resolved is not None:

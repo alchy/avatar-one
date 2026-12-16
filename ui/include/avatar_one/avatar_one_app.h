@@ -104,6 +104,9 @@ private:
     bool show_video_compare_ = true;
     int head_view_mode_ = 0;  // 0=3D Render, 1=4K UV, 2=3D Points
     int video_page_ = 0;      // pagination for 1. Videos tab
+    std::string launch_dir_;
+    std::string repo_name_;
+    std::string git_branch_;
     float prev_iou_pct_ = 0.0f;
     float prev_kp_err_px_ = 0.0f;
     bool has_prev_fit_metrics_ = false;
