@@ -447,3 +447,107 @@ def render_textured_dqs_sequence(
         cv2.imwrite(str(out_f), studio, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
         paths.append(str(out_f.resolve()))
     return paths
+
+
+def export_preview_mesh_bin(
+    rig_path: pathlib.Path | str,
+    clip: MotionClip,
+    out_bin: pathlib.Path | str,
+    texture_path: pathlib.Path | str | None = None,
+    bone: np.ndarray | None = None,
+    girth: np.ndarray | None = None,
+    M_view: np.ndarray | None = None,
+) -> dict:
+    """Vyexportuje 3D animovaný UV mesh v binárním formátu `ITHM` v1 pro přímý real-time OpenGL render v C++ editoru.
+
+    Binární rozložení (`<4sIIII`, little-endian):
+      - header (20 B): magic="ITHM", version=1, n_frames=T, n_verts=Nv, n_tris=Nt
+      - F: uint32[Nt, 3] (indexy UV-unikátních vrcholů 0..Nv-1, připraveno pro glDrawElements)
+      - UV: float32[Nv, 2] (u v [0,1], v v [0,1] s počátkem vlevo dole; v obrazu y = 1 - v)
+      - V: float32[T, Nv, 3] (pozice v +X doprava, +Y nahoru, +Z ke kameře, podlaha Y=0)
+      - N: float32[T, Nv, 3] (hladké jednotkové vrcholové normály pro 3-bodové osvětlení)
+    """
+    import json
+    import struct
+
+    torch.set_num_threads(4)
+    mesh, T_v, T_uv = _load_full_rig_and_uv(rig_path)
+    T = clip.T
+
+    q_t = torch.tensor(clip.q, dtype=torch.float32)
+    rp_t = torch.tensor(clip.root_pos, dtype=torch.float32)
+    rr_t = torch.tensor(Rotation.from_rotvec(clip.root_rot).as_matrix(), dtype=torch.float32)
+    H_t = torch.full((T,), float(clip.height), dtype=torch.float32)
+    b_t = torch.tensor(np.asarray(bone, np.float32))[None].expand(T, -1) if bone is not None else None
+    g_t = torch.tensor(np.asarray(girth, np.float32))[None].expand(T, -1) if girth is not None else None
+
+    with torch.no_grad():
+        V_all = mesh.vertices(rr_t, rp_t, q_t, H_t, bone=b_t, girth=g_t).cpu().numpy()
+
+    if M_view is None:
+        M_view = np.diag([-1.0, 1.0, -1.0])
+    V_v = np.einsum("ij,tvj->tvi", M_view, V_all).astype(np.float32)
+    center_xz = V_v[:, :, [0, 2]].mean(axis=(0, 1))
+    min_y = float(np.nanmin(V_v[:, :, 1]))
+    V_v[:, :, 0] -= center_xz[0]
+    V_v[:, :, 2] -= center_xz[1]
+    V_v[:, :, 1] -= min_y
+
+    # Hladké vrcholové normály na původní topologii (přes UV švy zůstává stínování 100 % plynulé)
+    N_orig = np.zeros_like(V_v, dtype=np.float32)
+    i0, i1, i2 = T_v[:, 0], T_v[:, 1], T_v[:, 2]
+    for t in range(T):
+        Vt = V_v[t]
+        fn = np.cross(Vt[i1] - Vt[i0], Vt[i2] - Vt[i0])
+        fn /= np.maximum(np.linalg.norm(fn, axis=-1, keepdims=True), 1e-8)
+        nt = np.zeros_like(Vt, dtype=np.float32)
+        np.add.at(nt, i0, fn)
+        np.add.at(nt, i1, fn)
+        np.add.at(nt, i2, fn)
+        nt /= np.maximum(np.linalg.norm(nt, axis=-1, keepdims=True), 1e-8)
+        N_orig[t] = nt
+
+    # Deduplikace (vertex_id, u_quant, v_quant) pro čisté OpenGL indexování bez trhání na UV švech
+    flat_v = T_v.reshape(-1).astype(np.int64)
+    flat_uv = T_uv.reshape(-1, 2).astype(np.float32)
+    u_q = np.round(flat_uv[:, 0] * 10000.0).astype(np.int64)
+    v_q = np.round(flat_uv[:, 1] * 10000.0).astype(np.int64)
+    keys = (flat_v << 32) | ((u_q & 0xFFFF) << 16) | (v_q & 0xFFFF)
+    _, first_idx, inv = np.unique(keys, return_index=True, return_inverse=True)
+
+    orig_v_map = flat_v[first_idx]
+    UV_gl = np.ascontiguousarray(flat_uv[first_idx], dtype=np.float32)
+    F_gl = np.ascontiguousarray(inv.reshape(-1, 3), dtype=np.uint32)
+    V_gl = np.ascontiguousarray(V_v[:, orig_v_map, :], dtype=np.float32)
+    N_gl = np.ascontiguousarray(N_orig[:, orig_v_map, :], dtype=np.float32)
+
+    Nv = int(UV_gl.shape[0])
+    Nt = int(F_gl.shape[0])
+
+    bin_p = pathlib.Path(out_bin)
+    bin_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_bin = bin_p.with_suffix(".bin.tmp")
+    with tmp_bin.open("wb") as f:
+        f.write(struct.pack("<4sIIII", b"ITHM", 1, int(T), Nv, Nt))
+        F_gl.tofile(f)
+        UV_gl.tofile(f)
+        V_gl.tofile(f)
+        N_gl.tofile(f)
+    tmp_bin.replace(bin_p)
+
+    meta = {
+        "format": "ithaca-mesh/1",
+        "mesh_bin": str(bin_p.resolve()),
+        "texture_file": str(pathlib.Path(texture_path).resolve()) if texture_path else "",
+        "n_frames": int(T),
+        "n_verts": Nv,
+        "n_tris": Nt,
+        "fps": float(clip.fps),
+        "uv_origin": "bottom_left",
+        "coord_frame": "+X right, +Y up, +Z camera, floor Y=0",
+    }
+    meta_p = bin_p.with_suffix(".json")
+    tmp_meta = bin_p.with_suffix(".json.tmp")
+    tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_meta.replace(meta_p)
+    return meta

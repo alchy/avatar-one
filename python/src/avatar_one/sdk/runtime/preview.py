@@ -484,13 +484,18 @@ def export_clip_preview(
         M_view = S_cv_to_gl @ np.diag([-1.0, -1.0, 1.0])  # diag(-1, +1, -1)
 
     # 3b) Pokud existuje zapečená UV textura celého 3D těla (`body_texture_uv.png`),
-    # přepíšeme `textured_paths` 100 % NÁMI GENEROVANÝM 3D UV renderem tohoto pohybu!
+    # přepíšeme `textured_paths` 100 % NÁMI GENEROVANÝM 3D UV renderem tohoto pohybu
+    # a vyexportujeme binární `preview_mesh.bin` (`ITHM` v1) pro real-time OpenGL render!
     body_uv_path = pathlib.Path(out_path).parent / "body_texture_uv.png"
     rig_p_uv = _find_base_rig()
+    mesh_meta_file = ""
     if body_uv_path.is_file() and rig_p_uv is not None:
         try:
             import cv2
-            from avatar_one.sdk.fit.texture.body_bake import render_textured_dqs_sequence
+            from avatar_one.sdk.fit.texture.body_bake import (
+                export_preview_mesh_bin,
+                render_textured_dqs_sequence,
+            )
             tex_bgr = cv2.imread(str(body_uv_path), cv2.IMREAD_COLOR)
             if tex_bgr is not None:
                 # Načteme uložený tvar těla z `body_shape.json` (pokud není předán)
@@ -507,6 +512,13 @@ def export_clip_preview(
                     bone=b_sh, girth=g_sh, M_view=M_view,
                     label=label or clip.solver,
                 )
+                mesh_bin_p = pathlib.Path(out_path).parent / "preview_mesh.bin"
+                export_preview_mesh_bin(
+                    rig_p_uv, clip, mesh_bin_p,
+                    texture_path=body_uv_path,
+                    bone=b_sh, girth=g_sh, M_view=M_view,
+                )
+                mesh_meta_file = str(mesh_bin_p.with_suffix(".json").resolve())
         except Exception:
             pass
 
@@ -588,6 +600,7 @@ def export_clip_preview(
         "kp_err_px": render_stats.get("kp_err_px", 0.0),
         "has_video_overlay": bool(any(overlay_paths)),
         "has_textured_preview": bool(any(textured_paths)),
+        "mesh_meta_file": mesh_meta_file,
         "video_path": str(vp_resolved.resolve()) if (vp_resolved and vp_resolved.is_file()) else "",
         "keypoint_names": kp_names,
         "edges": edges,

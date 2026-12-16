@@ -11,6 +11,7 @@ from avatar_one.sdk.core.camera import Camera
 from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.fit.texture.body_bake import (
     bake_body_texture,
+    export_preview_mesh_bin,
     render_textured_dqs_sequence,
 )
 from avatar_one.sdk.runtime.preview import _find_base_rig
@@ -40,3 +41,15 @@ def test_bake_and_render_textured_dqs_body(tmp_path: pathlib.Path):
     for p in paths:
         img = cv2.imread(p)
         assert img is not None and img.shape == (300, 200, 3)
+
+    import struct
+    mesh_bin = tmp_path / "preview_mesh.bin"
+    meta = export_preview_mesh_bin(rig, clip, mesh_bin, texture_path=tmp_path / "tex.png")
+    assert mesh_bin.is_file() and mesh_bin.with_suffix(".json").is_file()
+    assert meta["format"] == "ithaca-mesh/1"
+    assert meta["n_frames"] == T and meta["n_verts"] > 15000 and meta["n_tris"] > 30000
+    raw = mesh_bin.read_bytes()
+    magic, ver, n_fr, n_v, n_t = struct.unpack("<4sIIII", raw[:20])
+    assert magic == b"ITHM" and ver == 1 and n_fr == T and n_v == meta["n_verts"] and n_t == meta["n_tris"]
+    expected_bytes = 20 + n_t * 3 * 4 + n_v * 2 * 4 + 2 * n_fr * n_v * 3 * 4
+    assert len(raw) == expected_bytes
