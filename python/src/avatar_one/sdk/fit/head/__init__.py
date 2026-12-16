@@ -6,6 +6,10 @@ from avatar_one.sdk.fit.head.basis import (
     count_flipped_triangles,
     wendland_c2,
 )
+from avatar_one.sdk.fit.head.expression import (
+    HeadExpressionParams,
+    apply_head_expression,
+)
 from avatar_one.sdk.fit.head.multiview_lm import (
     HeadFitResult,
     HeadViewObservation,
@@ -24,9 +28,11 @@ from avatar_one.sdk.fit.head.turnaround_fit import (
 __all__ = [
     "AnchorSpec",
     "HeadDeformBasis",
+    "HeadExpressionParams",
     "HeadFitResult",
     "HeadViewObservation",
     "TurnaroundClipData",
+    "apply_head_expression",
     "build_default_head_basis",
     "count_flipped_triangles",
     "fit_head_multiview",

@@ -953,6 +953,70 @@ def _cmd_runtime_demo(args) -> int:
     return 0
 
 
+def _cmd_render_head(args) -> int:
+    import cv2
+    import numpy as np
+    from avatar_one.sdk.fit.head import (
+        HeadExpressionParams,
+        apply_head_expression,
+        count_flipped_triangles,
+        render_head_preview_sheet,
+        resolve_default_head_template,
+    )
+
+    ed_dir = REPO / "data" / "derived" / "editor"
+    def_npz = pathlib.Path(args.mesh) if args.mesh else (ed_dir / "head_deformed.npz")
+    tpl_npz = resolve_default_head_template(REPO)
+    tex_path = pathlib.Path(args.texture) if args.texture else (ed_dir / "head_texture.png")
+    out_path = pathlib.Path(args.out) if args.out else (ed_dir / "head_render.png")
+
+    if def_npz.is_file():
+        m = np.load(str(def_npz), allow_pickle=True)
+        pos = np.asarray(m["positions"], dtype=np.float64)
+        tris = np.asarray(m["triangles"], dtype=np.int32)
+    elif tpl_npz and tpl_npz.is_file():
+        m = np.load(str(tpl_npz), allow_pickle=True)
+        pos = np.asarray(m["positions"], dtype=np.float64)
+        tris = np.asarray(m["triangles"], dtype=np.int32)
+    else:
+        emit_event("head.render.error", "error", 1.0, "chybi head_deformed.npz i head_template.npz")
+        return 1
+
+    uv = None
+    if tpl_npz and tpl_npz.is_file():
+        mt = np.load(str(tpl_npz), allow_pickle=True)
+        if "uv" in mt:
+            uv = np.asarray(mt["uv"], dtype=np.float64)
+    tex_rgb = None
+    if tex_path.is_file():
+        bgr = cv2.imread(str(tex_path))
+        if bgr is not None:
+            tex_rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+
+    expr = HeadExpressionParams(
+        jaw_open=float(args.jaw_open),
+        smile=float(args.smile),
+        brow_raise=float(args.brow_raise),
+        blink=float(args.blink),
+        gaze_yaw_rad=float(args.gaze_yaw),
+        gaze_pitch_rad=float(args.gaze_pitch),
+    )
+    deformed = apply_head_expression(pos, expr)
+    flips = count_flipped_triangles(pos, deformed, tris)
+    render_head_preview_sheet(
+        deformed, tris, uv, tex_rgb, out_path,
+        size=int(args.size),
+        gaze_yaw_rad=expr.gaze_yaw_rad,
+        gaze_pitch_rad=expr.gaze_pitch_rad,
+    )
+    emit_event(
+        "head.render.done", "ok", 1.0,
+        f"3D hlava vyrenderovana (flips={flips}, jaw={expr.jaw_open:.2f}, smile={expr.smile:.2f})",
+        {"render_image": str(out_path), "flips": int(flips)},
+    )
+    return 0
+
+
 def _cmd_import_video(args) -> int:
     import cv2
     from avatar_one.sdk.runtime.preview import scan_available_clips
@@ -1137,6 +1201,18 @@ def main() -> None:
     p_hd.add_argument("--bake-res", type=int, default=1024)
     p_hd.add_argument("--out-dir", type=str, default="")
 
+    p_rh = sub.add_parser("render-head", help="Aplikuje C2 mimiku + gaze na 3D hlavu a vyrenderuje pixel-level head_render.png")
+    p_rh.add_argument("--mesh", type=str, default="")
+    p_rh.add_argument("--texture", type=str, default="")
+    p_rh.add_argument("--jaw-open", type=float, default=0.0)
+    p_rh.add_argument("--smile", type=float, default=0.15)
+    p_rh.add_argument("--brow-raise", type=float, default=0.0)
+    p_rh.add_argument("--blink", type=float, default=0.0)
+    p_rh.add_argument("--gaze-yaw", type=float, default=0.0)
+    p_rh.add_argument("--gaze-pitch", type=float, default=0.0)
+    p_rh.add_argument("--size", type=int, default=512)
+    p_rh.add_argument("--out", type=str, default="")
+
     p_bh = sub.add_parser("run-behavior", help="Spustí programovatelný scénář chování a výrazů (ithaca-behavior/1)")
     p_bh.add_argument("--program", type=str, default="", help="Cesta k JSON scénáři chování")
     p_bh.add_argument("--clip", type=str, default="", help="Volitelný podkladový MotionClip (.arrays.npz)")
@@ -1176,6 +1252,7 @@ def main() -> None:
         "train-nn": _cmd_train_nn,
         "infer-nn": _cmd_infer_nn,
         "fit-head": _cmd_fit_head,
+        "render-head": _cmd_render_head,
         "run-behavior": _cmd_run_behavior,
         "runtime-demo": _cmd_runtime_demo,
         "import-video": _cmd_import_video,
