@@ -559,6 +559,31 @@ def export_clip_preview(
                     v_f[-1] = v_f[-2]
                 c_feet[:, side_i] = y_low & (v_f < 0.35)
 
+    # 4b) Fyzikální diagnostika kvality fitu: Self-Collision Loss (kapsle) + Mapa chůze (stopy L/R na podlaze)
+    from avatar_one.sdk.fit.physics_losses import (
+        capsule_self_collision_np,
+        extract_footprints_and_loss_np,
+    )
+    _, coll_stats = capsule_self_collision_np(pts, kp_names, height=float(clip.height))
+    _, fp_list, foot_stats = extract_footprints_and_loss_np(
+        pts, kp_names, contact_feet=c_feet, fps=float(clip.fps), horiz_axes=(0, 2), up_axis=1,
+    )
+    footprints_out = [
+        {
+            "frame": int(round(fp["t_mid"])),
+            "foot": fp["side"],
+            "side": fp["side"],
+            "x": fp["x"],
+            "z": fp["z"],
+            "xz": [fp["x"], fp["z"]],
+            "t_start": fp["t_start"],
+            "t_end": fp["t_end"],
+            "slip_mm": fp["slip_mm"],
+        }
+        for fp in fp_list
+    ]
+    footprint_err_mm = round(float(foot_stats["slip_mm"]) + float(foot_stats["linearity_mm"]), 1)
+
     frames_out = []
     for t in range(T):
         f_face = face_seq[t] if (face_seq is not None and t < len(face_seq)) else {
@@ -598,6 +623,14 @@ def export_clip_preview(
         "iou": render_stats.get("iou", 0.0),
         "iou_pct": round(100.0 * float(render_stats.get("iou", 0.0)), 1),
         "kp_err_px": render_stats.get("kp_err_px", 0.0),
+        "collision_mm": round(float(coll_stats["max_pen_mm"]), 1),
+        "collision_mean_mm": round(float(coll_stats["mean_pen_mm"]), 1),
+        "worst_collision_pair": coll_stats["worst_pair"],
+        "footprint_err_mm": footprint_err_mm,
+        "foot_slip_mm": foot_stats["slip_mm"],
+        "foot_linearity_mm": foot_stats["linearity_mm"],
+        "walk_map_score": foot_stats["walk_map_score"],
+        "footprints": footprints_out,
         "has_video_overlay": bool(any(overlay_paths)),
         "has_textured_preview": bool(any(textured_paths)),
         "mesh_meta_file": mesh_meta_file,
