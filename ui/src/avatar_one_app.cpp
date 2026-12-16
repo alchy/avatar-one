@@ -144,6 +144,21 @@ void AvatarOneApp::releaseImages() {
         services_.images().release(body_bump_tex_id_);
         body_bump_tex_id_ = {};
     }
+    for (auto& aux : aux_layers_) {
+        if (viewport_3d_ && aux.layer_id != 0) {
+            viewport_3d_->removeMesh(aux.layer_id);
+            aux.layer_id = 0;
+        }
+        if (aux.tex_id.valid()) {
+            services_.images().release(aux.tex_id);
+            aux.tex_id = {};
+        }
+        if (aux.bump_id.valid()) {
+            services_.images().release(aux.bump_id);
+            aux.bump_id = {};
+        }
+        aux.clip.clear();
+    }
 }
 
 void AvatarOneApp::reloadMesh3DFromDisk() {
@@ -171,6 +186,21 @@ void AvatarOneApp::reloadMesh3DFromDisk() {
     if (body_bump_tex_id_.valid()) {
         services_.images().release(body_bump_tex_id_);
         body_bump_tex_id_ = {};
+    }
+    for (auto& aux : aux_layers_) {
+        if (viewport_3d_ && aux.layer_id != 0) {
+            viewport_3d_->removeMesh(aux.layer_id);
+            aux.layer_id = 0;
+        }
+        if (aux.tex_id.valid()) {
+            services_.images().release(aux.tex_id);
+            aux.tex_id = {};
+        }
+        if (aux.bump_id.valid()) {
+            services_.images().release(aux.bump_id);
+            aux.bump_id = {};
+        }
+        aux.clip.clear();
     }
 
     std::string tex_path = mesh_clip_.texturePath();
@@ -253,6 +283,93 @@ void AvatarOneApp::reloadMesh3DFromDisk() {
         last_uploaded_mesh_frame_ = playback_.frame_index;
         last_uploaded_mesh_treadmill_ = controls_.treadmill_mode;
     }
+
+    // Load synchronized photorealistic auxiliary 3D layers: 0=detail head, 1=eyeballs, 2=wet cornea, 3=3D hair
+    auto loadOpaqueTex = [&](const std::string& path) -> ithaca::view::ImageId {
+        if (path.empty() || !std::filesystem::exists(path, ec)) return {};
+        std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+        if (ifs) {
+            const auto sz = ifs.tellg();
+            if (sz > 0) {
+                std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+                ifs.seekg(0);
+                if (ifs.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+                    auto dec = ithaca::io::decodeImage(bytes.data(), bytes.size(), ithaca::io::PixelFormat::Rgba8);
+                    if (dec.ok()) {
+                        ithaca::io::Image img = std::move(dec.value());
+                        for (size_t i = 3; i < img.pixels.size(); i += 4) img.pixels[i] = 255;
+                        auto res = services_.images().create(img);
+                        if (res.ok()) return res.value();
+                    }
+                }
+            }
+        }
+        auto res = services_.images().load(path);
+        return res.ok() ? res.value() : ithaca::view::ImageId{};
+    };
+
+    float body_cx = 0.0f, body_cz = 0.0f;
+    if (controls_.treadmill_mode) {
+        mesh_clip_.frameCenterXZ(playback_.frame_index, body_cx, body_cz);
+    }
+
+    const std::array<std::string, 4> aux_bins = {
+        mesh_clip_.headMeshBin(),
+        mesh_clip_.eyesMeshBin(),
+        mesh_clip_.corneaMeshBin(),
+        mesh_clip_.hairMeshBin(),
+    };
+    for (size_t li = 0; li < aux_layers_.size(); ++li) {
+        if (aux_bins[li].empty() || !std::filesystem::exists(aux_bins[li], ec)) continue;
+        auto& aux = aux_layers_[li];
+        if (!aux.clip.load(aux_bins[li])) continue;
+        aux.clip.copyFramePositionsWithOffset(playback_.frame_index, body_cx, body_cz, aux.frame_buf);
+
+        ithaca::view3d::MeshView amv;
+        amv.positions = aux.frame_buf.data();
+        amv.vertex_count = aux.clip.vertexCount();
+        amv.triangles = aux.clip.triangles().data();
+        amv.triangle_count = aux.clip.triangleCount();
+        amv.uv_per_corner = aux.clip.uvPerCorner().data();
+        amv.uv_origin = ithaca::render::UvOrigin::BottomLeft;
+
+        ithaca::view3d::MeshStyle ast;
+        if (li == 2) {
+            // Wet transparent cornea shell: Fresnel + sharp Purkinje specular catchlights
+            ast.shading = ithaca::view3d::Shading::Cornea;
+            ast.alpha_blend = true;
+            ast.color = {1.0f, 1.0f, 1.0f, 1.0f};
+            ast.specular = 0.95f;
+            ast.shininess = 180.0f;
+        } else {
+            aux.tex_id = loadOpaqueTex(aux.clip.texturePath());
+            if (!aux.clip.bumpTexturePath().empty() && std::filesystem::exists(aux.clip.bumpTexturePath(), ec)) {
+                auto bres = services_.images().load(aux.clip.bumpTexturePath());
+                if (bres.ok()) aux.bump_id = bres.value();
+            }
+            ast.shading = aux.tex_id.valid() ? ithaca::view3d::Shading::TexturedLit : ithaca::view3d::Shading::Lit;
+            ast.color = {1.0f, 1.0f, 1.0f, 1.0f};
+            ast.texture = aux.tex_id;
+            ast.bump_texture = aux.bump_id;
+            if (li == 0) {
+                ast.bump_strength = aux.bump_id.valid() ? 0.20f : 0.0f;
+                ast.specular = 0.11f;
+                ast.shininess = 40.0f;
+            } else if (li == 1) {
+                ast.bump_strength = aux.bump_id.valid() ? 0.34f : 0.0f;
+                ast.specular = 0.14f;
+                ast.shininess = 64.0f;
+            } else {
+                ast.bump_strength = aux.bump_id.valid() ? 0.28f : 0.0f;
+                ast.specular = 0.18f;
+                ast.shininess = 52.0f;
+            }
+        }
+        auto ares = viewport_3d_->addMesh(amv, ast);
+        if (ares.ok()) {
+            aux.layer_id = ares.value();
+        }
+    }
 }
 
 void AvatarOneApp::drawViewport3D(Ui& ui, Box box) {
@@ -269,8 +386,18 @@ void AvatarOneApp::drawViewport3D(Ui& ui, Box box) {
 
     const int fidx = std::clamp(playback_.frame_index, 0, static_cast<int>(mesh_clip_.frameCount()) - 1);
     if (fidx != last_uploaded_mesh_frame_ || controls_.treadmill_mode != last_uploaded_mesh_treadmill_) {
-        mesh_clip_.copyFramePositions(fidx, controls_.treadmill_mode, mesh_frame_buf_);
+        float body_cx = 0.0f, body_cz = 0.0f;
+        if (controls_.treadmill_mode) {
+            mesh_clip_.frameCenterXZ(fidx, body_cx, body_cz);
+        }
+        mesh_clip_.copyFramePositionsWithOffset(fidx, body_cx, body_cz, mesh_frame_buf_);
         (void)viewport_3d_->updatePositions(body_mesh_layer_, mesh_frame_buf_.data(), mesh_clip_.vertexCount());
+        for (auto& aux : aux_layers_) {
+            if (aux.layer_id != 0 && !aux.clip.empty()) {
+                aux.clip.copyFramePositionsWithOffset(fidx, body_cx, body_cz, aux.frame_buf);
+                (void)viewport_3d_->updatePositions(aux.layer_id, aux.frame_buf.data(), aux.clip.vertexCount());
+            }
+        }
         last_uploaded_mesh_frame_ = fidx;
         last_uploaded_mesh_treadmill_ = controls_.treadmill_mode;
     }

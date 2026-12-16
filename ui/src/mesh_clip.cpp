@@ -20,6 +20,10 @@ void MeshClip::clear() {
     fps_ = 30.0f;
     texture_path_.clear();
     bump_texture_path_.clear();
+    head_mesh_bin_.clear();
+    eyes_mesh_bin_.clear();
+    cornea_mesh_bin_.clear();
+    hair_mesh_bin_.clear();
     triangles_.clear();
     uv_per_corner_.clear();
     positions_.clear();
@@ -79,9 +83,13 @@ bool MeshClip::load(const std::string& bin_path, const std::string& json_path) {
         centers[static_cast<size_t>(t) * 2 + 1] = static_cast<float>(sz / static_cast<double>(Nv));
     }
 
-    // Optional metadata JSON (texture_path / texture_file, bump_texture_path, fps)
+    // Optional metadata JSON (texture_path / texture_file, bump_texture_path, auxiliary layers, fps)
     std::string tex_path;
     std::string bump_path;
+    std::string head_bin;
+    std::string eyes_bin;
+    std::string cornea_bin;
+    std::string hair_bin;
     float parsed_fps = 30.0f;
     std::string meta_path = json_path;
     if (meta_path.empty()) {
@@ -103,6 +111,18 @@ bool MeshClip::load(const std::string& bin_path, const std::string& json_path) {
                 if (j.contains("bump_texture_path") && j["bump_texture_path"].is_string()) {
                     bump_path = j["bump_texture_path"].get<std::string>();
                 }
+                if (j.contains("head_mesh_bin") && j["head_mesh_bin"].is_string()) {
+                    head_bin = j["head_mesh_bin"].get<std::string>();
+                }
+                if (j.contains("eyes_mesh_bin") && j["eyes_mesh_bin"].is_string()) {
+                    eyes_bin = j["eyes_mesh_bin"].get<std::string>();
+                }
+                if (j.contains("cornea_mesh_bin") && j["cornea_mesh_bin"].is_string()) {
+                    cornea_bin = j["cornea_mesh_bin"].get<std::string>();
+                }
+                if (j.contains("hair_mesh_bin") && j["hair_mesh_bin"].is_string()) {
+                    hair_bin = j["hair_mesh_bin"].get<std::string>();
+                }
                 if (j.contains("fps") && j["fps"].is_number()) {
                     parsed_fps = std::max(1.0f, static_cast<float>(j["fps"].get<double>()));
                 }
@@ -117,6 +137,10 @@ bool MeshClip::load(const std::string& bin_path, const std::string& json_path) {
     fps_ = parsed_fps;
     texture_path_ = std::move(tex_path);
     bump_texture_path_ = std::move(bump_path);
+    head_mesh_bin_ = std::move(head_bin);
+    eyes_mesh_bin_ = std::move(eyes_bin);
+    cornea_mesh_bin_ = std::move(cornea_bin);
+    hair_mesh_bin_ = std::move(hair_bin);
     triangles_ = std::move(F);
     uv_per_corner_ = std::move(uv_corner);
     positions_ = std::move(V);
@@ -130,7 +154,26 @@ const float* MeshClip::framePositions(int frame_idx) const {
     return positions_.data() + static_cast<size_t>(idx) * static_cast<size_t>(n_verts_) * 3;
 }
 
+void MeshClip::frameCenterXZ(int frame_idx, float& cx, float& cz) const {
+    if (empty()) {
+        cx = 0.0f;
+        cz = 0.0f;
+        return;
+    }
+    const uint32_t idx = static_cast<uint32_t>(std::clamp(frame_idx, 0, static_cast<int>(n_frames_) - 1));
+    cx = frame_center_xz_[static_cast<size_t>(idx) * 2 + 0];
+    cz = frame_center_xz_[static_cast<size_t>(idx) * 2 + 1];
+}
+
 void MeshClip::copyFramePositions(int frame_idx, bool treadmill_center, std::vector<float>& out_xyz) const {
+    float cx = 0.0f, cz = 0.0f;
+    if (treadmill_center) {
+        frameCenterXZ(frame_idx, cx, cz);
+    }
+    copyFramePositionsWithOffset(frame_idx, cx, cz, out_xyz);
+}
+
+void MeshClip::copyFramePositionsWithOffset(int frame_idx, float offset_x, float offset_z, std::vector<float>& out_xyz) const {
     if (empty()) {
         out_xyz.clear();
         return;
@@ -139,17 +182,15 @@ void MeshClip::copyFramePositions(int frame_idx, bool treadmill_center, std::vec
     const size_t count = static_cast<size_t>(n_verts_) * 3;
     out_xyz.resize(count);
     const float* src = positions_.data() + static_cast<size_t>(idx) * count;
-    if (!treadmill_center) {
+    if (offset_x == 0.0f && offset_z == 0.0f) {
         std::memcpy(out_xyz.data(), src, count * sizeof(float));
         return;
     }
-    const float cx = frame_center_xz_[static_cast<size_t>(idx) * 2 + 0];
-    const float cz = frame_center_xz_[static_cast<size_t>(idx) * 2 + 1];
     for (uint32_t v = 0; v < n_verts_; ++v) {
         const size_t k = static_cast<size_t>(v) * 3;
-        out_xyz[k + 0] = src[k + 0] - cx;
+        out_xyz[k + 0] = src[k + 0] - offset_x;
         out_xyz[k + 1] = src[k + 1];
-        out_xyz[k + 2] = src[k + 2] - cz;
+        out_xyz[k + 2] = src[k + 2] - offset_z;
     }
 }
 

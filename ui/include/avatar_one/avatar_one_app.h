@@ -13,6 +13,7 @@
 #include <ithaca/view/app.h>
 #include <ithaca/view3d/viewport.h>
 
+#include <array>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -85,6 +86,14 @@ private:
     std::string preview_mesh_bin_path_ = "data/derived/editor/preview_mesh.bin";
     std::string preview_mesh_json_path_ = "data/derived/editor/preview_mesh.json";
 
+    struct AuxMeshLayer {
+        MeshClip clip;
+        ithaca::view3d::LayerId layer_id = 0;
+        ithaca::view::ImageId tex_id{};
+        ithaca::view::ImageId bump_id{};
+        std::vector<float> frame_buf;
+    };
+
     // Hardware-accelerated interactive 3D UV avatar viewport (ithaca::view3d)
     std::unique_ptr<ithaca::view3d::Viewport> viewport_3d_;
     ithaca::view3d::OrbitCamera camera_3d_;
@@ -92,6 +101,7 @@ private:
     MeshClip mesh_clip_;
     ithaca::view::ImageId body_uv_tex_id_{};
     ithaca::view::ImageId body_bump_tex_id_{};
+    std::array<AuxMeshLayer, 4> aux_layers_{};  // 0=head, 1=eyes, 2=cornea, 3=hair
     int camera_preset_ = 0;  // 0=Full, 1=Upper, 2=Face
     std::vector<float> mesh_frame_buf_;
     int last_uploaded_mesh_frame_ = -1;

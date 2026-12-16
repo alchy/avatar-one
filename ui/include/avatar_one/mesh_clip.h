@@ -23,13 +23,21 @@ public:
     const std::vector<float>& uvPerCorner() const { return uv_per_corner_; }
     const std::string& texturePath() const { return texture_path_; }
     const std::string& bumpTexturePath() const { return bump_texture_path_; }
+    const std::string& headMeshBin() const { return head_mesh_bin_; }
+    const std::string& eyesMeshBin() const { return eyes_mesh_bin_; }
+    const std::string& corneaMeshBin() const { return cornea_mesh_bin_; }
+    const std::string& hairMeshBin() const { return hair_mesh_bin_; }
     float fps() const { return fps_; }
 
     // Pointer to Nv * 3 floats for frame `frame_idx` (clamped).
     const float* framePositions(int frame_idx) const;
 
+    // Horizontal centroid (cx, cz) of frame `frame_idx` for shared treadmill centering across layers.
+    void frameCenterXZ(int frame_idx, float& cx, float& cz) const;
+
     // Copy frame `frame_idx` positions into `out_xyz`, optionally recentered horizontally on frame mean (treadmill mode).
     void copyFramePositions(int frame_idx, bool treadmill_center, std::vector<float>& out_xyz) const;
+    void copyFramePositionsWithOffset(int frame_idx, float offset_x, float offset_z, std::vector<float>& out_xyz) const;
 
 private:
     uint32_t n_frames_ = 0;
@@ -38,6 +46,10 @@ private:
     float fps_ = 30.0f;
     std::string texture_path_;
     std::string bump_texture_path_;
+    std::string head_mesh_bin_;
+    std::string eyes_mesh_bin_;
+    std::string cornea_mesh_bin_;
+    std::string hair_mesh_bin_;
 
     std::vector<uint32_t> triangles_;      // Nt * 3
     std::vector<float> uv_per_corner_;     // Nt * 3 * 2 (u, v with BottomLeft origin)

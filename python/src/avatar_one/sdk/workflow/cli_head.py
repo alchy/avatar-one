@@ -75,8 +75,11 @@ def _cmd_fit_head(args) -> int:
         )
         if bake_res is not None:
             import cv2
+            from avatar_one.sdk.fit.texture.body_bake import generate_body_bump_map
             rgb_u8 = np.clip(bake_res.color_rgb * 255.0, 0.0, 255.0).astype(np.uint8)
-            cv2.imwrite(str(out_dir / "head_texture.png"), cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2BGR))
+            bgr_u8 = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2BGR)
+            cv2.imwrite(str(out_dir / "head_texture.png"), bgr_u8)
+            cv2.imwrite(str(out_dir / "head_texture_bump.png"), generate_body_bump_map(bgr_u8))
         render_path = render_head_preview_sheet(
             fit_res.positions,
             triangles,

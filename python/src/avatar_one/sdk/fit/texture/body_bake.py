@@ -80,6 +80,31 @@ def generate_body_bump_map(texture_bgr: np.ndarray) -> np.ndarray:
     return np.clip(np.round(bump * 255.0), 0, 255).astype(np.uint8)
 
 
+def _delight_bgr_sh1(bgr_f32: np.ndarray, normals: np.ndarray, weights: np.ndarray, strength: float = 0.55) -> np.ndarray:
+    """Intrinsic SH-1 de-lighting (BGR [0..255]) — odstraní napečené směrové stíny před 3D relightingem."""
+    if len(bgr_f32) < 128:
+        return bgr_f32
+    lum = 0.114 * bgr_f32[:, 0] + 0.587 * bgr_f32[:, 1] + 0.299 * bgr_f32[:, 2]
+    mid = (lum > 35.0) & (lum < 220.0)
+    if int(mid.sum()) < 64:
+        return bgr_f32
+    n_m = normals[mid].astype(np.float64)
+    y_m = lum[mid].astype(np.float64)
+    w = np.maximum(weights[mid].astype(np.float64), 1e-4)
+    A_m = np.column_stack([np.ones(len(n_m)), n_m[:, 0], n_m[:, 1], n_m[:, 2]])
+    Aw = A_m * w[:, None]
+    H = Aw.T @ A_m + np.diag([1e-3, 40.0, 40.0, 40.0])
+    try:
+        c = np.linalg.solve(H, Aw.T @ y_m)
+    except np.linalg.LinAlgError:
+        return bgr_f32
+    A_all = np.column_stack([np.ones(len(normals)), normals[:, 0], normals[:, 1], normals[:, 2]])
+    irrad = np.maximum(A_all @ c, 20.0)
+    ref_e = max(float(np.median(irrad[mid])), 25.0)
+    gain = np.clip(1.0 / ((1.0 - strength) + strength * (irrad / ref_e)), 0.78, 1.28).astype(np.float32)
+    return np.clip(bgr_f32 * gain[:, None], 0.0, 255.0)
+
+
 def _aces_tonemap(x: np.ndarray) -> np.ndarray:
     """ACES filmic tone mapping pro přirozený kontrast bez přepalů a plastových stínů."""
     a, b, c, d, e = 2.51, 0.03, 2.43, 0.59, 0.14
@@ -302,6 +327,9 @@ def bake_body_texture(
         f_ramp = np.clip((facing[idx_vis] - 0.34) / 0.66, 0.0, 1.0)
         edge_w = np.clip((fg_dist[vi[idx_vis], ui[idx_vis]] - (min_fg_dist - 1.0)) / max(12.0, min_fg_dist * 2.0), 0.10, 1.0)
         w = (f_ramp ** 3.2) * edge_w
+
+        # Per-view SH-1 de-lighting (odstraní směrové stíny na pažích/trupu před 3D stínováním)
+        col = _delight_bgr_sh1(col, n_tri[tids[idx_vis]], w, strength=0.55)
 
         samples_col[k_i, idx_vis] = np.clip(np.round(col), 0, 255).astype(np.uint8)
         samples_w[k_i, idx_vis] = w.astype(np.float32)
@@ -661,6 +689,9 @@ def export_preview_mesh_bin(
 
     with torch.no_grad():
         V_all = mesh.vertices(rr_t, rp_t, q_t, H_t, bone=b_t, girth=g_t).cpu().numpy()
+        Rp_all, Pp_all, _ = mesh.k.fk(rr_t, rp_t, q_t, H_t, bone=b_t)
+        Rp_np = Rp_all.cpu().numpy()
+        Pp_np = Pp_all.cpu().numpy()
 
     if M_view is None:
         M_view = np.diag([-1.0, 1.0, -1.0])
@@ -671,47 +702,140 @@ def export_preview_mesh_bin(
     V_v[:, :, 2] -= center_xz[1]
     V_v[:, :, 1] -= min_y
 
-    # Hladké vrcholové normály na původní topologii (přes UV švy zůstává stínování 100 % plynulé)
-    N_orig = np.zeros_like(V_v, dtype=np.float32)
-    i0, i1, i2 = T_v[:, 0], T_v[:, 1], T_v[:, 2]
-    for t in range(T):
-        Vt = V_v[t]
-        fn = np.cross(Vt[i1] - Vt[i0], Vt[i2] - Vt[i0])
-        fn /= np.maximum(np.linalg.norm(fn, axis=-1, keepdims=True), 1e-8)
-        nt = np.zeros_like(Vt, dtype=np.float32)
-        np.add.at(nt, i0, fn)
-        np.add.at(nt, i1, fn)
-        np.add.at(nt, i2, fn)
-        nt /= np.maximum(np.linalg.norm(nt, axis=-1, keepdims=True), 1e-8)
-        N_orig[t] = nt
-
-    # Deduplikace (vertex_id, u_quant, v_quant) pro čisté OpenGL indexování bez trhání na UV švech
-    flat_v = T_v.reshape(-1).astype(np.int64)
-    flat_uv = T_uv.reshape(-1, 2).astype(np.float32)
-    u_q = np.round(flat_uv[:, 0] * 10000.0).astype(np.int64)
-    v_q = np.round(flat_uv[:, 1] * 10000.0).astype(np.int64)
-    keys = (flat_v << 32) | ((u_q & 0xFFFF) << 16) | (v_q & 0xFFFF)
-    _, first_idx, inv = np.unique(keys, return_index=True, return_inverse=True)
-
-    orig_v_map = flat_v[first_idx]
-    UV_gl = np.ascontiguousarray(flat_uv[first_idx], dtype=np.float32)
-    F_gl = np.ascontiguousarray(inv.reshape(-1, 3), dtype=np.uint32)
-    V_gl = np.ascontiguousarray(V_v[:, orig_v_map, :], dtype=np.float32)
-    N_gl = np.ascontiguousarray(N_orig[:, orig_v_map, :], dtype=np.float32)
-
-    Nv = int(UV_gl.shape[0])
-    Nt = int(F_gl.shape[0])
-
+    # Volitelné živé přišití detailní 3D hlavy + 3D očí + rohovky + 3D vlasů (pokud existuje head_deformed.npz)
     bin_p = pathlib.Path(out_bin)
-    bin_p.parent.mkdir(parents=True, exist_ok=True)
-    tmp_bin = bin_p.with_suffix(".bin.tmp")
-    with tmp_bin.open("wb") as f:
-        f.write(struct.pack("<4sIIII", b"ITHM", 1, int(T), Nv, Nt))
-        F_gl.tofile(f)
-        UV_gl.tofile(f)
-        V_gl.tofile(f)
-        N_gl.tofile(f)
-    tmp_bin.replace(bin_p)
+    ed_dir = bin_p.parent
+    extra_layer_meta: dict = {}
+    T_v_body = T_v
+    T_uv_body = T_uv
+    head_npz = ed_dir / "head_deformed.npz"
+    tpl_npz = ed_dir / "head_template.npz"
+    head_tex_p = ed_dir / "head_texture.png"
+    head_bump_p = ed_dir / "head_texture_bump.png"
+    if head_npz.is_file() and tpl_npz.is_file() and "head" in mesh.seg_names:
+        try:
+            from avatar_one.sdk.fit.head.graft import graft_head_to_body
+            from avatar_one.sdk.fit.texture.preview_layers import (
+                build_eye_and_cornea_meshes,
+                build_hair_shell,
+                generate_eye_iris_textures,
+                generate_hair_textures,
+                write_ithm_v1,
+            )
+
+            hd = np.load(str(head_npz), allow_pickle=True)
+            ht = np.load(str(tpl_npz), allow_pickle=True)
+            Vh_raw = np.asarray(hd["positions"], dtype=np.float64)
+            Fh_raw = np.asarray(hd["triangles"], dtype=np.int32)
+            uv_h_raw = np.asarray(ht["uv"], dtype=np.float64) if "uv" in ht else None
+
+            # Rest póza těla a kosti hlavy pro exaktní přišití v lokálním rámu kosti `head`
+            h_seg = mesh.seg_names.index("head")
+            eye1 = torch.eye(3, dtype=torch.float32)[None]
+            z1 = torch.zeros((1, 3), dtype=torch.float32)
+            H1 = torch.tensor([float(clip.height)], dtype=torch.float32)
+            b1 = b_t[:1] if b_t is not None else None
+            g1 = g_t[:1] if g_t is not None else None
+            with torch.no_grad():
+                V_rest = mesh.vertices(eye1, z1, mesh.q_rest[None], H1, bone=b1, girth=g1)[0].cpu().numpy()
+                R_h0_all, P_h0_all, _ = mesh.k.fk(eye1, z1, mesh.q_rest[None], H1, bone=b1)
+                R_h0 = R_h0_all[0, h_seg].cpu().numpy().astype(np.float64)
+                P_h0 = P_h0_all[0, h_seg].cpu().numpy().astype(np.float64)
+
+            gr = graft_head_to_body(
+                V_rest, T_v, Vh_raw, Fh_raw, body_uv=T_uv, head_uv=uv_h_raw,
+            )
+            T_v_body = gr.body_triangles
+            T_uv_body = gr.body_uv if gr.body_uv is not None else T_uv
+
+            R_ht = Rp_np[:, h_seg, :, :].astype(np.float64)  # (T, 3, 3)
+            P_ht = Pp_np[:, h_seg, :].astype(np.float64)     # (T, 3)
+            n_seg = mesh.seg_names.index("neck") if "neck" in mesh.seg_names else h_seg
+            R_n0 = R_h0_all[0, n_seg].cpu().numpy().astype(np.float64)
+            P_n0 = P_h0_all[0, n_seg].cpu().numpy().astype(np.float64)
+            R_nt = Rp_np[:, n_seg, :, :].astype(np.float64)
+            P_nt = Pp_np[:, n_seg, :].astype(np.float64)
+
+            # Exaktní zarovnání švu krku v každém snímku t + měkký blend neck->head přes spodní 5 cm krku!
+            y_cut = float(gr.y_cut_m)
+            body_rim_mask = (np.abs(V_rest[:, 1] - y_cut) < 0.020) & (
+                np.hypot(V_rest[:, 0] - float(np.median(gr.head_positions[:, 0])),
+                         V_rest[:, 2] - float(np.median(gr.head_positions[:, 2]))) < 0.11
+            )
+            head_rim_mask = np.abs(gr.head_positions[:, 1] - y_cut) < 0.020
+            neck_delta_t = np.zeros((T, 3), dtype=np.float64)
+            if int(body_rim_mask.sum()) >= 6 and int(head_rim_mask.sum()) >= 6:
+                hr_loc = (gr.head_positions[head_rim_mask].astype(np.float64) - P_n0[None, :]) @ R_n0
+                hr_w = np.einsum("tij,nj->tni", R_nt, hr_loc) + P_nt[:, None, :]
+                body_rim_c = V_all[:, body_rim_mask, :].mean(axis=1).astype(np.float64)
+                head_rim_c = hr_w.mean(axis=1)
+                neck_delta_t = body_rim_c - head_rim_c
+
+            def _anim_head_layer(V_rest_layer: np.ndarray, blend_neck: bool = False) -> np.ndarray:
+                V_r = np.asarray(V_rest_layer, dtype=np.float64)
+                vh_loc = (V_r - P_h0[None, :]) @ R_h0
+                vh_w = np.einsum("tij,nj->tni", R_ht, vh_loc) + P_ht[:, None, :] + neck_delta_t[:, None, :]
+                if blend_neck and n_seg != h_seg:
+                    vn_loc = (V_r - P_n0[None, :]) @ R_n0
+                    vn_w = np.einsum("tij,nj->tni", R_nt, vn_loc) + P_nt[:, None, :] + neck_delta_t[:, None, :]
+                    t_b = np.clip((V_r[:, 1] - y_cut) / 0.055, 0.0, 1.0)
+                    w_h = (t_b * t_b * (3.0 - 2.0 * t_b))[None, :, None]
+                    v_w = w_h * vh_w + (1.0 - w_h) * vn_w
+                else:
+                    v_w = vh_w
+                v_v = np.einsum("ij,tnj->tni", M_view, v_w).astype(np.float32)
+                v_v[:, :, 0] -= center_xz[0]
+                v_v[:, :, 2] -= center_xz[1]
+                v_v[:, :, 1] -= min_y
+                return v_v
+
+            if head_tex_p.is_file() and not head_bump_p.is_file():
+                hb_bgr = cv2.imread(str(head_tex_p), cv2.IMREAD_COLOR)
+                if hb_bgr is not None:
+                    cv2.imwrite(str(head_bump_p), generate_body_bump_map(hb_bgr))
+
+            # 1) Detailní 3D hlava (s plynulým skinningem krku neck->head)
+            head_bin = ed_dir / "preview_head.bin"
+            V_head_seq = _anim_head_layer(gr.head_positions, blend_neck=True)
+            uv_h_out = gr.head_uv if gr.head_uv is not None else np.zeros((len(gr.head_triangles), 3, 2), dtype=np.float32)
+            write_ithm_v1(
+                V_head_seq, gr.head_triangles, uv_h_out, head_bin,
+                fps=float(clip.fps), texture_path=head_tex_p, bump_path=head_bump_p,
+            )
+            extra_layer_meta["head_mesh_bin"] = str(head_bin.resolve())
+
+            # 2) 3D oční bulvy + 3) Mokrá rohovka (`Shading::Cornea`)
+            (ev, et, euv), (cv_m, ct_m, cuv_m) = build_eye_and_cornea_meshes(gr.head_positions)
+            eye_tex_p, eye_bump_p = generate_eye_iris_textures(ed_dir)
+            eyes_bin = ed_dir / "preview_eyes.bin"
+            write_ithm_v1(
+                _anim_head_layer(ev), et, euv, eyes_bin,
+                fps=float(clip.fps), texture_path=eye_tex_p, bump_path=eye_bump_p,
+            )
+            extra_layer_meta["eyes_mesh_bin"] = str(eyes_bin.resolve())
+
+            cornea_bin = ed_dir / "preview_cornea.bin"
+            write_ithm_v1(
+                _anim_head_layer(cv_m), ct_m, cuv_m, cornea_bin,
+                fps=float(clip.fps),
+            )
+            extra_layer_meta["cornea_mesh_bin"] = str(cornea_bin.resolve())
+
+            # 4) 3D objemová skořepina vlasů
+            hair_data = build_hair_shell(gr.head_positions, gr.head_triangles)
+            if hair_data is not None:
+                hv, ht_f, huv = hair_data
+                hair_tex_p, hair_bump_p = generate_hair_textures(ed_dir, head_tex_path=head_tex_p)
+                hair_bin = ed_dir / "preview_hair.bin"
+                write_ithm_v1(
+                    _anim_head_layer(hv), ht_f, huv, hair_bin,
+                    fps=float(clip.fps), texture_path=hair_tex_p, bump_path=hair_bump_p,
+                )
+                extra_layer_meta["hair_mesh_bin"] = str(hair_bin.resolve())
+        except Exception:
+            T_v_body = T_v
+            T_uv_body = T_uv
+            extra_layer_meta = {}
 
     tex_resolved = str(pathlib.Path(texture_path).resolve()) if texture_path else ""
     bump_resolved = ""
@@ -725,21 +849,11 @@ def export_preview_mesh_bin(
         if bp.is_file():
             bump_resolved = str(bp.resolve())
 
-    meta = {
-        "format": "ithaca-mesh/1",
-        "mesh_bin": str(bin_p.resolve()),
-        "texture_file": tex_resolved,
-        "texture_path": tex_resolved,
-        "bump_texture_path": bump_resolved,
-        "n_frames": int(T),
-        "n_verts": Nv,
-        "n_tris": Nt,
-        "fps": float(clip.fps),
-        "uv_origin": "bottom_left",
-        "coord_frame": "+X right, +Y up, +Z camera, floor Y=0",
-    }
-    meta_p = bin_p.with_suffix(".json")
-    tmp_meta = bin_p.with_suffix(".json.tmp")
-    tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp_meta.replace(meta_p)
-    return meta
+    from avatar_one.sdk.fit.texture.preview_layers import write_ithm_v1 as _write_body
+    return _write_body(
+        V_v, T_v_body, T_uv_body, bin_p,
+        fps=float(clip.fps),
+        texture_path=tex_resolved,
+        bump_path=bump_resolved,
+        extra_meta=extra_layer_meta,
+    )

@@ -48,6 +48,37 @@ def _rasterize_cam_zbuf(
     return zbuf
 
 
+def _delight_sh1(rgb: np.ndarray, normals: np.ndarray, weights: np.ndarray | None = None, strength: float = 0.65) -> np.ndarray:
+    """Intrinsic SH-1 irradiance de-lighting: removes directional studio shading from baked albedo."""
+    if len(rgb) < 64:
+        return rgb
+    lum = 0.299 * rgb[:, 0] + 0.587 * rgb[:, 1] + 0.114 * rgb[:, 2]
+    mid = (lum > 0.12) & (lum < 0.88)
+    if int(mid.sum()) < 48:
+        return rgb
+    n_m = normals[mid].astype(np.float64)
+    y_m = lum[mid].astype(np.float64)
+    A_m = np.column_stack([np.ones(len(n_m)), n_m[:, 0], n_m[:, 1], n_m[:, 2]])
+    if weights is not None:
+        w = np.maximum(weights[mid].astype(np.float64), 1e-4)
+        Aw = A_m * w[:, None]
+        H = Aw.T @ A_m + np.diag([1e-3, 25.0, 25.0, 25.0])
+        rhs = Aw.T @ y_m
+    else:
+        H = A_m.T @ A_m + np.diag([1e-3, 25.0, 25.0, 25.0])
+        rhs = A_m.T @ y_m
+    try:
+        c = np.linalg.solve(H, rhs)
+    except np.linalg.LinAlgError:
+        return rgb
+    A_all = np.column_stack([np.ones(len(normals)), normals[:, 0], normals[:, 1], normals[:, 2]])
+    irrad = np.maximum(A_all @ c, 0.08)
+    ref_e = max(float(np.median(irrad[mid])), 0.1)
+    ratio = irrad / ref_e
+    gain = np.clip(1.0 / ((1.0 - strength) + strength * ratio), 0.74, 1.32).astype(np.float32)
+    return np.clip(rgb * gain[:, None], 0.0, 1.0)
+
+
 def _pull_push_fill_rgb(img_rgb: np.ndarray, valid_mask: np.ndarray) -> np.ndarray:
     """Multi-scale pull-push pyramid fill for seamless UV atlas hole completion."""
     h, w, _ = img_rgb.shape
@@ -304,10 +335,14 @@ def bake_head_texture_direct(
             continue
 
         uv_sample = np.stack([u[ib_idx], v[ib_idx]], axis=1)
-        samples_rgb[v_i, ib_idx] = _bilinear_sample_rgb(img_f, uv_sample)
+        sampled_c = _bilinear_sample_rgb(img_f, uv_sample)
         # Smooth ramp from 0 at min_facing_cos to 1 at facing=1 to eliminate hard view-boundary seams
         f_norm = np.clip((facing[ib_idx] - float(min_facing_cos)) / max(1.0 - float(min_facing_cos), 1e-4), 0.0, 1.0)
         w_lo = float(view.weight) * (f_norm ** float(facing_power))
+        # Per-view SH-1 intrinsic de-lighting removes directional studio shadows before multi-view fusion
+        if normalize_exposure:
+            sampled_c = _delight_sh1(sampled_c, n_cam[ib_idx], w_lo, strength=0.60)
+        samples_rgb[v_i, ib_idx] = sampled_c
         # High-frequency detail weight strongly favors the single most perpendicular view (eliminates ghosting!)
         w_hi = float(view.weight) * (f_norm ** max(float(facing_power) * 2.5, 6.0))
         samples_w[v_i, ib_idx] = w_lo.astype(np.float32)
@@ -371,12 +406,29 @@ def bake_head_texture_direct(
         samples_w[:, seen] *= rob
         samples_w_hi[:, seen] *= rob
 
-        sigma_uv = max(2.5, float(res) / 48.0)
+        sigma_uv = max(2.0, float(res) / 60.0)
         acc_lo = np.zeros((res, res, 3), dtype=np.float32)
         acc_w_lo = np.zeros((res, res), dtype=np.float32)
         acc_hi = np.zeros((res, res, 3), dtype=np.float32)
         acc_w_hi = np.zeros((res, res), dtype=np.float32)
 
+        # Reference frontal view grayscale high-pass for sub-pixel UV alignment across oblique views
+        view_totals_f = np.sum(samples_w, axis=1)
+        ref_idx = int(np.argmax(view_totals_f))
+        ref_uv_hp = None
+        ref_uv_mask = None
+        if res >= 128 and n_views >= 2 and float(view_totals_f[ref_idx]) > 1e-4:
+            r_img = np.zeros((res, res, 3), dtype=np.float32)
+            r_m = np.zeros((res, res), dtype=np.float32)
+            r_nz = samples_w[ref_idx] > 1e-5
+            if np.any(r_nz):
+                r_img[cov_y[r_nz], cov_x[r_nz]] = samples_rgb[ref_idx, r_nz]
+                r_m[cov_y[r_nz], cov_x[r_nz]] = 1.0
+                r_gray = 0.299 * r_img[:, :, 0] + 0.587 * r_img[:, :, 1] + 0.114 * r_img[:, :, 2]
+                ref_uv_hp = (r_gray - cv2.GaussianBlur(r_gray, (0, 0), sigma_uv * 0.8)) * r_m
+                ref_uv_mask = r_m > 0.5
+
+        max_shift_px = max(3.0, float(res) * 0.018)
         for v_i in range(n_views):
             wv = samples_w[v_i]
             nz = wv > 1e-6
@@ -388,6 +440,23 @@ def bake_head_texture_direct(
             v_img[cov_y[nz], cov_x[nz]] = samples_rgb[v_i, nz]
             v_w[cov_y[nz], cov_x[nz]] = wv[nz]
             v_whi[cov_y[nz], cov_x[nz]] = samples_w_hi[v_i, nz]
+
+            # Sub-pixel UV phase-correlation alignment against reference view (sharpens brows, eyes, lips)
+            if v_i != ref_idx and ref_uv_hp is not None and ref_uv_mask is not None:
+                ov_m = ref_uv_mask & (v_w > 1e-5)
+                if int(ov_m.sum()) > max(256, int(0.03 * res * res)):
+                    v_gray = 0.299 * v_img[:, :, 0] + 0.587 * v_img[:, :, 1] + 0.114 * v_img[:, :, 2]
+                    v_hp = (v_gray - cv2.GaussianBlur(v_gray, (0, 0), sigma_uv * 0.8)) * ov_m.astype(np.float32)
+                    r_hp_ov = ref_uv_hp * ov_m.astype(np.float32)
+                    try:
+                        (dx, dy), resp = cv2.phaseCorrelate(v_hp.astype(np.float32), r_hp_ov.astype(np.float32))
+                        if resp > 0.06 and abs(dx) <= max_shift_px and abs(dy) <= max_shift_px and (abs(dx) + abs(dy)) > 0.25:
+                            M_sh = np.array([[1.0, 0.0, float(dx)], [0.0, 1.0, float(dy)]], dtype=np.float32)
+                            v_img = cv2.warpAffine(v_img, M_sh, (res, res), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+                            v_w = cv2.warpAffine(v_w, M_sh, (res, res), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+                            v_whi = cv2.warpAffine(v_whi, M_sh, (res, res), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+                    except Exception:
+                        pass
 
             # Normalized Gaussian low-pass of this view inside its valid region
             v_mask = (v_w > 1e-6).astype(np.float32)
