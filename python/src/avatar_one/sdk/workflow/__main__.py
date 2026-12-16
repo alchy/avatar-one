@@ -1063,20 +1063,34 @@ def _cmd_import_video(args) -> int:
         REPO.parent / "ithaca-avatar3" / "data" / "derived" / "avatar" / "meta",
     ])
     v_abs = str(vp.resolve())
+    extracted: dict | None = None
+    if getattr(args, "extract", False):
+        from avatar_one.sdk.extract.video import extract_video_segment
+
+        emit_event("import.extract", "running", 0.3, f"extrakce 2D bodů a kamery z {vp.name}…")
+        extracted = extract_video_segment(
+            vp,
+            REPO / "data" / "derived" / "meta",
+            start_frame=int(getattr(args, "start_frame", 0)),
+            max_frames=int(getattr(args, "max_frames", 90)),
+            stride=int(getattr(args, "stride", 1)),
+            fov_deg=(float(args.fov) if getattr(args, "fov", 0.0) > 0.0 else None),
+        )
+
     if not any(c.get("video_path") == v_abs for c in idx["clips"]):
         idx["clips"].insert(0, {
-            "id": f"{vp.stem}/full",
+            "id": f"{vp.stem}/{extracted['segment']}" if extracted else f"{vp.stem}/full",
             "video": vp.stem,
-            "segment": f"0-{n_frames}",
-            "frames": n_frames,
+            "segment": extracted["segment"] if extracted else f"0-{n_frames}",
+            "frames": extracted["n_frames"] if extracted else n_frames,
             "category": "body_motion",
             "quality_score": 80,
             "locomotion_m": 0.0,
             "head_yaw_span_deg": 0.0,
             "recommended_for": ["fit-motion", "fit-body"],
             "has_head_pose": False,
-            "arrays_path": "",
-            "meta_dir": "",
+            "arrays_path": extracted["arrays_path"] if extracted else "",
+            "meta_dir": extracted["meta_dir"] if extracted else "",
             "video_path": v_abs,
         })
         idx["count"] = len(idx["clips"])
@@ -1084,7 +1098,65 @@ def _cmd_import_video(args) -> int:
     idx_path.write_text(json.dumps(idx, ensure_ascii=False, indent=2), encoding="utf-8")
     emit_event("import.done", "ok", 1.0,
                f"importováno {vp.name} ({w}x{h}, {fps:.1f} fps, {n_frames} snímků)",
-               {"video": v_abs, "width": w, "height": h, "fps": round(fps, 2), "frames": n_frames})
+               {"video": v_abs, "width": w, "height": h, "fps": round(fps, 2), "frames": n_frames,
+                "extracted": extracted})
+    return 0
+
+
+def _cmd_export_glb(args) -> int:
+    from avatar_one.sdk.export.glb import export_avatar_glb
+    from avatar_one.sdk.runtime.preview import _find_base_rig
+
+    rig = _find_base_rig()
+    if rig is None:
+        emit_event("export.glb.error", "error", 1.0, "nenalezen base_rig.npz")
+        return 1
+
+    ed_dir = REPO / "data" / "derived" / "editor"
+    tex = None
+    av = getattr(args, "avatar", "") or ""
+    if av:
+        cand = pathlib.Path(av)
+        if cand.is_file():
+            tex = cand
+        elif (ed_dir / "avatars" / f"{av}.png").is_file():
+            tex = ed_dir / "avatars" / f"{av}.png"
+        elif (ed_dir / "avatars" / f"avatar_{av}.png").is_file():
+            tex = ed_dir / "avatars" / f"avatar_{av}.png"
+    if tex is None and (ed_dir / "body_texture_uv.png").is_file():
+        tex = ed_dir / "body_texture_uv.png"
+
+    bone, girth = None, None
+    shape_p = pathlib.Path(args.shape) if getattr(args, "shape", "") else (ed_dir / "body_shape.json")
+    if shape_p.is_file():
+        sd = json.loads(shape_p.read_text(encoding="utf-8"))
+        if "bone_vec" in sd:
+            bone = sd["bone_vec"]
+        if "girth_vec" in sd:
+            girth = sd["girth_vec"]
+
+    head_npz = pathlib.Path(args.head_npz) if getattr(args, "head_npz", "") else None
+    head_tex = pathlib.Path(args.head_texture) if getattr(args, "head_texture", "") else None
+    if head_npz is None and getattr(args, "graft_head", False) and (ed_dir / "head_deformed.npz").is_file():
+        head_npz = ed_dir / "head_deformed.npz"
+        if head_tex is None and (ed_dir / "head_texture.png").is_file():
+            head_tex = ed_dir / "head_texture.png"
+
+    out_p = pathlib.Path(args.out) if getattr(args, "out", "") else (ed_dir / "exports" / "avatar_one.glb")
+    emit_event("export.glb.start", "running", 0.2, f"exportuji .glb -> {out_p.name}")
+    info = export_avatar_glb(
+        rig,
+        out_p,
+        texture_path=tex,
+        bone=bone,
+        girth=girth,
+        head_npz=head_npz,
+        head_texture_path=head_tex,
+        graft_head=not bool(getattr(args, "no_graft", False)),
+    )
+    emit_event("export.glb.done", "ok", 1.0,
+               f"GLB hotov: {out_p.name} ({info['n_verts']}v, {info['n_tris']}t, {info['bytes'] // 1024} KB)",
+               info)
     return 0
 
 
@@ -1413,9 +1485,23 @@ def main() -> None:
     p_rt.add_argument("--frames", type=int, default=45)
     p_rt.add_argument("--fps", type=float, default=30.0)
 
-    p_iv = sub.add_parser("import-video", help="Importuje a zaregistruje nové zdrojové video (.mp4/.mov)")
+    p_iv = sub.add_parser("import-video", help="Importuje a volitelně samostatně extrahuje nové zdrojové video (.mp4/.mov)")
     p_iv.add_argument("--video", type=str, required=True, help="Cesta k video souboru")
+    p_iv.add_argument("--extract", action="store_true", help="Spustí samostatnou extrakci 2D bodů a kamery do .arrays.npz")
+    p_iv.add_argument("--start-frame", type=int, default=0)
+    p_iv.add_argument("--max-frames", type=int, default=90)
+    p_iv.add_argument("--stride", type=int, default=1)
+    p_iv.add_argument("--fov", type=float, default=0.0, help="Volitelné FOV kamery ve stupních (0 = automaticky)")
     p_iv.add_argument("--out", type=str, default="", help="Volitelná cesta k výstupnímu clips_index.json")
+
+    p_glb = sub.add_parser("export-glb", help="Exportuje 3D avatara (tělo + volitelně přišitá detailní hlava + UV) do glTF 2.0 .glb")
+    p_glb.add_argument("--avatar", type=str, default="", help="Název (avatar_100/101/102) nebo cesta k UV textuře těla")
+    p_glb.add_argument("--shape", type=str, default="", help="Volitelná cesta k body_shape.json")
+    p_glb.add_argument("--head-npz", type=str, default="", help="Volitelná cesta k head_deformed.npz pro přišití hlavy")
+    p_glb.add_argument("--head-texture", type=str, default="", help="Volitelná cesta k UV textuře hlavy")
+    p_glb.add_argument("--graft-head", action="store_true", help="Automaticky přišije detailní 3D hlavu z editoru na krk těla")
+    p_glb.add_argument("--no-graft", action="store_true", help="Vloží hlavu bez řezu/přišití krku")
+    p_glb.add_argument("--out", type=str, default="", help="Výstupní .glb soubor")
 
     p_bb = sub.add_parser("bake-body", help="Zapeče 1K/2K UV texturu celého 3D těla (base_rig.npz) z turnaround videa")
     p_bb.add_argument("--arrays", type=str, default="", help="Cesta k turnaround .arrays.npz")
@@ -1465,6 +1551,7 @@ def main() -> None:
         "run-behavior": _cmd_run_behavior,
         "runtime-demo": _cmd_runtime_demo,
         "import-video": _cmd_import_video,
+        "export-glb": _cmd_export_glb,
         "bake-body": _cmd_bake_body,
         "export-video": _cmd_export_video,
         "gen-motion": _cmd_gen_motion,

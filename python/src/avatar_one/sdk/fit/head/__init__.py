@@ -10,6 +10,10 @@ from avatar_one.sdk.fit.head.expression import (
     HeadExpressionParams,
     apply_head_expression,
 )
+from avatar_one.sdk.fit.head.graft import (
+    GraftResult,
+    graft_head_to_body,
+)
 from avatar_one.sdk.fit.head.multiview_lm import (
     HeadFitResult,
     HeadViewObservation,
@@ -27,6 +31,7 @@ from avatar_one.sdk.fit.head.turnaround_fit import (
 
 __all__ = [
     "AnchorSpec",
+    "GraftResult",
     "HeadDeformBasis",
     "HeadExpressionParams",
     "HeadFitResult",
@@ -36,6 +41,7 @@ __all__ = [
     "build_default_head_basis",
     "count_flipped_triangles",
     "fit_head_multiview",
+    "graft_head_to_body",
     "load_head_template_obj",
     "load_turnaround_clip",
     "render_head_preview_sheet",
