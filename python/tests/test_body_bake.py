@@ -1,0 +1,42 @@
+"""Testy skutečného zapékání UV textury celého 3D těla (`sdk.fit.texture.body_bake`) a 3D UV renderu."""
+
+from __future__ import annotations
+
+import pathlib
+
+import cv2
+import numpy as np
+
+from avatar_one.sdk.core.camera import Camera
+from avatar_one.sdk.core.motion import MotionClip
+from avatar_one.sdk.fit.texture.body_bake import (
+    bake_body_texture,
+    render_textured_dqs_sequence,
+)
+from avatar_one.sdk.runtime.preview import _find_base_rig
+
+
+def test_bake_and_render_textured_dqs_body(tmp_path: pathlib.Path):
+    rig = _find_base_rig()
+    if rig is None:
+        return  # V prostředí bez base_rig.npz přeskočit
+    T = 2
+    q = np.zeros((T, 40), dtype=np.float32)
+    rp = np.tile(np.array([0.0, 0.0, 3.2], dtype=np.float32), (T, 1))
+    rr = np.array([[0.0, np.pi, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32)  # zepředu a zezadu
+    clip = MotionClip(frames=np.arange(T), fps=30.0, q=q, root_pos=rp, root_rot=rr)
+    cam = Camera(width=320, height=480, f=550.0, cx=160.0, cy=240.0)
+    cams = [cam, cam]
+    # Barevný syntetický obrázek (teplý odstín těla)
+    frames = [np.full((480, 320, 3), (120, 155, 200), dtype=np.uint8) for _ in range(T)]
+
+    res = bake_body_texture(rig, clip, cams, frames, resolution=256, n_views=2)
+    assert res.texture_bgr.shape == (256, 256, 3)
+    assert res.coverage_pct > 30.0
+
+    out_dir = tmp_path / "render"
+    paths = render_textured_dqs_sequence(rig, res.texture_bgr, clip, out_dir, width=200, height=300)
+    assert len(paths) == T
+    for p in paths:
+        img = cv2.imread(p)
+        assert img is not None and img.shape == (300, 200, 3)

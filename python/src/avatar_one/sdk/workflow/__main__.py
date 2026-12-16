@@ -989,6 +989,60 @@ def _cmd_import_video(args) -> int:
     return 0
 
 
+def _cmd_bake_body(args) -> int:
+    import cv2
+    import numpy as np
+    from avatar_one.sdk.fit.texture.body_bake import bake_body_texture
+    from avatar_one.sdk.runtime.preview import _find_base_rig, _find_video_for_meta
+
+    tpl = _default_template()
+    rig = _find_base_rig()
+    if rig is None:
+        emit_event("bake.error", "error", 1.0, "nenalezen base_rig.npz")
+        return 1
+    npz_path = pathlib.Path(args.arrays) if args.arrays else (
+        REPO.parent / "ithaca-avatar3" / "data" / "derived" / "avatar" / "meta" / "101-shortclip-pose-mode" / "segments" / "0-105.arrays.npz"
+    )
+    if not npz_path.is_file():
+        emit_event("bake.error", "error", 1.0, f"chybí arrays.npz: {npz_path}")
+        return 1
+    meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
+    v_found = args.video or _find_video_for_meta(meta_dir, meta_dir.name)
+    if not v_found or not pathlib.Path(v_found).is_file():
+        emit_event("bake.error", "error", 1.0, "nenalezeno zdrojové video pro UV bake")
+        return 1
+
+    emit_event("bake.init", "running", 0.15, f"zapékám UV texturu celého 3D těla z {pathlib.Path(v_found).name}")
+    clip = _load_clip_from_arrays_npz(npz_path)
+    cams, _, _, _ = _build_cameras_and_kp2d(tpl, clip, npz_path)
+
+    bone, girth = None, None
+    bs_p = REPO / "data" / "derived" / "editor" / "body" / "body_shape.json"
+    if bs_p.is_file():
+        bs = json.loads(bs_p.read_text(encoding="utf-8"))
+        if bs.get("video") == pathlib.Path(v_found).stem:
+            bone = np.asarray(bs["bone_vec"], dtype=np.float32)
+            girth = np.asarray(bs["girth_vec"], dtype=np.float32)
+
+    cap = cv2.VideoCapture(str(v_found))
+    frames = []
+    for fn in clip.frames:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(fn))
+        ok, bgr = cap.read()
+        frames.append(bgr if (ok and bgr is not None) else np.zeros((720, 1280, 3), dtype=np.uint8))
+    cap.release()
+
+    res = bake_body_texture(rig, clip, cams, frames, bone=bone, girth=girth,
+                            resolution=int(args.resolution), n_views=int(args.views))
+    out_p = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "body_texture_uv.png")
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out_p), res.texture_bgr)
+    emit_event("bake.done", "ok", 1.0,
+               f"UV textura těla zapečena ({res.coverage_pct:.1f}% pokrytí, {res.views_used} pohledů) -> {out_p.name}",
+               {"texture_file": str(out_p), "coverage_pct": res.coverage_pct, "views_used": res.views_used})
+    return 0
+
+
 def _cmd_demo_tour(args) -> int:
     from avatar_one.sdk.workflow.editor_api import EditorController
 
@@ -1067,6 +1121,13 @@ def main() -> None:
     p_iv = sub.add_parser("import-video", help="Importuje a zaregistruje nové zdrojové video (.mp4/.mov)")
     p_iv.add_argument("--video", type=str, required=True, help="Cesta k video souboru")
 
+    p_bb = sub.add_parser("bake-body", help="Zapeče 1K/2K UV texturu celého 3D těla (base_rig.npz) z turnaround videa")
+    p_bb.add_argument("--arrays", type=str, default="", help="Cesta k turnaround .arrays.npz")
+    p_bb.add_argument("--video", type=str, default="", help="Volitelná cesta ke zdrojovému videu")
+    p_bb.add_argument("--resolution", type=int, default=1024)
+    p_bb.add_argument("--views", type=int, default=14)
+    p_bb.add_argument("--out", type=str, default="")
+
     p_dt = sub.add_parser("demo-tour", help="Živá automatická demonstrace běžícího avatar-one-gui přes Control API")
     p_dt.add_argument("--pause", type=float, default=1.8, help="Pauza mezi kroky demonstrace (s)")
 
@@ -1086,6 +1147,7 @@ def main() -> None:
         "run-behavior": _cmd_run_behavior,
         "runtime-demo": _cmd_runtime_demo,
         "import-video": _cmd_import_video,
+        "bake-body": _cmd_bake_body,
         "demo-tour": _cmd_demo_tour,
     }
     if args.cmd in dispatch:

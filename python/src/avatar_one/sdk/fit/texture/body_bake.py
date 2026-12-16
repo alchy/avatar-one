@@ -1,0 +1,384 @@
+"""Skutečné multi-view zapékání UV textury celého 3D těla (`base_rig.npz`) a 100 % námi generovaný 3D UV render libovolného pohybu.
+
+Využívá plnou 20 191-vrcholovou DQS síť (`base_rig.npz`) s její nativní per-corner UV mapou (`uv: 80512 × 2`):
+  1. `bake_body_texture(...)`: z více pohledů turnaround videa (zepředu, boky, zezadu) zapeče čistou
+     UV texturu celého těla (`1024×1024` nebo `2048×2048`) se z-buffer viditelností, facing vahou `(-n_z)^2`
+     a ochranou proti bílému pozadí přes `extract_clean_silhouette`.
+  2. `render_textured_dqs_sequence(...)`: na téže 3D DQS síti s naší zapečenou UV texturou vyrenderuje
+     JAKÝKOLI nový pohyb (`MotionClip/1` – např. chůze `001-walk`, `006-taichi`, gesta) z libovolného úhlu kamery,
+     zcela bez použití pixelů ze zdrojového videa!
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import pathlib
+
+import cv2
+import numpy as np
+import torch
+from scipy.spatial.transform import Rotation
+
+from avatar_one.sdk.core.camera import Camera
+from avatar_one.sdk.core.motion import MotionClip
+from avatar_one.sdk.fit.body_shape import extract_clean_silhouette
+from avatar_one.sdk.nn.mesh import Mesh
+
+
+@dataclass
+class BodyBakeResult:
+    """Výsledek zapékání UV textury celého 3D těla."""
+
+    texture_bgr: np.ndarray     # (H, W, 3) uint8 BGR
+    coverage: np.ndarray        # (H, W) bool
+    coverage_pct: float
+    views_used: int
+
+
+def _load_full_rig_and_uv(rig_path: pathlib.Path | str) -> tuple[Mesh, np.ndarray, np.ndarray]:
+    """Načte plný 20 191-vrcholový DQS `Mesh` a rozloží quady na trojúhelníky `(T_v, T_uv)`."""
+    rp = pathlib.Path(rig_path)
+    d = np.load(rp, allow_pickle=False)
+    F_quad = np.asarray(d["F"], dtype=np.int32)                # (Q, 4)
+    uv_quad = np.asarray(d["uv"], dtype=np.float32).reshape(-1, 4, 2)  # (Q, 4, 2)
+
+    # Rozklad každého quadu [0,1,2,3] na 2 trojúhelníky [0,1,2] a [0,2,3] se shodným UV mapováním
+    t1_v = F_quad[:, [0, 1, 2]]
+    t2_v = F_quad[:, [0, 2, 3]]
+    t1_uv = uv_quad[:, [0, 1, 2], :]
+    t2_uv = uv_quad[:, [0, 2, 3], :]
+
+    T_v = np.concatenate([t1_v, t2_v], axis=0)      # (M, 3)
+    T_uv = np.concatenate([t1_uv, t2_uv], axis=0)   # (M, 3, 2)
+    valid = T_v[:, 1] != T_v[:, 2]
+    T_v = T_v[valid]
+    T_uv = T_uv[valid]
+
+    mesh = Mesh.from_rig(rp, coarse=False, device="cpu")
+    return mesh, T_v, T_uv
+
+
+def _rasterize_uv_atlas(T_uv: np.ndarray, res: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Předpočítá pro každý texel UV mapy `(res, res)` index trojúhelníku a barycentrické váhy."""
+    M = len(T_uv)
+    tri_id = np.full((res, res), -1, dtype=np.int32)
+
+    # UV (u in [0,1], v in [0,1], v=1 nahoře -> y = (1 - v) * (res - 1))
+    px = T_uv[:, :, 0] * (res - 1)
+    py = (1.0 - T_uv[:, :, 1]) * (res - 1)
+
+    for i in range(M):
+        pts = np.round(np.stack([px[i], py[i]], axis=-1)).astype(np.int32)
+        cv2.fillConvexPoly(tri_id, pts, int(i))
+
+    ys, xs = np.where(tri_id >= 0)
+    tids = tri_id[ys, xs]
+
+    # Barycentrické souřadnice všech platných texelů vektorizovaně
+    x0, y0 = px[tids, 0], py[tids, 0]
+    x1, y1 = px[tids, 1], py[tids, 1]
+    x2, y2 = px[tids, 2], py[tids, 2]
+    xf, yf = xs.astype(np.float32), ys.astype(np.float32)
+
+    denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+    denom = np.where(np.abs(denom) < 1e-8, 1e-8, denom)
+    w0 = ((y1 - y2) * (xf - x2) + (x2 - x1) * (yf - y2)) / denom
+    w1 = ((y2 - y0) * (xf - x2) + (x0 - x2) * (yf - y2)) / denom
+    w2 = 1.0 - w0 - w1
+    bary = np.stack([w0, w1, w2], axis=-1).clip(0.0, 1.0)
+    bsum = np.maximum(bary.sum(axis=-1, keepdims=True), 1e-8)
+    bary = (bary / bsum).astype(np.float32)
+    return ys.astype(np.int32), xs.astype(np.int32), tids.astype(np.int32), bary
+
+
+def _render_zbuffer_camera(
+    V_cam: np.ndarray,
+    T_v: np.ndarray,
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    W: int,
+    H: int,
+) -> np.ndarray:
+    """Vypočte hloubkový z-buffer `(H, W)` float32 v rámu kamery (painter's algorithm na trojúhelnících)."""
+    z = np.maximum(V_cam[:, 2], 1e-4)
+    u = fx * V_cam[:, 0] / z + cx
+    v = fy * V_cam[:, 1] / z + cy
+
+    v0 = V_cam[T_v[:, 0]]
+    v1 = V_cam[T_v[:, 1]]
+    v2 = V_cam[T_v[:, 2]]
+    n = np.cross(v1 - v0, v2 - v0)
+    z_tri = (v0[:, 2] + v1[:, 2] + v2[:, 2]) / 3.0
+    front = (n[:, 2] < 0.0) & (z_tri > 0.25)
+    f_idx = np.where(front)[0]
+    order = f_idx[np.argsort(-z_tri[f_idx])]  # odzadu dopředu -> přepisuje bližší hloubkou
+
+    pts2d = np.stack([u, v], axis=-1)
+    tri_pts = np.round(pts2d[T_v[order]]).astype(np.int32)
+    zbuf = np.full((H, W), 1e6, dtype=np.float32)
+    z_vals = z_tri[order]
+    for k in range(len(order)):
+        cv2.fillConvexPoly(zbuf, tri_pts[k], float(z_vals[k]))
+    return zbuf
+
+
+def bake_body_texture(
+    rig_path: pathlib.Path | str,
+    clip: MotionClip,
+    cams: list[Camera],
+    frames_bgr: list[np.ndarray],
+    bone: np.ndarray | None = None,
+    girth: np.ndarray | None = None,
+    resolution: int = 1024,
+    n_views: int = 12,
+) -> BodyBakeResult:
+    """Zapeče 1024×1024 (nebo 2048×2048) UV texturu celého 3D těla z více pohledů videa."""
+    torch.set_num_threads(4)
+    mesh, T_v, T_uv = _load_full_rig_and_uv(rig_path)
+    ys, xs, tids, bary = _rasterize_uv_atlas(T_uv, resolution)
+    tv_tex = T_v[tids]  # (N_tex, 3)
+
+    T = min(clip.T, len(cams), len(frames_bgr))
+    sel = np.unique(np.linspace(0, max(T - 1, 0), min(n_views, T), dtype=int))
+    K = len(sel)
+
+    q_s = torch.tensor(clip.q[sel], dtype=torch.float32)
+    rp_s = torch.tensor(clip.root_pos[sel], dtype=torch.float32)
+    rr_s = torch.tensor(Rotation.from_rotvec(clip.root_rot[sel]).as_matrix(), dtype=torch.float32)
+    H_s = torch.full((K,), float(clip.height), dtype=torch.float32)
+    b_t = torch.tensor(np.asarray(bone, np.float32))[None].expand(K, -1) if bone is not None else None
+    g_t = torch.tensor(np.asarray(girth, np.float32))[None].expand(K, -1) if girth is not None else None
+
+    with torch.no_grad():
+        V_all = mesh.vertices(rr_s, rp_s, q_s, H_s, bone=b_t, girth=g_t).cpu().numpy()
+
+    acc_col = np.zeros((len(ys), 3), dtype=np.float64)
+    acc_w = np.zeros((len(ys),), dtype=np.float64)
+
+    for k_i, t_idx in enumerate(sel):
+        bgr = frames_bgr[t_idx]
+        H_im, W_im = bgr.shape[:2]
+        cam = cams[t_idx]
+        sx = W_im / max(float(cam.width), 1.0)
+        sy = H_im / max(float(cam.height), 1.0)
+        fx, fy = float(cam.f) * sx, float(cam.f) * sy
+        cx, cy = float(cam.cx) * sx, float(cam.cy) * sy
+
+        V_cam = V_all[k_i] @ cam.R.T + cam.t
+        zbuf = _render_zbuffer_camera(V_cam, T_v, fx, fy, cx, cy, W_im, H_im)
+        mesh_hint = (zbuf < 1e5).astype(np.uint8) * 255
+        gt_mask, _ = extract_clean_silhouette(bgr, hint_mask=mesh_hint)
+        # Odstup od okraje masky popředí (chrání před napečením bílého pozadí na hranách!)
+        fg_dist = cv2.distanceTransform((gt_mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
+
+        # Normály trojúhelníků v rámu kamery
+        v0 = V_cam[T_v[:, 0]]
+        v1 = V_cam[T_v[:, 1]]
+        v2 = V_cam[T_v[:, 2]]
+        n_tri = np.cross(v1 - v0, v2 - v0)
+        n_tri = n_tri / np.maximum(np.linalg.norm(n_tri, axis=-1, keepdims=True), 1e-8)
+
+        # 3D poloha a normála každého UV texelu
+        p_tex = (
+            bary[:, 0:1] * V_cam[tv_tex[:, 0]]
+            + bary[:, 1:2] * V_cam[tv_tex[:, 1]]
+            + bary[:, 2:3] * V_cam[tv_tex[:, 2]]
+        )
+        nz_tex = n_tri[tids, 2]
+        facing = np.clip(-nz_tex, 0.0, 1.0)  # >0 = míří ke kameře
+
+        z_tex = p_tex[:, 2]
+        u_tex = fx * p_tex[:, 0] / np.maximum(z_tex, 1e-4) + cx
+        v_tex = fy * p_tex[:, 1] / np.maximum(z_tex, 1e-4) + cy
+
+        ui = np.round(u_tex).astype(np.int32)
+        vi = np.round(v_tex).astype(np.int32)
+        in_bounds = (ui >= 1) & (ui < W_im - 1) & (vi >= 1) & (vi < H_im - 1) & (z_tex > 0.25) & (facing > 0.22)
+
+        idx_ok = np.where(in_bounds)[0]
+        if len(idx_ok) == 0:
+            continue
+        ui_ok, vi_ok = ui[idx_ok], vi[idx_ok]
+        # Z-buffer viditelnost + ochrana masky popředí
+        vis = (z_tex[idx_ok] <= zbuf[vi_ok, ui_ok] + 0.045) & (fg_dist[vi_ok, ui_ok] >= 2.0)
+        idx_vis = idx_ok[vis]
+        if len(idx_vis) == 0:
+            continue
+
+        # Vektorizované bilineární vzorkování barvy z reálného videa (bez limitu SHRT_MAX v cv2.remap)
+        ux = np.clip(u_tex[idx_vis], 0.0, W_im - 1.001)
+        vy = np.clip(v_tex[idx_vis], 0.0, H_im - 1.001)
+        x0 = np.floor(ux).astype(np.int32)
+        y0 = np.floor(vy).astype(np.int32)
+        fx_b = (ux - x0)[:, None]
+        fy_b = (vy - y0)[:, None]
+        c00 = bgr[y0, x0].astype(np.float32)
+        c10 = bgr[y0, x0 + 1].astype(np.float32)
+        c01 = bgr[y0 + 1, x0].astype(np.float32)
+        c11 = bgr[y0 + 1, x0 + 1].astype(np.float32)
+        col = (c00 * (1.0 - fx_b) + c10 * fx_b) * (1.0 - fy_b) + (c01 * (1.0 - fx_b) + c11 * fx_b) * fy_b
+
+        # Váha = ostrost pohledu (facing^3) * jistota uvnitř siluety
+        edge_w = np.clip(fg_dist[vi[idx_vis], ui[idx_vis]] / 10.0, 0.2, 1.0)
+        w = (facing[idx_vis] ** 3) * edge_w
+        acc_col[idx_vis] += col.astype(np.float64) * w[:, None]
+        acc_w[idx_vis] += w
+
+    tex = np.zeros((resolution, resolution, 3), dtype=np.uint8)
+    cov = np.zeros((resolution, resolution), dtype=bool)
+    filled = acc_w > 1e-6
+    tex[ys[filled], xs[filled]] = np.clip(acc_col[filled] / acc_w[filled, None], 0, 255).astype(np.uint8)
+    cov[ys[filled], xs[filled]] = True
+
+    atlas_mask = np.zeros((resolution, resolution), dtype=bool)
+    atlas_mask[ys, xs] = True
+    cov_pct = 100.0 * float(cov.sum()) / max(float(atlas_mask.sum()), 1.0)
+
+    # Jemné dopnění nepokrytých švů/zákrytů pomocí inpaint (zůstává 100 % naše textura!)
+    holes = (atlas_mask & (~cov)).astype(np.uint8) * 255
+    if holes.any() and cov.any():
+        # Nejdřív základní výplň průměrnou barvou kůže/těla do úplně prázdných oblastí a pak inpaint
+        med_col = np.median(tex[cov], axis=0).astype(np.uint8)
+        tex_fill = tex.copy()
+        tex_fill[~cov] = med_col
+        # Inpaint jen v blízkosti pokrytých texelů (do 25 px) pro plynulé přechody švů
+        near_cov = cv2.dilate(cov.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31)))
+        inpaint_mask = cv2.bitwise_and(holes, near_cov)
+        if inpaint_mask.any():
+            tex = cv2.inpaint(tex_fill, inpaint_mask, 5, cv2.INPAINT_TELEA)
+        else:
+            tex = tex_fill
+
+    return BodyBakeResult(texture_bgr=tex, coverage=cov, coverage_pct=round(cov_pct, 2), views_used=K)
+
+
+def render_textured_dqs_sequence(
+    rig_path: pathlib.Path | str,
+    texture_bgr: np.ndarray,
+    clip: MotionClip,
+    out_dir: pathlib.Path | str,
+    bone: np.ndarray | None = None,
+    girth: np.ndarray | None = None,
+    width: int = 440,
+    height: int = 620,
+    cam_yaw_deg: float = 0.0,
+    M_view: np.ndarray | None = None,
+    label: str = "",
+) -> list[str]:
+    """100 % NÁMI GENEROVANÝ 3D UV-texturovaný render libovolného pohybu `clip` s naší zapečenou UV texturou!
+
+    Nepoužívá jediný pixel ze zdrojového videa – deformuje 20k DQS síť kostrou z `clip`,
+    vzorkuje zapečenou `texture_bgr` po UV trojúhelnících s Lambertovým 3D stínováním a perspektivní mřížkou.
+    """
+    torch.set_num_threads(4)
+    mesh, T_v, T_uv = _load_full_rig_and_uv(rig_path)
+    res_h, res_w = texture_bgr.shape[:2]
+
+    # Předpočítáme barvu každého trojúhelníku ze zapečené UV textury (průměr 4 vzorků uvnitř trojúhelníku -> čistá, bez šumu)
+    uv_c = T_uv.mean(axis=1)  # (M, 2)
+    uv_p0 = 0.5 * T_uv[:, 0, :] + 0.5 * uv_c
+    uv_p1 = 0.5 * T_uv[:, 1, :] + 0.5 * uv_c
+    uv_p2 = 0.5 * T_uv[:, 2, :] + 0.5 * uv_c
+    col_acc = np.zeros((len(T_uv), 3), dtype=np.float32)
+    for uv_s in (uv_c, uv_p0, uv_p1, uv_p2):
+        ux = np.clip(np.round(uv_s[:, 0] * (res_w - 1)).astype(np.int32), 0, res_w - 1)
+        vy = np.clip(np.round((1.0 - uv_s[:, 1]) * (res_h - 1)).astype(np.int32), 0, res_h - 1)
+        col_acc += texture_bgr[vy, ux].astype(np.float32)
+    tri_base_bgr = col_acc / 4.0  # (M, 3)
+
+    T = clip.T
+    q_t = torch.tensor(clip.q, dtype=torch.float32)
+    rp_t = torch.tensor(clip.root_pos, dtype=torch.float32)
+    rr_t = torch.tensor(Rotation.from_rotvec(clip.root_rot).as_matrix(), dtype=torch.float32)
+    H_t = torch.full((T,), float(clip.height), dtype=torch.float32)
+    b_t = torch.tensor(np.asarray(bone, np.float32))[None].expand(T, -1) if bone is not None else None
+    g_t = torch.tensor(np.asarray(girth, np.float32))[None].expand(T, -1) if girth is not None else None
+
+    with torch.no_grad():
+        V_all = mesh.vertices(rr_t, rp_t, q_t, H_t, bone=b_t, girth=g_t).cpu().numpy()
+
+    # Převod do 3D pohledového rámu (+X doprava, +Y nahoru, +Z ke kameře)
+    if M_view is None:
+        M_view = np.diag([-1.0, 1.0, -1.0])
+    V_v = np.einsum("ij,tvj->tvi", M_view, V_all)
+    if abs(cam_yaw_deg) > 1e-3:
+        ry = Rotation.from_euler("y", cam_yaw_deg, degrees=True).as_matrix()
+        V_v = np.einsum("ij,tvj->tvi", ry, V_v)
+
+    center_xz = V_v[:, :, [0, 2]].mean(axis=(0, 1))
+    min_y = float(np.nanmin(V_v[:, :, 1]))
+    V_v[:, :, 0] -= center_xz[0]
+    V_v[:, :, 2] -= center_xz[1]
+    V_v[:, :, 1] -= min_y
+
+    # Studiová kamera (3.4 m před postavou, výška 0.92 m)
+    cam_dist = 3.4
+    cam_y = 0.90
+    f = float(height) * 1.45
+    cx, cy = width * 0.5, height * 0.50
+
+    light = np.array([-0.25, 0.45, 0.85], dtype=np.float32)
+    light /= np.linalg.norm(light)
+
+    out_p = pathlib.Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    for old in out_p.glob("t_*.jpg"):
+        old.unlink(missing_ok=True)
+
+    paths: list[str] = []
+    for t in range(T):
+        Vt = V_v[t]
+        studio = np.full((height, width, 3), (22, 26, 34), dtype=np.uint8)
+        # Perspektivní studiová podlaha Y = 0
+        for gz in np.linspace(-2.0, 2.0, 11):
+            p1 = np.array([-2.2, 0.0, gz])
+            p2 = np.array([2.2, 0.0, gz])
+            z1, z2 = cam_dist - p1[2], cam_dist - p2[2]
+            if z1 > 0.3 and z2 > 0.3:
+                u1, v1 = int(cx + f * p1[0] / z1), int(cy - f * (p1[1] - cam_y) / z1)
+                u2, v2 = int(cx + f * p2[0] / z2), int(cy - f * (p2[1] - cam_y) / z2)
+                cv2.line(studio, (u1, v1), (u2, v2), (42, 50, 64), 1, cv2.LINE_AA)
+        for gx in np.linspace(-2.2, 2.2, 13):
+            p1 = np.array([gx, 0.0, -2.0])
+            p2 = np.array([gx, 0.0, 2.0])
+            z1, z2 = cam_dist - p1[2], cam_dist - p2[2]
+            if z1 > 0.3 and z2 > 0.3:
+                u1, v1 = int(cx + f * p1[0] / z1), int(cy - f * (p1[1] - cam_y) / z1)
+                u2, v2 = int(cx + f * p2[0] / z2), int(cy - f * (p2[1] - cam_y) / z2)
+                cv2.line(studio, (u1, v1), (u2, v2), (42, 50, 64), 1, cv2.LINE_AA)
+
+        # Projekce vrcholů
+        zc = np.maximum(cam_dist - Vt[:, 2], 0.25)
+        u = cx + f * Vt[:, 0] / zc
+        v = cy - f * (Vt[:, 1] - cam_y) / zc
+
+        v0 = Vt[T_v[:, 0]]
+        v1 = Vt[T_v[:, 1]]
+        v2 = Vt[T_v[:, 2]]
+        n = np.cross(v1 - v0, v2 - v0)
+        n_u = n / np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-8)
+
+        z_tri = (zc[T_v[:, 0]] + zc[T_v[:, 1]] + zc[T_v[:, 2]]) / 3.0
+        front = (n_u[:, 2] > 0.0) & (z_tri > 0.3)
+        f_idx = np.where(front)[0]
+        order = f_idx[np.argsort(-z_tri[f_idx])]
+
+        ndotl = np.clip(np.einsum("fi,i->f", n_u[order], light), 0.0, 1.0)
+        shade = (0.48 + 0.56 * ndotl).astype(np.float32)
+        cols = np.clip(tri_base_bgr[order] * shade[:, None], 0, 255).astype(np.uint8)
+
+        pts2d = np.stack([u, v], axis=-1)
+        tri_pts = np.round(pts2d[T_v[order]]).astype(np.int32)
+        for k in range(len(order)):
+            c = cols[k]
+            cv2.fillConvexPoly(studio, tri_pts[k], (int(c[0]), int(c[1]), int(c[2])))
+
+        cv2.rectangle(studio, (0, 0), (width, 28), (16, 20, 28), -1)
+        cv2.putText(studio, f"3D UV Avatar (generated) | {label or clip.solver} | fr {int(clip.frames[t])}", (10, 19),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (235, 246, 255), 1, cv2.LINE_AA)
+        out_f = out_p / f"t_{t:04d}.jpg"
+        cv2.imwrite(str(out_f), studio, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        paths.append(str(out_f.resolve()))
+    return paths

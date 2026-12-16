@@ -478,6 +478,33 @@ def export_clip_preview(
     else:
         M_view = S_cv_to_gl @ np.diag([-1.0, -1.0, 1.0])  # diag(-1, +1, -1)
 
+    # 3b) Pokud existuje zapečená UV textura celého 3D těla (`body_texture_uv.png`),
+    # přepíšeme `textured_paths` 100 % NÁMI GENEROVANÝM 3D UV renderem tohoto pohybu!
+    body_uv_path = pathlib.Path(out_path).parent / "body_texture_uv.png"
+    rig_p_uv = _find_base_rig()
+    if body_uv_path.is_file() and rig_p_uv is not None:
+        try:
+            import cv2
+            from avatar_one.sdk.fit.texture.body_bake import render_textured_dqs_sequence
+            tex_bgr = cv2.imread(str(body_uv_path), cv2.IMREAD_COLOR)
+            if tex_bgr is not None:
+                # Načteme uložený tvar těla z `body_shape.json` (pokud není předán)
+                b_sh, g_sh = bone_shape, girth_shape
+                if b_sh is None and g_sh is None:
+                    bs_p = pathlib.Path(out_path).parent / "body" / "body_shape.json"
+                    if bs_p.is_file():
+                        bs_d = json.loads(bs_p.read_text(encoding="utf-8"))
+                        b_sh = np.asarray(bs_d["bone_vec"], dtype=np.float32)
+                        g_sh = np.asarray(bs_d["girth_vec"], dtype=np.float32)
+                textured_paths = render_textured_dqs_sequence(
+                    rig_p_uv, tex_bgr, clip,
+                    out_dir=pathlib.Path(out_path).parent / "textured_frames",
+                    bone=b_sh, girth=g_sh, M_view=M_view,
+                    label=label or clip.solver,
+                )
+        except Exception:
+            pass
+
     pts_v = np.einsum("ij,tkj->tki", M_view, pts_world)
     Aw_v = np.einsum("ij,tcj->tci", M_view, Aw_world)
     Bw_v = np.einsum("ij,tcj->tci", M_view, Bw_world)
