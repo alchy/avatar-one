@@ -495,6 +495,7 @@ void AvatarOneApp::onJobFinished() {
                active_action_tag_ == "bake-body" ||
                active_action_tag_ == "run-behavior" ||
                active_action_tag_ == "infer-nn" ||
+               active_action_tag_ == "gen-motion" ||
                active_action_tag_ == "fit-head" ||
                active_action_tag_ == "render-head") {
         loaded_head_tex_path_.clear();
@@ -591,6 +592,13 @@ void AvatarOneApp::pollControlApi() {
                 args.push_back(resolveOutPath(config_.repo_root, "examples/behaviors/studio_welcome.json"));
                 args.push_back("--out");
                 args.push_back(preview_json_path_);
+            } else if (c.id == "gen-motion") {
+                char ws[16], al[16], ar[16];
+                std::snprintf(ws, sizeof(ws), "%.2f", controls_.walk_speed);
+                std::snprintf(al, sizeof(al), "%.2f", controls_.arm_l_lift);
+                std::snprintf(ar, sizeof(ar), "%.2f", controls_.arm_r_lift);
+                args = {"gen-motion", "--walk-speed", ws, "--arm-l", al, "--arm-r", ar,
+                        "--frames", "60", "--out", preview_json_path_};
             }
             startAction(c.id, args);
         } else if (c.cmd == "screenshot" && !c.path.empty()) {
@@ -956,9 +964,24 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
             });
         }
     } else if (selected_tab_ == 4) {
-        const float b3 = std::min(170.f, (box.w - 12.f) / 3.f);
-        ui.place({box.x, box.y, b3, 30.f});
-        if (ui.button("btn_run_beh", "Run studio_welcome").clicked) {
+        const float b4 = std::min(132.f, (box.w - 18.f) / 4.f);
+        ui.place({box.x, box.y, b4, 30.f});
+        if (ui.button("btn_gen_motion", "Gen Neural").clicked) {
+            char ws[16], al[16], ar[16];
+            std::snprintf(ws, sizeof(ws), "%.2f", controls_.walk_speed);
+            std::snprintf(al, sizeof(al), "%.2f", controls_.arm_l_lift);
+            std::snprintf(ar, sizeof(ar), "%.2f", controls_.arm_r_lift);
+            startAction("gen-motion", {
+                "gen-motion",
+                "--walk-speed", ws,
+                "--arm-l", al,
+                "--arm-r", ar,
+                "--frames", "60",
+                "--out", preview_json_path_,
+            });
+        }
+        ui.place({box.x + (b4 + 6.f), box.y, b4, 30.f});
+        if (ui.button("btn_run_beh", "Studio Cue").clicked) {
             std::vector<std::string> args = {
                 "run-behavior",
                 "--program", resolveOutPath(config_.repo_root, "examples/behaviors/studio_welcome.json"),
@@ -970,11 +993,11 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
             }
             startAction("run-behavior", args);
         }
-        ui.place({box.x + (b3 + 6.f), box.y, b3, 30.f});
-        if (ui.button("btn_rt_demo", "Run Runtime Demo").clicked) {
+        ui.place({box.x + 2.f * (b4 + 6.f), box.y, b4, 30.f});
+        if (ui.button("btn_rt_demo", "RT Demo").clicked) {
             startAction("runtime-demo", {"runtime-demo", "--frames", "60"});
         }
-        ui.place({box.x + 2.f * (b3 + 6.f), box.y, b3, 30.f});
+        ui.place({box.x + 3.f * (b4 + 6.f), box.y, b4, 30.f});
         if (ui.button("btn_export_mp4", "Export MP4").clicked) {
             std::vector<std::string> args = {"export-video", "--avatar", currentAvatarId()};
             if (sel != nullptr && !sel->arrays_path.empty()) {
