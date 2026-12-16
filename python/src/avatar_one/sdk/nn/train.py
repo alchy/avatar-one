@@ -11,9 +11,10 @@ import numpy as np
 import torch
 
 from avatar_one.sdk.core.motion import MotionClip
+from avatar_one.sdk.fit.physics_losses import capsule_self_collision_torch, footprint_map_loss_torch
 from avatar_one.sdk.nn import losses as L
 from avatar_one.sdk.nn import model as FN
-from avatar_one.sdk.nn.kin import Kin
+from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
 from avatar_one.sdk.nn.refine import clean_detections
 
 
@@ -69,9 +70,11 @@ def train_step_teacher(
     kin: Kin,
     w_q: float = 1.0,
     w_contact: float = 0.2,
+    w_collision: float = 2.0,
+    w_footprint: float = 1.0,
     grad_clip: float = 1.0,
 ) -> dict[str, float]:
-    """Jeden trénovací krok destilace FitNet z kanonického `MotionClip/1` (`spacetime/1`)."""
+    """Jeden trénovací krok destilace FitNet z kanonického `MotionClip/1` (`spacetime/1`) s physics losses."""
     model.train()
     dev = inputs["kp_in"].device
     out = model(inputs["kp_in"], inputs["im_in"], inputs["cam_in"], inputs["shape_in"])
@@ -79,6 +82,29 @@ def train_step_teacher(
     c_pts = torch.as_tensor(clip.contact_pts, dtype=torch.float32, device=dev) if clip.contact_pts is not None else None
     loss_dict = L.teacher_loss(out, q_fit, c_pts, kin=kin, w_q=w_q, w_contact=w_contact)
     tot = loss_dict["total"]
+
+    if w_collision > 0.0 or w_footprint > 0.0:
+        q_all, _, _, _, conf = FN.unpack(out["hyp"])
+        w_k = torch.softmax(conf[0], dim=-1)
+        q_hat = (w_k.unsqueeze(-1) * q_all[0]).sum(dim=1)
+        T = q_hat.shape[0]
+        rp_t = torch.as_tensor(np.asarray(clip.root_pos[:T], np.float32), device=dev)
+        rr_t = rotvec_to_R(torch.as_tensor(np.asarray(clip.root_rot[:T], np.float32), device=dev))
+        Ht = torch.full((T,), float(clip.height), dtype=torch.float32, device=dev)
+        Rw, Pw, sf = kin.fk(rr_t, rp_t, q_hat, Ht)
+        kp3 = kin.keypoints(Rw, Pw, sf, Ht)
+        if w_collision > 0.0:
+            l_coll = capsule_self_collision_torch(kp3, kin.kp_names, height=float(clip.height))
+            loss_dict["collision"] = l_coll
+            tot = tot + float(w_collision) * l_coll
+        if w_footprint > 0.0:
+            cf_t = torch.as_tensor(np.asarray(clip.contact_feet[:T], np.float32), device=dev) \
+                if clip.contact_feet is not None and len(clip.contact_feet) >= T else None
+            l_foot = footprint_map_loss_torch(kp3, kin.kp_names, contact_feet=cf_t)
+            loss_dict["footprint"] = l_foot
+            tot = tot + float(w_footprint) * l_foot
+        loss_dict["total"] = tot
+
     if torch.isfinite(tot):
         optimizer.zero_grad()
         tot.backward()

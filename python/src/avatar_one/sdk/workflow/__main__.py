@@ -1258,6 +1258,59 @@ def _cmd_export_video(args) -> int:
     return 0
 
 
+def _cmd_gen_motion(args) -> int:
+    from avatar_one.sdk.nn import (
+        Kin,
+        MotionControlNet,
+        find_default_motion_gen_checkpoint,
+        generate_controlled_clip,
+        load_motion_control_net,
+        train_motion_control_net,
+    )
+    from avatar_one.sdk.runtime.behavior import extract_gestures_from_clip
+    from avatar_one.sdk.runtime.preview import export_clip_preview
+
+    tpl = _default_template()
+    kin = Kin(template=tpl, device="cpu")
+    ckpt_p = find_default_motion_gen_checkpoint(args.ckpt if args.ckpt else None)
+
+    if args.train_arrays:
+        emit_event("motion_gen.train", "running", 0.15, f"trénink MotionControlNet na {len(args.train_arrays)} klipech ({args.train_steps} kroků)")
+        out_ckpt = pathlib.Path(args.ckpt) if args.ckpt else (REPO / "data" / "models" / "motion_gen.pt")
+        net, tr_stats = train_motion_control_net(
+            args.train_arrays, kin=kin, steps=int(args.train_steps), ckpt_out=out_ckpt, threads=2,
+        )
+        emit_event("motion_gen.train", "ok", 0.6,
+                   f"MotionControlNet natrénován (loss {tr_stats['loss_start']:.4f} -> {tr_stats['loss_end']:.4f})", tr_stats)
+    elif ckpt_p is not None:
+        net = load_motion_control_net(ckpt_p, device="cpu")
+    else:
+        net = MotionControlNet(n_dof=kin.rom_lo.shape[0]).eval()
+
+    emit_event("motion_gen.gen", "running", 0.7,
+               f"generování {args.frames} snímků (walk={args.walk_speed:.2f} m/s, turn={args.turn_rate:.2f} rad/s, arm={args.arm_l:.2f}/{args.arm_r:.2f})")
+    clip = generate_controlled_clip(
+        net, kin=kin, n_frames=int(args.frames), fps=float(args.fps),
+        walk_speed=float(args.walk_speed), turn_rate=float(args.turn_rate),
+        arm_l=float(args.arm_l), arm_r=float(args.arm_r),
+        polish_steps=int(args.polish),
+    )
+    gestures = extract_gestures_from_clip(tpl, clip)["gestures"]
+    out_p = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "preview_frames.json")
+    export_clip_preview(
+        tpl, clip, out_p, gestures=gestures,
+        label=f"MotionControlNet (v={args.walk_speed:.1f}m/s, turn={args.turn_rate:.1f})",
+    )
+    meta = clip.meta or {}
+    emit_event("motion_gen.done", "ok", 1.0,
+               f"vygenerováno {clip.T} snímků (coll={meta.get('collision_mm', 0):.1f}mm, foot={meta.get('footprint_err_mm', 0):.1f}mm) -> {out_p.name}",
+               {"preview_file": str(out_p), "frames": int(clip.T),
+                "collision_mm": meta.get("collision_mm", 0.0),
+                "footprint_err_mm": meta.get("footprint_err_mm", 0.0),
+                "walk_map_score": meta.get("walk_map_score", 100.0)})
+    return 0
+
+
 def _cmd_demo_tour(args) -> int:
     from avatar_one.sdk.workflow.editor_api import EditorController
 
@@ -1364,6 +1417,20 @@ def main() -> None:
     p_ev.add_argument("--yaw", type=float, default=0.0, help="Rotace kamery kolem avatara ve stupních")
     p_ev.add_argument("--out", type=str, default="", help="Výstupní .mp4 soubor")
 
+    p_gm = sub.add_parser("gen-motion", help="Neurální generátor bezkolizního 3D pohybu z controls (MotionControlNet)")
+    p_gm.add_argument("--ckpt", type=str, default="", help="Volitelná cesta k motion_gen.pt")
+    p_gm.add_argument("--train-arrays", nargs="*", default=[], help="Volitelné .arrays.npz klipy pro rychlé natrénování")
+    p_gm.add_argument("--train-steps", type=int, default=120)
+    p_gm.add_argument("--walk-speed", type=float, default=0.9, help="Rychlost chůze (m/s)")
+    p_gm.add_argument("--turn-rate", type=float, default=0.0, help="Rychlost otáčení (rad/s)")
+    p_gm.add_argument("--arm-l", type=float, default=0.0, help="Zvednutí levé paže (-1..1)")
+    p_gm.add_argument("--arm-r", type=float, default=0.0, help="Zvednutí pravé paže (-1..1)")
+    p_gm.add_argument("--frames", type=int, default=60)
+    p_gm.add_argument("--fps", type=float, default=30.0)
+    p_gm.add_argument("--polish", type=int, default=15, help="Kroky fyzikálního polish (Self-Collision + Footprint)")
+    p_gm.add_argument("--avatar", type=str, default="", help="Volitelný 3D UV avatar (avatar_100/101/102)")
+    p_gm.add_argument("--out", type=str, default="")
+
     p_dt = sub.add_parser("demo-tour", help="Živá automatická demonstrace běžícího avatar-one-gui přes Control API")
     p_dt.add_argument("--pause", type=float, default=1.8, help="Pauza mezi kroky demonstrace (s)")
 
@@ -1386,6 +1453,7 @@ def main() -> None:
         "import-video": _cmd_import_video,
         "bake-body": _cmd_bake_body,
         "export-video": _cmd_export_video,
+        "gen-motion": _cmd_gen_motion,
         "demo-tour": _cmd_demo_tour,
     }
     if args.cmd in dispatch:

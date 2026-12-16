@@ -436,3 +436,68 @@ def test_masks_cache_spline_iou_and_opencv_fallback(tmp_path):
     m_cv, src = segment_person_opencv(bgr)
     assert src == "studio"
     assert compute_mask_iou(m_cv, m0) > 0.92
+
+
+def test_motion_control_net_train_generate_and_physics(tmp_path):
+    from avatar_one.sdk.core.motion import MotionClip
+    from avatar_one.sdk.nn import (
+        Kin,
+        generate_controlled_clip,
+        load_motion_control_net,
+        train_motion_control_net,
+    )
+
+    kin = Kin()
+    T = 24
+    t = np.linspace(0.0, 0.8, T, dtype=np.float32)
+    q = np.zeros((T, 40), dtype=np.float32)
+    q[:, 0] = 0.05 * np.sin(2.0 * np.pi * t)
+    rp = np.stack([np.zeros(T), np.full(T, 0.94), 0.9 * t], axis=-1).astype(np.float32)
+    rr = np.zeros((T, 3), dtype=np.float32)
+    cf = np.stack([(np.sin(2.0 * np.pi * t) >= 0), (np.sin(2.0 * np.pi * t) < 0)], axis=-1).astype(np.uint8)
+    mc_in = MotionClip(frames=np.arange(T), fps=30.0, q=q, root_pos=rp, root_rot=rr, contact_feet=cf)
+
+    ckpt_p = tmp_path / "motion_gen.pt"
+    net, stats = train_motion_control_net(
+        [mc_in], kin=kin, steps=15, lr=5e-3, hidden=64, ckpt_out=ckpt_p, threads=1,
+    )
+    assert ckpt_p.is_file()
+    assert stats["loss_end"] < stats["loss_start"]
+
+    net2 = load_motion_control_net(ckpt_p)
+    gen = generate_controlled_clip(
+        net2, kin=kin, n_frames=30, fps=30.0,
+        walk_speed=0.9, turn_rate=0.25, arm_l=0.4, arm_r=-0.2, polish_steps=10,
+    )
+    assert gen.T == 30 and gen.q.shape == (30, 40)
+    assert gen.solver == "motion_gen/1"
+    assert gen.meta["collision_mm"] < 5.0
+    assert 0.0 <= gen.meta["walk_map_score"] <= 100.0
+
+    # Při stání (walk_speed=0) musí být nulová kolize i vysoké skóre mapy stop
+    gen_idle = generate_controlled_clip(
+        net2, kin=kin, n_frames=24, fps=30.0,
+        walk_speed=0.0, turn_rate=0.0, arm_l=0.5, arm_r=0.5, polish_steps=10,
+    )
+    assert gen_idle.meta["collision_mm"] < 5.0
+    assert gen_idle.meta["walk_map_score"] >= 85.0
+
+
+def test_gen_motion_cli_exports_preview_json(tmp_path):
+    import json
+    import subprocess
+    import sys
+
+    out_p = tmp_path / "preview_gen.json"
+    env = {"PYTHONPATH": str(REPO / "python" / "src"), "OMP_NUM_THREADS": "1"}
+    cp = subprocess.run(
+        [sys.executable, "-m", "avatar_one.sdk.workflow", "gen-motion",
+         "--walk-speed", "0.8", "--turn-rate", "0.15", "--arm-l", "0.3",
+         "--frames", "20", "--polish", "5", "--out", str(out_p)],
+        capture_output=True, text=True, check=True, env=env,
+    )
+    assert out_p.is_file()
+    prev = json.loads(out_p.read_text(encoding="utf-8"))
+    assert prev["format"] == "ithaca-preview/1"
+    assert prev["n_frames"] == 20
+    assert '"motion_gen.done"' in cp.stdout
