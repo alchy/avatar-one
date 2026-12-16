@@ -12,7 +12,7 @@ import numpy as np
 
 from avatar_one.sdk.core import MotionClip, load_template
 from avatar_one.sdk.events import AvatarIntent
-from avatar_one.sdk.runtime import AvatarRuntime
+from avatar_one.sdk.runtime import AvatarRuntime, apply_foot_locking
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 TPL = load_template(REPO / "templates" / "species" / "human-ragdoll.json")
@@ -63,3 +63,28 @@ def test_workflow_runtime_demo_cli_streams_ndjson():
     assert "ithaca-job-events/1" in schemas
     assert "ithaca-avatar-intent/1" in schemas
     assert "ithaca-avatar-perception/1" in schemas
+
+
+def test_ik_foot_locking_and_state_machine():
+    T = 12
+    q = np.zeros((T, len(TPL.dofs)), dtype=float)
+    q[:, TPL.dof_index("knee_flexion_l")] = 0.25
+    q[:, TPL.dof_index("hip_flexion_l")] = np.linspace(0.0, 0.22, T)  # umělý prokluz levé nohy
+    rp = np.zeros((T, 3), dtype=float)
+    rr = np.zeros((T, 3), dtype=float)
+    cf = np.zeros((T, 2), dtype=bool)
+    cf[:, 0] = True  # levá noha je ukotvena na zemi
+    clip = MotionClip(frames=np.arange(T), fps=30.0, q=q, root_pos=rp, root_rot=rr, contact_feet=cf)
+
+    locked, stats = apply_foot_locking(TPL, clip, strength=0.95, iters=3)
+    assert stats["slip_before_mm"] > 30.0
+    assert stats["slip_after_mm"] < stats["slip_before_mm"] * 0.35
+
+    # Ověření plynulého stavového automatu walk -> idle -> walk
+    rt = AvatarRuntime(TPL, clip=locked, foot_lock=True)
+    f_walk = rt.step(0.05)
+    assert f_walk.perception.active_action == "walk"
+    rt.set_state("idle", blend_s=0.2)
+    f_mid = rt.step(0.1)
+    f_idle = rt.step(0.15)
+    assert abs(float(f_idle.pose.q[TPL.dof_index("knee_flexion_l")])) < 0.05

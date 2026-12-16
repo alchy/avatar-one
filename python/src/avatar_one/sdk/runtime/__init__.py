@@ -78,7 +78,7 @@ class RuntimeFrame:
 class AvatarRuntime:
     """Real-time řídicí smyčka avatara (tělo + hlava/mimika + mozek `AvatarIntent/1`)."""
 
-    def __init__(self, template: Template, clip: MotionClip | None = None, height: float = 1.70):
+    def __init__(self, template: Template, clip: MotionClip | None = None, height: float = 1.70, foot_lock: bool = True):
         self.t = template
         self.height = float(height)
         self.lo, self.hi = template.rom
@@ -86,6 +86,17 @@ class AvatarRuntime:
         self.clip = clip
         self.t_s = 0.0
         self._clip_t = 0.0
+        self.foot_lock = bool(foot_lock)
+        self._loco_state = "walk" if (clip is not None and clip.T > 1) else "idle"
+        self._foot_anchors: list[np.ndarray | None] = [None, None]
+        self._ankle_kix = [
+            template.keypoint_index("ankle_l") if "ankle_l" in [k.name for k in template.keypoints] else -1,
+            template.keypoint_index("ankle_r") if "ankle_r" in [k.name for k in template.keypoints] else -1,
+        ]
+        self._leg_dofs = [
+            [self.dix[n] for n in (f"hip_flexion_{s}", f"hip_adduction_{s}", f"knee_flexion_{s}") if n in self.dix]
+            for s in ("l", "r")
+        ]
 
         # Stav aktivního záměru z mozku
         self._intent: AvatarIntent | None = None
@@ -112,6 +123,19 @@ class AvatarRuntime:
         self._clip_t = 0.0
         self._blend_from_pose = None
         self._blend_duration = 0.0
+        self._foot_anchors = [None, None]
+        self._loco_state = "walk" if (clip is not None and clip.T > 1) else "idle"
+
+    def set_state(self, state: str, blend_s: float = 0.35) -> None:
+        """Plynulý přechod stavového automatu (`idle` <-> `walk` <-> `gesture`)."""
+        st = str(state).lower().strip()
+        if st == self._loco_state:
+            return
+        self._blend_from_pose = self._sample_base_pose()
+        self._blend_elapsed = 0.0
+        self._blend_duration = max(float(blend_s), 0.0)
+        self._loco_state = st
+        self._foot_anchors = [None, None]
 
     def transition_to_clip(self, new_clip: MotionClip, blend_s: float = 0.45) -> None:
         """Plynule přejde z aktuální pózy avatara do pohybu z nového klipu (`blend_s` sekund smoothstep)."""
@@ -120,6 +144,8 @@ class AvatarRuntime:
         self._blend_duration = max(float(blend_s), 0.0)
         self.clip = new_clip
         self._clip_t = 0.0
+        self._foot_anchors = [None, None]
+        self._loco_state = "walk" if (new_clip is not None and new_clip.T > 1) else "idle"
 
     def apply_intent(self, intent: AvatarIntent) -> None:
         """Přijme nový záměr `AvatarIntent/1` (z `cb11` / NDJSON)."""
@@ -129,7 +155,7 @@ class AvatarRuntime:
             self._blink_phase = 1e-4
 
     def _sample_base_pose(self) -> Pose:
-        if self.clip is None or self.clip.T == 0:
+        if self._loco_state == "idle" or self.clip is None or self.clip.T == 0:
             return Pose.neutral(self.t, self.height)
         c = self.clip
         dur = max((c.T - 1) / max(c.fps, 1.0), 1e-3)
@@ -290,6 +316,30 @@ class AvatarRuntime:
         q = np.clip(q, self.lo, self.hi)
         pose_out = Pose(pose.root_pos, pose.root_rot, q, self.height)
 
+        # Real-time IK Foot-Locking proti prokluzu opěrného chodidla (damped Gauss-Newton, 2 iterace)
+        if self.foot_lock and self.clip is not None and self.clip.contact_feet is not None and self.clip.T > 0:
+            dur = max((self.clip.T - 1) / max(self.clip.fps, 1.0), 1e-3)
+            ci = min(int(round(((self._clip_t % dur) * self.clip.fps))), self.clip.T - 1)
+            cf = self.clip.contact_feet[ci]
+            K_cur = keypoint_positions(self.t, pose_out)
+            q_ik = pose_out.q.copy()
+            for side in (0, 1):
+                ki = self._ankle_kix[side]
+                dofs = self._leg_dofs[side]
+                if ki < 0 or not dofs:
+                    continue
+                if bool(cf[side]):
+                    if self._foot_anchors[side] is None:
+                        self._foot_anchors[side] = K_cur[ki].copy()
+                    else:
+                        q_ik = _solve_leg_ik_step(
+                            self.t, pose_out.root_pos, pose_out.root_rot, q_ik, self.height,
+                            ki, dofs, self._foot_anchors[side], self.lo, self.hi, iters=2,
+                        )
+                else:
+                    self._foot_anchors[side] = None
+            pose_out = Pose(pose_out.root_pos, pose_out.root_rot, q_ik, self.height)
+
         # Zpětná vazba pro mozek (`AvatarPerception/1`)
         K = keypoint_positions(self.t, pose_out)
         head_pos = K[self.t.keypoint_index("head_top")].tolist()
@@ -328,3 +378,113 @@ class AvatarRuntime:
             active_action=active_action, speaking=now_speaking,
         )
         return RuntimeFrame(t_s=round(self.t_s, 4), pose=pose_out, face=face, perception=perc, events=events)
+
+
+def _solve_leg_ik_step(
+    template: Template,
+    root_pos: np.ndarray,
+    root_rot: np.ndarray,
+    q: np.ndarray,
+    height: float,
+    ankle_kix: int,
+    leg_dofs: list[int],
+    target_pos: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    iters: int = 3,
+    damping: float = 0.04,
+) -> np.ndarray:
+    """Tlumený Gauss-Newton IK krok pro přitažení opěrného kotníku na cílovou kotvu bez prokluzu."""
+    q_cur = q.copy()
+    eps = 1e-3
+    m = len(leg_dofs)
+    eye = np.eye(m, dtype=float)
+    for _ in range(iters):
+        p0 = keypoint_positions(template, Pose(root_pos, root_rot, q_cur, height))[ankle_kix]
+        err = target_pos - p0
+        if float(np.linalg.norm(err)) < 1e-4:
+            break
+        J = np.zeros((3, m), dtype=float)
+        for j, di in enumerate(leg_dofs):
+            q_p = q_cur.copy()
+            q_p[di] = np.clip(q_p[di] + eps, lo[di], hi[di])
+            dp = q_p[di] - q_cur[di]
+            if abs(dp) < 1e-6:
+                continue
+            p_p = keypoint_positions(template, Pose(root_pos, root_rot, q_p, height))[ankle_kix]
+            J[:, j] = (p_p - p0) / dp
+        dq = np.linalg.solve(J.T @ J + (damping ** 2) * eye, J.T @ err)
+        dq = np.clip(dq, -0.25, 0.25)
+        for j, di in enumerate(leg_dofs):
+            q_cur[di] = float(np.clip(q_cur[di] + dq[j], lo[di], hi[di]))
+    return q_cur
+
+
+def apply_foot_locking(
+    template: Template,
+    clip: MotionClip,
+    strength: float = 0.9,
+    iters: int = 3,
+) -> tuple[MotionClip, dict]:
+    """Post-pass IK Foot-Locking nad `MotionClip`: odstraní prokluz ukotvených chodidel v `contact_feet`.
+
+    Vrací `(nový_clip, stats)` s `slip_before_mm` a `slip_after_mm`.
+    """
+    T = clip.T
+    if T < 2:
+        return clip, {"slip_before_mm": 0.0, "slip_after_mm": 0.0}
+    lo, hi = template.rom
+    dix = {d.name: i for i, d in enumerate(template.dofs)}
+    knames = [k.name for k in template.keypoints]
+    ankle_kix = [
+        template.keypoint_index("ankle_l") if "ankle_l" in knames else -1,
+        template.keypoint_index("ankle_r") if "ankle_r" in knames else -1,
+    ]
+    leg_dofs = [
+        [dix[n] for n in (f"hip_flexion_{s}", f"hip_adduction_{s}", f"knee_flexion_{s}") if n in dix]
+        for s in ("l", "r")
+    ]
+    c_feet = np.asarray(clip.contact_feet, dtype=bool) if clip.contact_feet is not None else np.zeros((T, 2), dtype=bool)
+    q_new = clip.q.copy()
+    slips_before: list[float] = []
+    slips_after: list[float] = []
+
+    for side in (0, 1):
+        ki = ankle_kix[side]
+        dofs = leg_dofs[side]
+        if ki < 0 or not dofs:
+            continue
+        anchor: np.ndarray | None = None
+        for t in range(T):
+            p_orig = keypoint_positions(template, Pose(clip.root_pos[t], clip.root_rot[t], clip.q[t], clip.height))[ki]
+            if bool(c_feet[t, side]):
+                if anchor is None:
+                    anchor = p_orig.copy()
+                else:
+                    slips_before.append(float(np.linalg.norm(p_orig - anchor)))
+                    tgt = (1.0 - strength) * p_orig + strength * anchor
+                    q_new[t] = _solve_leg_ik_step(
+                        template, clip.root_pos[t], clip.root_rot[t], q_new[t], clip.height,
+                        ki, dofs, tgt, lo, hi, iters=iters,
+                    )
+                    p_after = keypoint_positions(template, Pose(clip.root_pos[t], clip.root_rot[t], q_new[t], clip.height))[ki]
+                    slips_after.append(float(np.linalg.norm(p_after - anchor)))
+            else:
+                anchor = None
+
+    out_clip = MotionClip(
+        frames=clip.frames.copy(),
+        fps=clip.fps,
+        q=q_new,
+        root_pos=clip.root_pos.copy(),
+        root_rot=clip.root_rot.copy(),
+        height=clip.height,
+        solver=clip.solver,
+        contact_feet=clip.contact_feet.copy() if clip.contact_feet is not None else None,
+        meta=dict(clip.meta),
+    )
+    stats = {
+        "slip_before_mm": round(1000.0 * float(np.mean(slips_before)), 2) if slips_before else 0.0,
+        "slip_after_mm": round(1000.0 * float(np.mean(slips_after)), 2) if slips_after else 0.0,
+    }
+    return out_clip, stats
