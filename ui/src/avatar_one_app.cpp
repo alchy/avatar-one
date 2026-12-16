@@ -161,6 +161,24 @@ void AvatarOneApp::syncOverlayImage() {
     }
 }
 
+const char* AvatarOneApp::currentAvatarId() const {
+    static constexpr const char* kAvatars[3] = {"avatar_100", "avatar_101", "avatar_102"};
+    return kAvatars[std::clamp(avatar_index_, 0, 2)];
+}
+
+void AvatarOneApp::cycleAvatar(bool busy) {
+    avatar_index_ = (avatar_index_ + 1) % 3;
+    if (busy) return;
+    if (const ClipEntry* sel = catalog_.selected(); sel != nullptr && !sel->arrays_path.empty()) {
+        startAction("export-preview", {
+            "export-preview",
+            "--arrays", sel->arrays_path,
+            "--avatar", currentAvatarId(),
+            "--out", preview_json_path_,
+        });
+    }
+}
+
 void AvatarOneApp::startAction(const std::string& tag, const std::vector<std::string>& args) {
     if (runner_.running()) return;
     active_action_tag_ = tag;
@@ -323,7 +341,12 @@ void AvatarOneApp::pollControlApi() {
                     catalog_.selected_index = i;
                     controls_.clip_path = entry.arrays_path;
                     if (!runner_.running() && !entry.arrays_path.empty()) {
-                        startAction("export-preview", {"export-preview", "--arrays", entry.arrays_path, "--out", preview_json_path_});
+                        startAction("export-preview", {
+                            "export-preview",
+                            "--arrays", entry.arrays_path,
+                            "--avatar", currentAvatarId(),
+                            "--out", preview_json_path_,
+                        });
                     }
                     break;
                 }
@@ -450,23 +473,34 @@ void AvatarOneApp::drawClipSelector(Ui& ui, Box box, bool busy) {
         std::snprintf(label, sizeof(label), "Clip: none loaded (click Scan Real Clips)");
     }
 
-    ui.place({box.x, box.y + 4.f, std::max(180.f, box.w - 310.f), 22.f});
+    ui.place({box.x, box.y + 4.f, std::max(140.f, box.w - 386.f), 22.f});
     ui.textFont(Font::Label, label, sel != nullptr ? Ink::Text : Ink::Hint);
 
-    const float rx = box.x + box.w - 304.f;
-    ui.place({rx, box.y, 64.f, 26.f});
+    const float rx = box.x + box.w - 380.f;
+    ui.place({rx, box.y, 56.f, 26.f});
     if (ui.button("btn_clip_prev", "< Prev").clicked && !catalog_.clips.empty()) {
         catalog_.selectPrev();
         if (const ClipEntry* c = catalog_.selected()) controls_.clip_path = c->arrays_path;
     }
-    ui.place({rx + 70.f, box.y, 64.f, 26.f});
+    ui.place({rx + 60.f, box.y, 56.f, 26.f});
     if (ui.button("btn_clip_next", "Next >").clicked && !catalog_.clips.empty()) {
         catalog_.selectNext();
         if (const ClipEntry* c = catalog_.selected()) controls_.clip_path = c->arrays_path;
     }
-    ui.place({rx + 140.f, box.y, 164.f, 26.f});
+    char av_lbl[32];
+    std::snprintf(av_lbl, sizeof(av_lbl), "Av: %s", currentAvatarId() + 7);
+    ui.place({rx + 120.f, box.y, 82.f, 26.f});
+    if (ui.button("btn_cycle_avatar", av_lbl).clicked) {
+        cycleAvatar(busy);
+    }
+    ui.place({rx + 206.f, box.y, 174.f, 26.f});
     if (ui.button("btn_load_3d", "Load 3D Preview").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
-        startAction("export-preview", {"export-preview", "--arrays", sel->arrays_path, "--out", preview_json_path_});
+        startAction("export-preview", {
+            "export-preview",
+            "--arrays", sel->arrays_path,
+            "--avatar", currentAvatarId(),
+            "--out", preview_json_path_,
+        });
     }
 }
 
@@ -477,10 +511,17 @@ void AvatarOneApp::drawGestureController(Ui& ui, Box box, bool busy) {
     const float col1 = box.x;
     const float col2 = box.x + cw + gap;
 
-    // Row 0: Treadmill toggle + Walk speed
-    ui.place({col1, y + 12.f, cw, 24.f});
+    // Row 0: Treadmill toggle + Avatar switcher | Walk speed
+    const float half_c1 = (cw - 6.f) * 0.5f;
+    ui.place({col1, y + 12.f, half_c1, 24.f});
     if (ui.button("btn_treadmill", controls_.treadmill_mode ? "Treadmill: ON" : "Treadmill: OFF").clicked) {
         controls_.treadmill_mode = !controls_.treadmill_mode;
+    }
+    char av_btn[32];
+    std::snprintf(av_btn, sizeof(av_btn), "Avatar: %s", currentAvatarId() + 7);
+    ui.place({col1 + half_c1 + 6.f, y + 12.f, half_c1, 24.f});
+    if (ui.button("btn_studio_avatar", av_btn).clicked) {
+        cycleAvatar(busy);
     }
     drawMatrixSlider(ui, "sl_walk_spd", "Walk speed (x)", controls_.walk_speed,
                      SliderSpec{0.f, 2.5f, 1.f, "%.2fx"}, {col2, y, cw, 38.f});
@@ -686,7 +727,12 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
         }
         ui.place({box.x + 325.f, box.y, 165.f, 30.f});
         if (ui.button("btn_cmp_st", "Compare: spacetime/1").clicked && sel != nullptr && !sel->arrays_path.empty()) {
-            startAction("export-preview", {"export-preview", "--arrays", sel->arrays_path, "--out", preview_json_path_});
+            startAction("export-preview", {
+                "export-preview",
+                "--arrays", sel->arrays_path,
+                "--avatar", currentAvatarId(),
+                "--out", preview_json_path_,
+            });
         }
     } else if (selected_tab_ == 4) {
         ui.place({box.x, box.y, 195.f, 30.f});
@@ -858,7 +904,12 @@ void AvatarOneApp::draw(Ui& ui) {
                 catalog_.selected_index = ci;
                 controls_.clip_path = c.arrays_path;
                 if (!busy && !c.arrays_path.empty()) {
-                    startAction("export-preview", {"export-preview", "--arrays", c.arrays_path, "--out", preview_json_path_});
+                    startAction("export-preview", {
+                        "export-preview",
+                        "--arrays", c.arrays_path,
+                        "--avatar", currentAvatarId(),
+                        "--out", preview_json_path_,
+                    });
                 }
             }
             y += 24.f;

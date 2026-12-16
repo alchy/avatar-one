@@ -28,6 +28,8 @@ public:
 
 private:
     void startAction(const std::string& tag, const std::vector<std::string>& args);
+    const char* currentAvatarId() const;
+    void cycleAvatar(bool busy);
     void onJobFinished();
     void reloadOutputsFromDisk();
     void checkDiskAutoReload();
@@ -53,6 +55,7 @@ private:
     EditorCtl ctl_;
 
     int selected_tab_ = 0;  // 0=Import, 1=Body&Motion, 2=Head&Mimic, 3=TrainNN, 4=3DStudio
+    int avatar_index_ = 1;  // 0=avatar_100, 1=avatar_101, 2=avatar_102
     double last_time_ = 0.0;
     double last_state_write_time_ = -1.0;
     double last_mtime_check_time_ = -1.0;
