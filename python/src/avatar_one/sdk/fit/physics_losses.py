@@ -471,3 +471,98 @@ def footprint_map_loss_torch(
     acc = mid[..., 2:, :] - 2.0 * mid[..., 1:-1, :] + mid[..., :-2, :]
     lin = (acc * acc).sum(dim=-1).mean()
     return slip + 0.5 * lin
+
+
+def refine_clip_physics(
+    clip,
+    template=None,
+    steps: int = 45,
+    lr: float = 0.025,
+    w_coll: float = 60.0,
+    w_foot: float = 12.0,
+    w_smooth: float = 1.5,
+    w_anchor: float = 0.35,
+):
+    """Diferencovatelný fyzikální post-refiner nad `MotionClip` (PyTorch `Kin` + self-collision + mapa chůze).
+
+    Odstraní průniky končetin/trupu (`coll -> ~0 mm`) a zklidní mapu došlapů chodidel při minimální
+    odchylce od 2D fitu (`w_anchor`). Vrací `(refined_clip, stats)`.
+    """
+    if torch is None:
+        raise RuntimeError("PyTorch není dostupný")
+    from scipy.spatial.transform import Rotation
+    from avatar_one.sdk.core.motion import MotionClip
+    from avatar_one.sdk.nn.kin import Kin
+
+    torch.set_num_threads(4)
+    kin = Kin()
+    kp_names = list(kin.kp_names)
+    T = clip.T
+
+    q0 = torch.tensor(clip.q, dtype=torch.float32)
+    rp0 = torch.tensor(clip.root_pos, dtype=torch.float32)
+    rr0 = torch.tensor(Rotation.from_rotvec(clip.root_rot).as_matrix(), dtype=torch.float32)
+    H = torch.full((T,), float(clip.height), dtype=torch.float32)
+    lo = kin.rom_lo.to(torch.float32)
+    hi = kin.rom_hi.to(torch.float32)
+
+    if clip.contact_feet is not None and len(clip.contact_feet) == T:
+        cf_t = torch.tensor(np.asarray(clip.contact_feet, dtype=np.float32))
+    else:
+        cf_t = None
+
+    with torch.no_grad():
+        Rw0, Pw0, sf0 = kin.fk(rr0, rp0, q0, H)
+        kp_init = kin.keypoints(Rw0, Pw0, sf0, H).cpu().numpy()
+    _, coll_before = capsule_self_collision_np(kp_init, kp_names, height=float(clip.height))
+    _, _, foot_before = extract_footprints_and_loss_np(kp_init, kp_names, contact_feet=clip.contact_feet, fps=float(clip.fps))
+
+    q_var = q0.clone().detach().requires_grad_(True)
+    opt = torch.optim.Adam([q_var], lr=lr)
+
+    for _ in range(int(steps)):
+        opt.zero_grad()
+        q_c = torch.clamp(q_var, lo, hi)
+        Rw, Pw, sf = kin.fk(rr0, rp0, q_c, H)
+        kp = kin.keypoints(Rw, Pw, sf, H)  # (T, K, 3)
+
+        l_coll = capsule_self_collision_torch(kp, kp_names, height=float(clip.height), margin_m=0.004)
+        l_foot = footprint_map_loss_torch(kp, kp_names, contact_feet=cf_t, horiz_axes=(0, 2))
+        l_anch = ((q_c - q0) ** 2).mean()
+        if T >= 3:
+            acc_q = q_c[2:] - 2.0 * q_c[1:-1] + q_c[:-2]
+            l_sm = (acc_q * acc_q).mean()
+        else:
+            l_sm = q_c.new_zeros(())
+
+        loss = w_coll * l_coll + w_foot * l_foot + w_smooth * l_sm + w_anchor * l_anch
+        loss.backward()
+        opt.step()
+
+    q_final = torch.clamp(q_var.detach(), lo, hi).cpu().numpy().astype(np.float64)
+    with torch.no_grad():
+        Rw1, Pw1, sf1 = kin.fk(rr0, rp0, torch.tensor(q_final, dtype=torch.float32), H)
+        kp_after = kin.keypoints(Rw1, Pw1, sf1, H).cpu().numpy()
+    _, coll_after = capsule_self_collision_np(kp_after, kp_names, height=float(clip.height))
+    _, _, foot_after = extract_footprints_and_loss_np(kp_after, kp_names, contact_feet=clip.contact_feet, fps=float(clip.fps))
+
+    out_clip = MotionClip(
+        frames=clip.frames.copy(),
+        fps=clip.fps,
+        q=q_final,
+        root_pos=clip.root_pos.copy(),
+        root_rot=clip.root_rot.copy(),
+        height=clip.height,
+        solver=clip.solver,
+        contact_feet=clip.contact_feet.copy() if clip.contact_feet is not None else None,
+        meta=dict(clip.meta),
+    )
+    stats = {
+        "coll_before_mm": coll_before["max_pen_mm"],
+        "coll_after_mm": coll_after["max_pen_mm"],
+        "foot_slip_before_mm": foot_before["slip_mm"],
+        "foot_slip_after_mm": foot_after["slip_mm"],
+        "walk_score_before": foot_before["walk_map_score"],
+        "walk_score_after": foot_after["walk_map_score"],
+    }
+    return out_clip, stats

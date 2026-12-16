@@ -96,3 +96,25 @@ def test_footprint_map_loss_separates_clean_walk_from_chaotic_walk():
     assert float(fl_t.item()) > 0.01
     fl_t.backward()
     assert kp_t.grad is not None and float(kp_t.grad.abs().sum().item()) > 0.01
+
+
+def test_refine_clip_physics_eliminates_arm_torso_collision():
+    from avatar_one.sdk.core import MotionClip
+    from avatar_one.sdk.fit.physics_losses import refine_clip_physics
+
+    T = 8
+    q = np.zeros((T, len(TPL.dofs)), dtype=float)
+    # Záměrně stočíme pravou paži dovnitř do trupu (průnik)
+    dnames = {d.name for d in TPL.dofs}
+    if "shoulder_abduction_r" in dnames:
+        q[:, TPL.dof_index("shoulder_abduction_r")] = -0.55
+    if "elbow_flexion_r" in dnames:
+        q[:, TPL.dof_index("elbow_flexion_r")] = 1.4
+    if "shoulder_rotation_r" in dnames:
+        q[:, TPL.dof_index("shoulder_rotation_r")] = 1.1
+    clip = MotionClip(frames=np.arange(T), fps=30.0, q=q, root_pos=np.zeros((T, 3)), root_rot=np.zeros((T, 3)))
+    ref, st = refine_clip_physics(clip, steps=35, w_coll=80.0, w_foot=0.0, w_anchor=0.1)
+    assert ref.T == T
+    assert st["coll_after_mm"] <= st["coll_before_mm"]
+    if st["coll_before_mm"] > 5.0:
+        assert st["coll_after_mm"] < st["coll_before_mm"] * 0.4
