@@ -213,6 +213,15 @@ void drawAvatarPreview3D(
         drawFootAnchor(clip->left_foot_index, pf.contact_feet[0]);
         drawFootAnchor(clip->right_foot_index, pf.contact_feet[1]);
 
+        // Footprint map (L/R floor contact trail) for walking linearity & slip inspection
+        if (!clip->footprints.empty()) {
+            for (const auto& fm : clip->footprints) {
+                const Pt fp = project3D({fm.x - ref_x, floor_rel_y, fm.z - ref_z}, cam_yaw, cam_pitch, bcx, bcy, bscale);
+                const Ink f_ink = (fm.slip_mm > 15.0f) ? Ink::Rose : (fm.foot == 0 ? Ink::Aqua : Ink::Apricot);
+                c.disc(fp, 3.0f, f_ink);
+            }
+        }
+
         if (!draw_outline_only && opts.show_capsules && !pf.capsules.empty()) {
             struct DrawCap {
                 Proj3D a;

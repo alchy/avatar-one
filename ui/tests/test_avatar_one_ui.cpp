@@ -293,9 +293,15 @@ TEST_CASE("Milestone 3: category filter, multi-select, treadmill scroll, contact
         "solver": "spacetime/1",
         "mean_iou_pct": 83.4,
         "mean_kp_err_px": 6.9,
+        "collision_mm": 1.2,
+        "footprint_err_mm": 4.5,
         "fps": 30.0,
         "keypoint_names": ["pelvis", "ankle_l", "ankle_r"],
         "edges": [[0, 1], [0, 2]],
+        "footprints": [
+            {"frame": 0, "foot": "L", "xz": [0.10, 0.00], "slip_mm": 2.1},
+            {"frame": 1, "foot": "R", "xz": [-0.10, 0.35], "slip_mm": 3.4}
+        ],
         "frames": [
             {"frame": 0, "kp": [[-0.4, 1.0, 0.0], [0.1, 0.05, 0.0], [-0.1, 0.05, 0.0]], "contact_feet": [1.0, 0.0], "root_vel_xz": [0.0, 1.2]},
             {"frame": 1, "kp": [[0.4, 1.0, 0.04], [0.1, 0.05, 0.0], [-0.1, 0.10, 0.05]], "contact_feet": [1.0, 0.0], "root_vel_xz": [0.0, 1.2]}
@@ -305,6 +311,12 @@ TEST_CASE("Milestone 3: category filter, multi-select, treadmill scroll, contact
     CHECK(clip.solver == "spacetime/1");
     CHECK(clip.mean_iou_pct == doctest::Approx(83.4f));
     CHECK(clip.mean_kp_err_px == doctest::Approx(6.9f));
+    CHECK(clip.collision_mm == doctest::Approx(1.2f));
+    CHECK(clip.footprint_err_mm == doctest::Approx(4.5f));
+    REQUIRE(clip.footprints.size() == 2);
+    CHECK(clip.footprints[0].foot == 0);
+    CHECK(clip.footprints[1].foot == 1);
+    CHECK(clip.footprints[1].z == doctest::Approx(0.35f));
     CHECK(clip.center_x == doctest::Approx(0.0f));
     CHECK(clip.left_foot_index == 1);
     CHECK(clip.right_foot_index == 2);

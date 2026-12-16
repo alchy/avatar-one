@@ -212,6 +212,8 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
         if (parsed.fps <= 1e-3f) parsed.fps = 30.0f;
         parsed.mean_iou_pct = static_cast<float>(getNum(j, "mean_iou_pct", getNum(j, "iou_pct", 0.0)));
         parsed.mean_kp_err_px = static_cast<float>(getNum(j, "mean_kp_err_px", getNum(j, "kp_err_px", 0.0)));
+        parsed.collision_mm = static_cast<float>(getNum(j, "collision_mm", 0.0));
+        parsed.footprint_err_mm = static_cast<float>(getNum(j, "footprint_err_mm", 0.0));
         if (j.contains("metrics") && j["metrics"].is_object()) {
             const auto& mt = j["metrics"];
             if (parsed.mean_iou_pct <= 0.0f) {
@@ -219,6 +221,12 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
             }
             if (parsed.mean_kp_err_px <= 0.0f) {
                 parsed.mean_kp_err_px = static_cast<float>(getNum(mt, "kp_err_px", getNum(mt, "mean_kp_err_px", 0.0)));
+            }
+            if (parsed.collision_mm <= 0.0f) {
+                parsed.collision_mm = static_cast<float>(getNum(mt, "collision_mm", 0.0));
+            }
+            if (parsed.footprint_err_mm <= 0.0f) {
+                parsed.footprint_err_mm = static_cast<float>(getNum(mt, "footprint_err_mm", 0.0));
             }
         }
 
@@ -375,7 +383,55 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
             }
         }
 
+        if (j.contains("footprints") && j["footprints"].is_array()) {
+            for (const auto& fp : j["footprints"]) {
+                if (!fp.is_object()) continue;
+                FootprintMark fm;
+                fm.frame = getInt(fp, "frame", 0);
+                if (fp.contains("foot") && fp["foot"].is_string()) {
+                    const std::string fs = toLower(fp["foot"].get<std::string>());
+                    fm.foot = (fs == "r" || fs == "right") ? 1 : 0;
+                } else {
+                    fm.foot = getInt(fp, "foot", 0) != 0 ? 1 : 0;
+                }
+                std::array<float, 2> xz{0.f, 0.f};
+                if (fp.contains("xz") && parseVec2(fp["xz"], xz)) {
+                    fm.x = xz[0];
+                    fm.z = xz[1];
+                } else if (fp.contains("pos") && parseVec2(fp["pos"], xz)) {
+                    fm.x = xz[0];
+                    fm.z = xz[1];
+                } else {
+                    fm.x = static_cast<float>(getNum(fp, "x", 0.0));
+                    fm.z = static_cast<float>(getNum(fp, "z", 0.0));
+                }
+                fm.slip_mm = static_cast<float>(getNum(fp, "slip_mm", 0.0));
+                parsed.footprints.push_back(fm);
+            }
+        }
+
         if (parsed.frames.empty()) return false;
+
+        // Derive fallback footprints from contact_feet + ankle positions if not explicitly provided
+        if (parsed.footprints.empty() && (parsed.left_foot_index >= 0 || parsed.right_foot_index >= 0)) {
+            int last_f[2] = {-10, -10};
+            const int f_idx[2] = {parsed.left_foot_index, parsed.right_foot_index};
+            for (int t = 0; t < static_cast<int>(parsed.frames.size()); ++t) {
+                const auto& fr = parsed.frames[static_cast<size_t>(t)];
+                for (int side = 0; side < 2; ++side) {
+                    if (f_idx[side] >= 0 && f_idx[side] < static_cast<int>(fr.joints.size()) &&
+                        fr.contact_feet[static_cast<size_t>(side)] > 0.5f && (t - last_f[side]) >= 6) {
+                        FootprintMark fm;
+                        fm.frame = t;
+                        fm.foot = side;
+                        fm.x = fr.joints[static_cast<size_t>(f_idx[side])][0];
+                        fm.z = fr.joints[static_cast<size_t>(f_idx[side])][2];
+                        parsed.footprints.push_back(fm);
+                        last_f[side] = t;
+                    }
+                }
+            }
+        }
 
         // Compute horizontal trajectory midpoint for 1:1 non-treadmill video comparison
         float min_rx = 1e9f, max_rx = -1e9f, min_rz = 1e9f, max_rz = -1e9f;

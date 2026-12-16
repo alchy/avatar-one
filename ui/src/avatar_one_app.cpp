@@ -65,8 +65,8 @@ AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig co
 
     viewport_3d_ = std::make_unique<ithaca::view3d::Viewport>(services_);
     viewport_3d_->setBackground({0.10f, 0.12f, 0.16f, 1.0f});
-    camera_3d_.target = {0.0f, 0.90f, 0.0f};
-    camera_3d_.distance = 2.85f;
+    camera_3d_.target = {0.0f, 0.92f, 0.0f};
+    camera_3d_.distance = 3.50f;
     camera_3d_.fov_y_deg = 36.0f;
     camera_3d_.yaw = 0.0f;
     camera_3d_.pitch = 0.0f;
@@ -143,9 +143,35 @@ void AvatarOneApp::reloadMesh3DFromDisk() {
         tex_path = resolveOutPath(config_.repo_root, tex_path);
     }
     if (std::filesystem::exists(tex_path, ec)) {
-        auto res = services_.images().load(tex_path);
-        if (res.ok()) {
-            body_uv_tex_id_ = res.value();
+        // Force fully opaque alpha (255) on all texels so the shader never discards surface pixels
+        std::ifstream tfs(tex_path, std::ios::binary | std::ios::ate);
+        bool loaded_opaque = false;
+        if (tfs) {
+            const auto sz = tfs.tellg();
+            if (sz > 0) {
+                std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+                tfs.seekg(0);
+                if (tfs.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+                    auto dec = ithaca::io::decodeImage(bytes.data(), bytes.size(), ithaca::io::PixelFormat::Rgba8);
+                    if (dec.ok()) {
+                        ithaca::io::Image img = std::move(dec.value());
+                        for (size_t i = 3; i < img.pixels.size(); i += 4) {
+                            img.pixels[i] = 255;
+                        }
+                        auto res = services_.images().create(img);
+                        if (res.ok()) {
+                            body_uv_tex_id_ = res.value();
+                            loaded_opaque = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!loaded_opaque) {
+            auto res = services_.images().load(tex_path);
+            if (res.ok()) {
+                body_uv_tex_id_ = res.value();
+            }
         }
     }
 
@@ -224,6 +250,31 @@ void AvatarOneApp::drawViewport3D(Ui& ui, Box box) {
         lines[i].points = pts.data() + i * 2;
     }
     viewport_3d_->setPolylines(lines.data(), lines.size());
+
+    // Render Footprint Map (L/R footsteps on the 3D floor Y=0.006m) via PointMarker
+    std::vector<ithaca::view3d::PointMarker> fp_markers;
+    if (!preview_clip_.footprints.empty()) {
+        const float cx = controls_.treadmill_mode ? 0.0f : preview_clip_.center_x;
+        const float cz = controls_.treadmill_mode ? 0.0f : preview_clip_.center_z;
+        fp_markers.reserve(preview_clip_.footprints.size());
+        uint32_t pid = 100;
+        for (const auto& fm : preview_clip_.footprints) {
+            ithaca::view3d::PointMarker pm;
+            pm.id = pid++;
+            pm.position = {fm.x - cx - ox, 0.006f, fm.z - cz - oz};
+            if (fm.slip_mm > 15.0f) {
+                pm.color = {0.95f, 0.25f, 0.28f, 0.95f};  // red warning for foot slip
+            } else if (fm.foot == 0) {
+                pm.color = {0.20f, 0.85f, 0.80f, 0.90f};  // cyan-teal Left foot
+            } else {
+                pm.color = {0.98f, 0.72f, 0.22f, 0.90f};  // amber Right foot
+            }
+            pm.size_px = (std::abs(fm.frame - playback_.frame_index) <= 2) ? 11.0f : 7.0f;
+            pm.locked = true;
+            fp_markers.push_back(pm);
+        }
+    }
+    viewport_3d_->setPoints(fp_markers.data(), fp_markers.size(), ithaca::view3d::Occluded::Dim);
 
     const auto ev = viewport_3d_->draw(ui, "avatar_gl_vp", box, camera_3d_);
     if (ev.camera_changed) {
@@ -1186,12 +1237,14 @@ void AvatarOneApp::draw(Ui& ui) {
             ropts);
     }
 
-    // Status bar (includes real IoU / kp_err metrics when available)
+    // Status bar (includes real IoU / kp_err / collision_mm / footprint_err_mm metrics when available)
     const Box sb = layout.row(3);
-    char metrics_buf[96] = "";
-    if (preview_clip_.mean_iou_pct > 0.0f || preview_clip_.mean_kp_err_px > 0.0f) {
-        std::snprintf(metrics_buf, sizeof(metrics_buf), " | IoU=%.1f%% kp=%.1fpx",
-                      preview_clip_.mean_iou_pct, preview_clip_.mean_kp_err_px);
+    char metrics_buf[140] = "";
+    if (preview_clip_.mean_iou_pct > 0.0f || preview_clip_.mean_kp_err_px > 0.0f ||
+        preview_clip_.collision_mm > 0.0f || preview_clip_.footprint_err_mm > 0.0f) {
+        std::snprintf(metrics_buf, sizeof(metrics_buf), " | IoU=%.1f%% kp=%.1fpx coll=%.1fmm foot=%.1fmm",
+                      preview_clip_.mean_iou_pct, preview_clip_.mean_kp_err_px,
+                      preview_clip_.collision_mm, preview_clip_.footprint_err_mm);
     }
     char sbuf[256];
     std::snprintf(sbuf, sizeof(sbuf), "Tab: %s | Job: %s | 3D: %s (%d fr%s) | Treadmill: %s",
