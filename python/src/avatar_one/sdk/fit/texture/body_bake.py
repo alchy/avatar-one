@@ -329,10 +329,10 @@ def render_textured_dqs_sequence(
     for old in out_p.glob("t_*.jpg"):
         old.unlink(missing_ok=True)
 
-    # Předpřipravené studiové pozadí s jemným vertikálním přechodem + perspektivní podlahová mřížka Y = 0
+    # Předpřipravené studiové pozadí s jemným vertikálním přechodem (BGR = chladná studiová modrošedá) + podlahová mřížka Y = 0
     y_grad = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None, None]
-    top_col = np.array([28, 33, 44], dtype=np.float32)
-    bot_col = np.array([15, 18, 24], dtype=np.float32)
+    top_col = np.array([48, 36, 28], dtype=np.float32)
+    bot_col = np.array([26, 20, 16], dtype=np.float32)
     bg_studio = np.broadcast_to(top_col * (1.0 - y_grad) + bot_col * y_grad, (height, width, 3)).astype(np.uint8).copy()
     grid_x = max(2.4, float(np.ceil(max_abs_x + 0.8)))
     for gz in np.linspace(-2.0, 2.0, 11):
@@ -340,13 +340,13 @@ def render_textured_dqs_sequence(
         z1, z2 = cam_dist - p1[2], cam_dist - p2[2]
         if z1 > 0.3 and z2 > 0.3:
             cv2.line(bg_studio, (int(cx + f * p1[0] / z1), int(cy - f * (p1[1] - cam_y) / z1)),
-                     (int(cx + f * p2[0] / z2), int(cy - f * (p2[1] - cam_y) / z2)), (44, 52, 68), 1, cv2.LINE_AA)
+                     (int(cx + f * p2[0] / z2), int(cy - f * (p2[1] - cam_y) / z2)), (74, 58, 46), 1, cv2.LINE_AA)
     for gx in np.linspace(-grid_x, grid_x, 15):
         p1, p2 = np.array([gx, 0.0, -2.0]), np.array([gx, 0.0, 2.0])
         z1, z2 = cam_dist - p1[2], cam_dist - p2[2]
         if z1 > 0.3 and z2 > 0.3:
             cv2.line(bg_studio, (int(cx + f * p1[0] / z1), int(cy - f * (p1[1] - cam_y) / z1)),
-                     (int(cx + f * p2[0] / z2), int(cy - f * (p2[1] - cam_y) / z2)), (44, 52, 68), 1, cv2.LINE_AA)
+                     (int(cx + f * p2[0] / z2), int(cy - f * (p2[1] - cam_y) / z2)), (74, 58, 46), 1, cv2.LINE_AA)
 
     paths: list[str] = []
     for t in range(T):
@@ -363,8 +363,8 @@ def render_textured_dqs_sequence(
         ry = max(5, int(0.075 * f / z_sh))
         if 0 <= su < width and 0 <= sv < height:
             sh_layer = studio.copy()
-            cv2.ellipse(sh_layer, (su, sv), (rx, ry), 0, 0, 360, (6, 8, 12), -1, cv2.LINE_AA)
-            cv2.ellipse(sh_layer, (su, sv), (int(rx * 0.62), int(ry * 0.62)), 0, 0, 360, (3, 4, 7), -1, cv2.LINE_AA)
+            cv2.ellipse(sh_layer, (su, sv), (rx, ry), 0, 0, 360, (14, 10, 8), -1, cv2.LINE_AA)
+            cv2.ellipse(sh_layer, (su, sv), (int(rx * 0.62), int(ry * 0.62)), 0, 0, 360, (8, 5, 4), -1, cv2.LINE_AA)
             cv2.addWeighted(sh_layer, 0.58, studio, 0.42, 0.0, studio)
 
         # Projekce vrcholů
@@ -440,9 +440,9 @@ def render_textured_dqs_sequence(
             sh_p = (w0 * v_shade[tv_p[:, 0]] + w1 * v_shade[tv_p[:, 1]] + w2 * v_shade[tv_p[:, 2]])[:, None]
             studio[ys, xs] = np.clip(col * sh_p, 0, 255).astype(np.uint8)
 
-        cv2.rectangle(studio, (0, 0), (width, 28), (16, 20, 28), -1)
+        cv2.rectangle(studio, (0, 0), (width, 28), (30, 22, 18), -1)
         cv2.putText(studio, f"3D UV Avatar (generated) | {label or clip.solver} | fr {int(clip.frames[t])}", (10, 19),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (235, 246, 255), 1, cv2.LINE_AA)
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 244, 232), 1, cv2.LINE_AA)
         out_f = out_p / f"t_{t:04d}.jpg"
         cv2.imwrite(str(out_f), studio, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
         paths.append(str(out_f.resolve()))
