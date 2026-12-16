@@ -501,3 +501,63 @@ def test_gen_motion_cli_exports_preview_json(tmp_path):
     assert prev["format"] == "ithaca-preview/1"
     assert prev["n_frames"] == 20
     assert '"motion_gen.done"' in cp.stdout
+
+
+def test_cumulative_training_fitnet_and_motion_gen(tmp_path):
+    import json
+    from avatar_one.sdk.core.motion import MotionClip
+    from avatar_one.sdk.nn import (
+        Kin,
+        discover_corpus_clips,
+        train_motion_control_net,
+        train_on_clips,
+    )
+
+    kin = Kin()
+    T = 16
+    paths = []
+    for i in range(2):
+        p = tmp_path / f"clip_{i}.arrays.npz"
+        kp2d = np.full((T, 25, 2), [960.0 + 10 * i, 540.0], dtype=np.float32)
+        kp2d[:, :, 1] += np.linspace(-150, 150, 25)[None, :]
+        np.savez_compressed(
+            p,
+            frame=np.arange(T, dtype=np.int32),
+            fps=np.float32(30.0),
+            q_fit=np.zeros((T, 40), dtype=np.float32),
+            root_pos_fit=np.stack([np.zeros(T), np.full(T, 0.95), np.linspace(0.0, 0.4, T)], axis=-1).astype(np.float32),
+            root_rot_fit=np.zeros((T, 3), dtype=np.float32),
+            kp2d_det=kp2d,
+            kp2d_det_score=np.ones((T, 25), dtype=np.float32),
+            cam_fx=np.full(T, 1200.0, dtype=np.float32),
+            cam_cx=np.full(T, 960.0, dtype=np.float32),
+            cam_cy=np.full(T, 540.0, dtype=np.float32),
+        )
+        paths.append(p)
+
+    idx_p = tmp_path / "clips_index.json"
+    idx_p.write_text(json.dumps({
+        "clips": [
+            {"id": "v0/seg0", "arrays_path": str(paths[0]), "frames": T, "quality_score": 80},
+            {"id": "v1/seg0", "arrays_path": str(paths[1]), "frames": T, "quality_score": 40},
+        ]
+    }), encoding="utf-8")
+    d_paths, d_weights, d_ids = discover_corpus_clips(idx_p, extra_clips=[paths[1]], extra_boost=3.0)
+    assert len(d_paths) == 2 and d_weights[1] > d_weights[0] and d_ids == ["v0/seg0", "v1/seg0"]
+
+    # 1) Kumulativní FitNet přes 2 běhy (ověřuje navázání + součet kroků + sjednocení clip_ids)
+    ck_fn = tmp_path / "fitnet_cumul.pt"
+    r1 = train_on_clips([paths[0]], steps=2, lr=1e-3, ckpt_out=ck_fn, kin=kin, clip_ids=["v0/seg0"], threads=1)
+    assert r1["runs"] == 1 and r1["total_steps"] == 2 and r1["n_unique_clips"] == 1
+    r2 = train_on_clips(d_paths, steps=3, lr=1e-3, ckpt_in=ck_fn, ckpt_out=ck_fn, kin=kin,
+                        clip_weights=d_weights, clip_ids=d_ids, threads=1)
+    assert r2["runs"] == 2 and r2["total_steps"] == 5 and r2["n_unique_clips"] == 2 and r2["resumed_from"]
+
+    # 2) Kumulativní MotionControlNet přes 2 běhy
+    ck_mg = tmp_path / "motion_gen_cumul.pt"
+    _, m1 = train_motion_control_net([paths[0]], kin=kin, steps=4, ckpt_out=ck_mg, clip_ids=["v0/seg0"], threads=1)
+    assert m1["runs"] == 1 and m1["total_steps"] == 4 and m1["n_unique_clips"] == 1
+    _, m2 = train_motion_control_net(d_paths, kin=kin, steps=5, ckpt_in=ck_mg, ckpt_out=ck_mg,
+                                     clip_weights=d_weights, clip_ids=d_ids, threads=1)
+    assert m2["runs"] == 2 and m2["total_steps"] == 9 and m2["n_unique_clips"] == 2 and m2["resumed_from"]
+

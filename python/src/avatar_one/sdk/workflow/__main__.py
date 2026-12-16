@@ -373,13 +373,33 @@ def _cmd_fit_body(args) -> int:
 
 def _cmd_train_nn(args) -> int:
     import numpy as np
-    from avatar_one.sdk.nn import Kin, train_on_clips
+    from avatar_one.sdk.nn import Kin, discover_corpus_clips, find_default_checkpoint, train_on_clips
 
     tpl = _default_template()
     kin = Kin(tpl)
-    paths = [pathlib.Path(p) for p in (args.arrays or []) if p and pathlib.Path(p).is_file()]
-    if paths:
-        clip_inputs: list = paths
+    explicit_paths = [pathlib.Path(p) for p in (args.arrays or []) if p and pathlib.Path(p).is_file()]
+    use_all = bool(getattr(args, "all", False))
+    idx_file = REPO / "data" / "derived" / "editor" / "clips_index.json"
+
+    clip_weights: list[float] | None = None
+    clip_ids: list[str] | None = None
+    if use_all:
+        paths, weights, ids = discover_corpus_clips(idx_file, extra_clips=explicit_paths)
+        if paths:
+            clip_inputs: list = paths
+            clip_weights = weights
+            clip_ids = ids
+        else:
+            clip_inputs = explicit_paths
+    elif explicit_paths:
+        # Při doučování vybraných klipů přimícháme i replay korpusu (pokud není --no-replay)
+        if not bool(getattr(args, "no_replay", False)) and idx_file.is_file():
+            paths, weights, ids = discover_corpus_clips(idx_file, extra_clips=explicit_paths, extra_boost=3.0)
+            clip_inputs = paths if paths else explicit_paths
+            clip_weights = weights if paths else None
+            clip_ids = ids if paths else None
+        else:
+            clip_inputs = explicit_paths
     else:
         clip = _make_demo_clip(tpl, n_frames=16)
         cams, _, kp2d, sc = _build_cameras_and_kp2d(tpl, clip, None)
@@ -392,7 +412,19 @@ def _cmd_train_nn(args) -> int:
 
     steps = max(1, int(args.steps))
     out_path = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "fitnet_teacher.pt")
-    emit_event("nn.init", "running", 0.1, f"připravuji FitNet teacher trénink ({len(clip_inputs)} klipů, steps={steps})")
+
+    # Kumulativní navázání: výchozí ckpt_in = předchozí out_path (nebo výchozí m2s.pt), pokud není --scratch
+    ckpt_in = None
+    if not bool(getattr(args, "scratch", False)):
+        if getattr(args, "ckpt_in", ""):
+            ckpt_in = pathlib.Path(args.ckpt_in)
+        elif out_path.is_file():
+            ckpt_in = out_path
+        else:
+            ckpt_in = find_default_checkpoint()
+
+    resume_tag = f"resume={ckpt_in.name}" if (ckpt_in and pathlib.Path(ckpt_in).is_file()) else "scratch"
+    emit_event("nn.init", "running", 0.1, f"kumulativní FitNet trénink ({len(clip_inputs)} klipů, steps={steps}, {resume_tag})")
 
     def _on_step(step: int, total: int, metrics: dict[str, float]) -> None:
         if step == 1 or step == total or step % max(1, total // 4) == 0:
@@ -408,18 +440,22 @@ def _cmd_train_nn(args) -> int:
         clip_inputs,
         steps=steps,
         lr=float(args.lr),
-        ckpt_in=args.ckpt_in or None,
+        ckpt_in=ckpt_in,
         ckpt_out=out_path,
         on_step=_on_step,
         kin=kin,
+        clip_weights=clip_weights,
+        clip_ids=clip_ids,
         threads=4,
     )
 
     emit_event(
         "nn.done", "ok", 1.0,
-        f"FitNet uložen ({out_path.name}): loss {summary['loss_start']:.4f} -> {summary['loss_end']:.4f}",
+        f"FitNet uložen ({out_path.name}): {summary['n_clips']} klipů, celkem {summary['total_steps']} kroků ({summary['runs']} běhů), loss {summary['loss_start']:.4f} -> {summary['loss_end']:.4f}",
         {"checkpoint": str(out_path), "loss_first": round(float(summary["loss_start"]), 5),
-         "loss_last": round(float(summary["loss_end"]), 5), "n_clips": int(summary["n_clips"])},
+         "loss_last": round(float(summary["loss_end"]), 5), "n_clips": int(summary["n_clips"]),
+         "n_unique_clips": int(summary["n_unique_clips"]), "total_steps": int(summary["total_steps"]),
+         "runs": int(summary["runs"])},
     )
     return 0
 
@@ -741,10 +777,13 @@ def main() -> None:
     p_fb.add_argument("--arrays", type=str, default="", help="Cesta ke vstupnímu .arrays.npz")
     p_fb.add_argument("--out-dir", type=str, default="")
 
-    p_nn = sub.add_parser("train-nn", help="Učení FitNet z spacetime/1 klipů (teacher)")
+    p_nn = sub.add_parser("train-nn", help="Kumulativní učení FitNet z spacetime/1 klipů (teacher + replay)")
     p_nn.add_argument("--arrays", nargs="*", default=[], help="Jeden nebo více .arrays.npz klipů")
-    p_nn.add_argument("--steps", type=int, default=8)
-    p_nn.add_argument("--lr", type=float, default=1e-3)
+    p_nn.add_argument("--all", action="store_true", help="Trénuj kumulativně na všech dostupných klipech z clips_index.json")
+    p_nn.add_argument("--no-replay", action="store_true", help="Bez replay starších klipů při tréninku na --arrays")
+    p_nn.add_argument("--scratch", action="store_true", help="Začít od nuly místo navázání na poslední checkpoint")
+    p_nn.add_argument("--steps", type=int, default=20)
+    p_nn.add_argument("--lr", type=float, default=3e-4)
     p_nn.add_argument("--ckpt-in", type=str, default="", help="Volitelný vstupní checkpoint pro doučení")
     p_nn.add_argument("--out", type=str, default="")
 
@@ -822,7 +861,9 @@ def main() -> None:
 
     p_gm = sub.add_parser("gen-motion", help="Neurální generátor bezkolizního 3D pohybu z controls (MotionControlNet)")
     p_gm.add_argument("--ckpt", type=str, default="", help="Volitelná cesta k motion_gen.pt")
-    p_gm.add_argument("--train-arrays", nargs="*", default=[], help="Volitelné .arrays.npz klipy pro rychlé natrénování")
+    p_gm.add_argument("--train-arrays", nargs="*", default=[], help="Volitelné .arrays.npz klipy pro kumulativní doučení")
+    p_gm.add_argument("--train-all", action="store_true", help="Kumulativně douč MotionControlNet na všech dostupných klipech")
+    p_gm.add_argument("--scratch", action="store_true", help="Začít MotionControlNet od nuly místo navázání na checkpoint")
     p_gm.add_argument("--train-steps", type=int, default=120)
     p_gm.add_argument("--walk-speed", type=float, default=0.9, help="Rychlost chůze (m/s)")
     p_gm.add_argument("--turn-rate", type=float, default=0.0, help="Rychlost otáčení (rad/s)")

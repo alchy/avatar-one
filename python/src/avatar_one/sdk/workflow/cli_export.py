@@ -143,7 +143,7 @@ def _cmd_export_glb(args) -> int:
 def _cmd_bake_body(args) -> int:
     import cv2
     import numpy as np
-    from avatar_one.sdk.fit.texture.body_bake import bake_body_texture
+    from avatar_one.sdk.fit.texture.body_bake import bake_body_texture, generate_body_bump_map
     from avatar_one.sdk.runtime.preview import _find_base_rig, _find_video_for_meta
 
     tpl = _default_template()
@@ -204,6 +204,8 @@ def _cmd_bake_body(args) -> int:
     out_p = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "body_texture_uv.png")
     out_p.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out_p), res.texture_bgr)
+    bump_p = out_p.with_name(out_p.stem + "_bump.png")
+    cv2.imwrite(str(bump_p), generate_body_bump_map(res.texture_bgr))
     emit_event("bake.done", "ok", 1.0,
                f"UV textura těla zapečena ({res.coverage_pct:.1f}% pokrytí, {res.views_used} pohledů) -> {out_p.name}",
                {"texture_file": str(out_p), "coverage_pct": res.coverage_pct, "views_used": res.views_used})
@@ -327,6 +329,7 @@ def _cmd_gen_motion(args) -> int:
     from avatar_one.sdk.nn import (
         Kin,
         MotionControlNet,
+        discover_corpus_clips,
         find_default_motion_gen_checkpoint,
         generate_controlled_clip,
         load_motion_control_net,
@@ -339,14 +342,30 @@ def _cmd_gen_motion(args) -> int:
     kin = Kin(template=tpl, device="cpu")
     ckpt_p = find_default_motion_gen_checkpoint(args.ckpt if args.ckpt else None)
 
-    if args.train_arrays:
-        emit_event("motion_gen.train", "running", 0.15, f"trénink MotionControlNet na {len(args.train_arrays)} klipech ({args.train_steps} kroků)")
+    train_all = bool(getattr(args, "train_all", False))
+    if args.train_arrays or train_all:
+        idx_file = REPO / "data" / "derived" / "editor" / "clips_index.json"
+        if train_all:
+            t_paths, t_weights, t_ids = discover_corpus_clips(idx_file, extra_clips=args.train_arrays)
+        else:
+            t_paths, t_weights, t_ids = discover_corpus_clips(idx_file, extra_clips=args.train_arrays, extra_boost=3.0)
+        if not t_paths:
+            t_paths = [pathlib.Path(p) for p in (args.train_arrays or []) if p and pathlib.Path(p).is_file()]
+            t_weights = None
+            t_ids = None
         out_ckpt = pathlib.Path(args.ckpt) if args.ckpt else (REPO / "data" / "models" / "motion_gen.pt")
+        ckpt_in = None if bool(getattr(args, "scratch", False)) else (out_ckpt if out_ckpt.is_file() else ckpt_p)
+        resume_tag = f"resume={ckpt_in.name}" if (ckpt_in and pathlib.Path(ckpt_in).is_file()) else "scratch"
+        emit_event("motion_gen.train", "running", 0.15,
+                   f"kumulativní MotionControlNet na {len(t_paths)} klipech ({args.train_steps} kroků, {resume_tag})")
         net, tr_stats = train_motion_control_net(
-            args.train_arrays, kin=kin, steps=int(args.train_steps), ckpt_out=out_ckpt, threads=2,
+            t_paths, kin=kin, steps=int(args.train_steps),
+            ckpt_in=ckpt_in, ckpt_out=out_ckpt,
+            clip_weights=t_weights, clip_ids=t_ids, threads=2,
         )
         emit_event("motion_gen.train", "ok", 0.6,
-                   f"MotionControlNet natrénován (loss {tr_stats['loss_start']:.4f} -> {tr_stats['loss_end']:.4f})", tr_stats)
+                   f"MotionControlNet uložen ({tr_stats['n_clips']} klipů, celkem {tr_stats['total_steps']} kroků, loss {tr_stats['loss_start']:.4f} -> {tr_stats['loss_end']:.4f})",
+                   tr_stats)
     elif ckpt_p is not None:
         net = load_motion_control_net(ckpt_p, device="cpu")
     else:

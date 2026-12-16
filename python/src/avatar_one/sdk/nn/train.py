@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import pathlib
-from typing import Callable
+from typing import Callable, Sequence
 
 import numpy as np
 import torch
@@ -156,6 +157,63 @@ def _load_clip_sample(item, kin: Kin, is_cnn: bool, device="cpu") -> tuple[dict[
     return inp, mc
 
 
+def discover_corpus_clips(
+    clips_index_path: str | os.PathLike | None = None,
+    extra_clips: Sequence[str | os.PathLike] | None = None,
+    min_frames: int = 12,
+    extra_boost: float = 2.0,
+) -> tuple[list[pathlib.Path], list[float], list[str]]:
+    """Načte celý korpus dostupných `.arrays.npz` klipů z `clips_index.json` + případné nové `extra_clips`.
+
+    Vrací `(paths, weights, clip_ids)`:
+      - deduplikované existující soubory `.arrays.npz`,
+      - váhy vzorkování podle `quality_score` (nové/vybrané `extra_clips` mají `extra_boost` pro rychlé doučení
+        při současném replay všech starších klipů proti zapomínání).
+    """
+    by_path: dict[str, tuple[pathlib.Path, float, str]] = {}
+
+    if clips_index_path is not None:
+        idx_p = pathlib.Path(clips_index_path)
+        if idx_p.is_file():
+            try:
+                data = json.loads(idx_p.read_text(encoding="utf-8"))
+                for c in data.get("clips", []):
+                    ap = c.get("arrays_path", "")
+                    if not ap:
+                        continue
+                    p = pathlib.Path(ap)
+                    if not p.is_file():
+                        continue
+                    if int(c.get("frames", 0)) < int(min_frames):
+                        continue
+                    key = str(p.resolve())
+                    q_sc = max(10.0, float(c.get("quality_score", 50.0)))
+                    cid = str(c.get("id") or f"{p.parent.parent.name}/{p.stem}")
+                    by_path[key] = (p, q_sc, cid)
+            except Exception:
+                pass
+
+    for item in (extra_clips or []):
+        if not item:
+            continue
+        p = pathlib.Path(item)
+        if not p.is_file():
+            continue
+        key = str(p.resolve())
+        if key in by_path:
+            orig_p, orig_w, orig_id = by_path[key]
+            by_path[key] = (orig_p, orig_w * float(extra_boost), orig_id)
+        else:
+            cid = f"{p.parent.parent.name}/{p.stem}" if p.parent.name == "segments" else p.stem
+            by_path[key] = (p, 100.0 * float(extra_boost), cid)
+
+    ordered = list(by_path.values())
+    paths = [x[0] for x in ordered]
+    weights = [x[1] for x in ordered]
+    ids = [x[2] for x in ordered]
+    return paths, weights, ids
+
+
 def train_on_clips(
     clips: list,
     steps: int = 50,
@@ -166,14 +224,16 @@ def train_on_clips(
     kin: Kin | None = None,
     w_q: float = 1.0,
     w_contact: float = 0.2,
+    clip_weights: Sequence[float] | None = None,
+    clip_ids: Sequence[str] | None = None,
     threads: int = 2,
     seed: int = 0,
     device: str = "cpu",
 ) -> dict:
-    """Čisté doučení FitNet nad seznamem klipů (`.arrays.npz`, dict nebo `(MotionClip, kp2d, score, cam)`).
+    """Kumulativní učení/doučení FitNet nad seznamem klipů (`.arrays.npz`, dict nebo `(MotionClip, kp2d, score, cam)`).
 
-    Volatelné přímo z CLI akce `train-nn` v `avatar-one-gui`. Vrací souhrn `{steps, loss_start, loss_end,
-    ckpt_out, history}` a po každém kroku volá `on_step(step, steps, metrics)` pro živý průběh v UI.
+    Volatelné přímo z CLI akce `train-nn` v `avatar-one-gui`. Pokud existuje `ckpt_in`, naváže na předchozí
+    váhy i kumulativní statistiky (`total_steps`, `trained_clip_ids`, `runs`).
     """
     if not clips:
         raise ValueError("train_on_clips vyžaduje alespoň jeden klip")
@@ -181,10 +241,12 @@ def train_on_clips(
     torch.manual_seed(int(seed))
     kin = kin or Kin(device=device)
 
+    resumed_from = ""
     if ckpt_in is not None and pathlib.Path(ckpt_in).exists():
         ck_meta = torch.load(ckpt_in, weights_only=False, map_location=device)
         model = FN.load_checkpoint(ck_meta, device=device)
         variant = str(ck_meta.get("variant", "gru-vec"))
+        resumed_from = str(pathlib.Path(ckpt_in).resolve())
     else:
         variant = f"{FN.DEFAULT['core']}-{FN.DEFAULT['img']}"
         model = FN.build_model(FN.DEFAULT["core"], FN.DEFAULT["img"]).to(device)
@@ -192,6 +254,12 @@ def train_on_clips(
 
     is_cnn = variant.endswith("cnn")
     samples = [_load_clip_sample(c, kin, is_cnn=is_cnn, device=device) for c in clips]
+    if clip_weights is not None and len(clip_weights) == len(samples):
+        w_arr = np.maximum(np.asarray(clip_weights, dtype=np.float64), 1e-3)
+        probs = w_arr / w_arr.sum()
+    else:
+        probs = np.full(len(samples), 1.0 / len(samples), dtype=np.float64)
+
     opt = torch.optim.Adam(model.parameters(), lr=float(lr))
     rng = np.random.default_rng(int(seed))
 
@@ -200,12 +268,20 @@ def train_on_clips(
         scale = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (step - 1) / max(1, int(steps) - 1)))
         for pg in opt.param_groups:
             pg["lr"] = float(lr) * scale
-        inp, mc = samples[int(rng.integers(len(samples)))]
+        idx_s = int(rng.choice(len(samples), p=probs))
+        inp, mc = samples[idx_s]
         metrics = train_step_teacher(model, opt, inp, mc, kin, w_q=w_q, w_contact=w_contact)
         metrics["step"] = float(step)
         history.append(metrics)
         if on_step is not None:
             on_step(step, int(steps), metrics)
+
+    prev_cum = ck_meta.get("cumulative") if isinstance(ck_meta.get("cumulative"), dict) else {}
+    prev_ids = set(prev_cum.get("trained_clip_ids", []))
+    cur_ids = set(clip_ids) if clip_ids else {str(c) for c in clips if isinstance(c, (str, os.PathLike))}
+    all_ids = sorted(prev_ids | cur_ids)
+    total_steps = int(prev_cum.get("total_steps", 0)) + int(steps)
+    runs = int(prev_cum.get("runs", 0)) + 1
 
     out_path = None
     if ckpt_out is not None:
@@ -222,6 +298,12 @@ def train_on_clips(
                 "loss_start": history[0]["total"],
                 "loss_end": history[-1]["total"],
             },
+            "cumulative": {
+                "total_steps": total_steps,
+                "runs": runs,
+                "n_unique_clips": len(all_ids),
+                "trained_clip_ids": all_ids,
+            },
         }
         tmp = p_out.with_suffix(p_out.suffix + ".tmp")
         torch.save(payload, tmp)
@@ -230,7 +312,11 @@ def train_on_clips(
 
     return {
         "steps": int(steps),
+        "total_steps": total_steps,
+        "runs": runs,
         "n_clips": len(samples),
+        "n_unique_clips": len(all_ids),
+        "resumed_from": resumed_from,
         "loss_start": history[0]["total"],
         "loss_end": history[-1]["total"],
         "ckpt_out": out_path,

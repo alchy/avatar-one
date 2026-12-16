@@ -19,6 +19,7 @@ void MeshClip::clear() {
     n_tris_ = 0;
     fps_ = 30.0f;
     texture_path_.clear();
+    bump_texture_path_.clear();
     triangles_.clear();
     uv_per_corner_.clear();
     positions_.clear();
@@ -78,8 +79,9 @@ bool MeshClip::load(const std::string& bin_path, const std::string& json_path) {
         centers[static_cast<size_t>(t) * 2 + 1] = static_cast<float>(sz / static_cast<double>(Nv));
     }
 
-    // Optional metadata JSON (texture_path, fps)
+    // Optional metadata JSON (texture_path / texture_file, bump_texture_path, fps)
     std::string tex_path;
+    std::string bump_path;
     float parsed_fps = 30.0f;
     std::string meta_path = json_path;
     if (meta_path.empty()) {
@@ -95,6 +97,11 @@ bool MeshClip::load(const std::string& bin_path, const std::string& json_path) {
             if (j.is_object()) {
                 if (j.contains("texture_path") && j["texture_path"].is_string()) {
                     tex_path = j["texture_path"].get<std::string>();
+                } else if (j.contains("texture_file") && j["texture_file"].is_string()) {
+                    tex_path = j["texture_file"].get<std::string>();
+                }
+                if (j.contains("bump_texture_path") && j["bump_texture_path"].is_string()) {
+                    bump_path = j["bump_texture_path"].get<std::string>();
                 }
                 if (j.contains("fps") && j["fps"].is_number()) {
                     parsed_fps = std::max(1.0f, static_cast<float>(j["fps"].get<double>()));
@@ -109,6 +116,7 @@ bool MeshClip::load(const std::string& bin_path, const std::string& json_path) {
     n_tris_ = Nt;
     fps_ = parsed_fps;
     texture_path_ = std::move(tex_path);
+    bump_texture_path_ = std::move(bump_path);
     triangles_ = std::move(F);
     uv_per_corner_ = std::move(uv_corner);
     positions_ = std::move(V);

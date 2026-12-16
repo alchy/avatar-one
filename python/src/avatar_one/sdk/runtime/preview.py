@@ -190,16 +190,17 @@ def _render_video_overlays(
     kp2d_score: np.ndarray | None,
     overlay_dir: pathlib.Path,
     textured_dir: pathlib.Path | None = None,
+    aligned_dir: pathlib.Path | None = None,
     dqs_V: np.ndarray | None = None,
     dqs_F: np.ndarray | None = None,
     max_width: int = 640,
-) -> tuple[list[str], list[str], list[list[list[float]]]]:
-    """Vyrenderuje srovnávací snímky videa (outline + kostra) a 3D model s texturou z videa."""
+) -> tuple[list[str], list[str], list[str], list[list[list[float]]], dict]:
+    """Vyrenderuje srovnávací snímky videa (outline + kostra) a 1:1 zarovnaný náhled avatara ve stejné pozici/velikosti."""
     import cv2
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
-        return [], [], [[] for _ in range(clip.T)], {"iou": 0.0, "kp_err_px": 0.0}
+        return [], [], [], [[] for _ in range(clip.T)], {"iou": 0.0, "kp_err_px": 0.0, "frame_iou": [], "frame_kp_err": []}
 
     overlay_dir.mkdir(parents=True, exist_ok=True)
     for old in overlay_dir.glob("f_*.jpg"):
@@ -208,12 +209,19 @@ def _render_video_overlays(
         textured_dir.mkdir(parents=True, exist_ok=True)
         for old in textured_dir.glob("t_*.jpg"):
             old.unlink(missing_ok=True)
+    if aligned_dir is not None:
+        aligned_dir.mkdir(parents=True, exist_ok=True)
+        for old in aligned_dir.glob("a_*.jpg"):
+            old.unlink(missing_ok=True)
 
     overlay_paths: list[str] = []
     textured_paths: list[str] = []
+    aligned_paths: list[str] = []
     outlines_2d: list[list[list[float]]] = []
     iou_vals: list[float] = []
     kp_err_vals: list[float] = []
+    frame_iou_list: list[float] = []
+    frame_kp_list: list[float] = []
     try:
         for t in range(clip.T):
             f_num = int(clip.frames[t])
@@ -222,7 +230,10 @@ def _render_video_overlays(
             if not ok or bgr is None:
                 overlay_paths.append("")
                 textured_paths.append("")
+                aligned_paths.append("")
                 outlines_2d.append([])
+                frame_iou_list.append(0.0)
+                frame_kp_list.append(0.0)
                 continue
 
             H0, W0 = bgr.shape[:2]
@@ -325,22 +336,59 @@ def _render_video_overlays(
                         if np.isfinite(uv_kp[ki]).all():
                             err_px_list.append(float(np.hypot(du - uv_kp[ki, 0], dv - uv_kp[ki, 1])))
 
-            err_txt = f" | kp {np.median(err_px_list):.1f}px" if err_px_list else ""
+            med_err = float(np.median(err_px_list)) if err_px_list else 0.0
+            err_txt = f" | kp {med_err:.1f}px" if err_px_list else ""
             if err_px_list:
-                kp_err_vals.append(float(np.median(err_px_list)))
+                kp_err_vals.append(med_err)
             if iou_pct > 0:
                 iou_vals.append(float(iou_pct) / 100.0)
+            frame_iou_list.append(round(float(iou_pct), 1))
+            frame_kp_list.append(round(med_err, 2))
             iou_txt = f" | IoU {iou_pct:.1f}%" if iou_pct > 0 else ""
             cv2.rectangle(img, (0, 0), (W, 28), (22, 26, 34), -1)
-            cv2.putText(img, f"frame {f_num} ({clip.solver}){iou_txt}{err_txt}", (10, 19),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.50, (240, 246, 255), 1, cv2.LINE_AA)
+            cv2.putText(img, f"VIDEO fr {f_num} ({clip.solver}){iou_txt}{err_txt}", (10, 19),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, (240, 246, 255), 1, cv2.LINE_AA)
             cv2.rectangle(img, (0, H - 22), (W, H), (22, 26, 34), -1)
-            cv2.putText(img, "blue=GT spline  green=3D DQS mesh  red=2D det", (10, H - 7),
+            cv2.putText(img, "blue=GT spline  green=3D avatar  red=2D det", (10, H - 7),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.42, (220, 230, 240), 1, cv2.LINE_AA)
 
             out_jpg = overlay_dir / f"f_{t:04d}.jpg"
             cv2.imwrite(str(out_jpg), img, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
             overlay_paths.append(str(out_jpg.resolve()))
+
+            # 3b) 1:1 pixelově zarovnaný náhled AVATARA ve STEJNÉ pozici, kameře a velikosti jako video níže!
+            if aligned_dir is not None:
+                al_img = np.full((H, W, 3), (22, 26, 34), dtype=np.uint8)
+                # Jemná svislá mřížka pro snadnou 1:1 vizuální kontrolu zarovnání s videem pod ním
+                for gx in range(W // 8, W, max(1, W // 8)):
+                    cv2.line(al_img, (gx, 28), (gx, H - 22), (34, 40, 52), 1, cv2.LINE_AA)
+                for gy in range(H // 4, H, max(1, H // 4)):
+                    cv2.line(al_img, (0, gy), (W, gy), (34, 40, 52), 1, cv2.LINE_AA)
+                if clay_img is not None:
+                    m_on = mask > 0
+                    al_img[m_on] = clay_img[m_on]
+                else:
+                    al_img[mask > 0] = (175, 195, 225)
+                if len(gt_spline) >= 8:
+                    cv2.polylines(al_img, [gt_spline.reshape(-1, 1, 2)], True, (255, 165, 60), 1, lineType=cv2.LINE_AA)
+                cv2.drawContours(al_img, contours, -1, (80, 235, 150), 1, lineType=cv2.LINE_AA)
+                # Vektory chyby fitu (červená čára od 3D bodu avatara k 2D detekci videa)
+                if kp2d_det is not None and kp2d_score is not None and t < len(kp2d_det):
+                    for ki in range(min(kp2d_det.shape[1], len(uv_kp))):
+                        if kp2d_score[t, ki] > 0.35 and np.isfinite(kp2d_det[t, ki]).all() and np.isfinite(uv_kp[ki]).all():
+                            p_det = (int(round(float(kp2d_det[t, ki, 0]) * scale)), int(round(float(kp2d_det[t, ki, 1]) * scale)))
+                            p_fit = (int(round(float(uv_kp[ki, 0]) * scale)), int(round(float(uv_kp[ki, 1]) * scale)))
+                            cv2.line(al_img, p_fit, p_det, (60, 75, 255), 2, lineType=cv2.LINE_AA)
+                            cv2.circle(al_img, p_fit, 2, (80, 240, 140), -1, cv2.LINE_AA)
+                cv2.rectangle(al_img, (0, 0), (W, 28), (18, 22, 30), -1)
+                cv2.putText(al_img, f"AVATAR 1:1 ({clip.solver}){iou_txt}{err_txt}", (10, 19),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.48, (235, 248, 255), 1, cv2.LINE_AA)
+                cv2.rectangle(al_img, (0, H - 22), (W, H), (18, 22, 30), -1)
+                cv2.putText(al_img, "same camera/size as video | red=fit diff vector", (10, H - 7),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.42, (205, 220, 238), 1, cv2.LINE_AA)
+                al_jpg = aligned_dir / f"a_{t:04d}.jpg"
+                cv2.imwrite(str(al_jpg), al_img, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+                aligned_paths.append(str(al_jpg.resolve()))
 
             # 4) Fotorealistický 3D DQS pohled s HLADKÝM pixelovým texturováním a 3D stínováním (0 fazetek, 0 bílých okrajů!)
             if textured_dir is not None:
@@ -375,8 +423,10 @@ def _render_video_overlays(
     stats = {
         "iou": round(float(np.mean(iou_vals)), 4) if iou_vals else 0.0,
         "kp_err_px": round(float(np.median(kp_err_vals)), 2) if kp_err_vals else 0.0,
+        "frame_iou": frame_iou_list,
+        "frame_kp_err": frame_kp_list,
     }
-    return overlay_paths, textured_paths, outlines_2d, stats
+    return overlay_paths, textured_paths, aligned_paths, outlines_2d, stats
 
 
 def export_clip_preview(
@@ -407,11 +457,12 @@ def export_clip_preview(
     Bw_world = O_c + np.einsum("tcij,cj->tci", R_c, km.cap_b * clip.height)
     R_cap = km.cap_r * clip.height  # (n_cap,)
 
-    # 2) Volitelný render srovnání s reálným videem + kontura (outline) + 3D model s texturou
+    # 2) Volitelný render srovnání s reálným videem + 1:1 zarovnaný avatar + kontura (outline)
     overlay_paths: list[str] = []
     textured_paths: list[str] = []
+    aligned_paths: list[str] = []
     outlines_2d: list[list[list[float]]] = [[] for _ in range(T)]
-    render_stats: dict = {"iou": 0.0, "kp_err_px": 0.0}
+    render_stats: dict = {"iou": 0.0, "kp_err_px": 0.0, "frame_iou": [], "frame_kp_err": []}
     R_cw_seq: np.ndarray | None = None
     t_cw_seq: np.ndarray | None = None
     vp_resolved = pathlib.Path(video_path) if video_path else None
@@ -450,10 +501,13 @@ def export_clip_preview(
                                     break
                             except Exception:
                                 pass
+                from avatar_one.sdk.fit.body_shape import sanitize_body_shape
+                bone_shape, girth_shape = sanitize_body_shape(bone_shape, girth_shape)
                 dqs_V, dqs_F = _compute_dqs_mesh(clip, bone=bone_shape, girth=girth_shape)
                 overlay_dir = pathlib.Path(out_path).parent / "overlay_frames"
                 textured_dir = pathlib.Path(out_path).parent / "textured_frames"
-                overlay_paths, textured_paths, outlines_2d, render_stats = _render_video_overlays(
+                aligned_dir = pathlib.Path(out_path).parent / "aligned_frames"
+                overlay_paths, textured_paths, aligned_paths, outlines_2d, render_stats = _render_video_overlays(
                     video_path=vp_resolved,
                     clip=clip,
                     Aw_world=Aw_world,
@@ -471,6 +525,7 @@ def export_clip_preview(
                     kp2d_score=np.asarray(d["kp2d_det_score"], float) if "kp2d_det_score" in files else None,
                     overlay_dir=overlay_dir,
                     textured_dir=textured_dir,
+                    aligned_dir=aligned_dir,
                     dqs_V=dqs_V,
                     dqs_F=dqs_F,
                 )
@@ -506,6 +561,8 @@ def export_clip_preview(
                         bs_d = json.loads(bs_p.read_text(encoding="utf-8"))
                         b_sh = np.asarray(bs_d["bone_vec"], dtype=np.float32)
                         g_sh = np.asarray(bs_d["girth_vec"], dtype=np.float32)
+                from avatar_one.sdk.fit.body_shape import sanitize_body_shape
+                b_sh, g_sh = sanitize_body_shape(b_sh, g_sh)
                 textured_paths = render_textured_dqs_sequence(
                     rig_p_uv, tex_bgr, clip,
                     out_dir=pathlib.Path(out_path).parent / "textured_frames",
@@ -608,8 +665,14 @@ def export_clip_preview(
         }
         if t < len(overlay_paths) and overlay_paths[t]:
             frame_obj["overlay_image"] = overlay_paths[t]
+        if t < len(aligned_paths) and aligned_paths[t]:
+            frame_obj["aligned_avatar_image"] = aligned_paths[t]
         if t < len(textured_paths) and textured_paths[t]:
             frame_obj["textured_image"] = textured_paths[t]
+        if t < len(render_stats.get("frame_iou", [])):
+            frame_obj["iou_pct"] = render_stats["frame_iou"][t]
+        if t < len(render_stats.get("frame_kp_err", [])):
+            frame_obj["kp_err_px"] = render_stats["frame_kp_err"][t]
         if t < len(outlines_2d) and outlines_2d[t]:
             frame_obj["outline_2d"] = outlines_2d[t]
         frames_out.append(frame_obj)

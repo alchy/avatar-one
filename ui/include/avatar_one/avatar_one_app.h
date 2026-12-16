@@ -38,6 +38,7 @@ private:
     void reloadMesh3DFromDisk();
     void checkDiskAutoReload();
     void applyTabViewDefaults(int tab);
+    void applyCameraPreset(int preset);
     void syncOverlayImage();
     void drawViewport3D(ithaca::view::Ui& ui, ithaca::view::Box box);
     void releaseImages();
@@ -46,6 +47,7 @@ private:
     void drawClipSelector(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
     void drawTabControls(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
     void drawGestureController(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
+    void drawFitDiffAndTrainingCard(ithaca::view::Ui& ui, ithaca::view::Box box, const WorkflowState& snap, bool busy);
     void drawPlaybackBar(ithaca::view::Ui& ui, ithaca::view::Box box);
 
     ithaca::gui::AppServices& services_;
@@ -89,6 +91,8 @@ private:
     ithaca::view3d::LayerId body_mesh_layer_ = 0;
     MeshClip mesh_clip_;
     ithaca::view::ImageId body_uv_tex_id_{};
+    ithaca::view::ImageId body_bump_tex_id_{};
+    int camera_preset_ = 0;  // 0=Full, 1=Upper, 2=Face
     std::vector<float> mesh_frame_buf_;
     int last_uploaded_mesh_frame_ = -1;
     bool last_uploaded_mesh_treadmill_ = false;
@@ -99,9 +103,15 @@ private:
     bool show_capsules_ = true;
     bool show_video_compare_ = true;
     int head_view_mode_ = 0;  // 0=3D Render, 1=4K UV, 2=3D Points
+    int video_page_ = 0;      // pagination for 1. Videos tab
+    float prev_iou_pct_ = 0.0f;
+    float prev_kp_err_px_ = 0.0f;
+    bool has_prev_fit_metrics_ = false;
     ithaca::view::DialogId import_dialog_id_ = 0;
     std::string loaded_overlay_path_;
     ithaca::view::ImageId overlay_image_id_{};
+    std::string loaded_aligned_path_;
+    ithaca::view::ImageId aligned_avatar_image_id_{};
     std::string loaded_textured_path_;
     ithaca::view::ImageId textured_image_id_{};
     std::string loaded_head_tex_path_;

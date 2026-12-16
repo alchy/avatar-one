@@ -22,6 +22,7 @@ public:
     const std::vector<uint32_t>& triangles() const { return triangles_; }
     const std::vector<float>& uvPerCorner() const { return uv_per_corner_; }
     const std::string& texturePath() const { return texture_path_; }
+    const std::string& bumpTexturePath() const { return bump_texture_path_; }
     float fps() const { return fps_; }
 
     // Pointer to Nv * 3 floats for frame `frame_idx` (clamped).
@@ -36,6 +37,7 @@ private:
     uint32_t n_tris_ = 0;
     float fps_ = 30.0f;
     std::string texture_path_;
+    std::string bump_texture_path_;
 
     std::vector<uint32_t> triangles_;      // Nt * 3
     std::vector<float> uv_per_corner_;     // Nt * 3 * 2 (u, v with BottomLeft origin)

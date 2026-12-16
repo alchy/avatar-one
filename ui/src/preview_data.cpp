@@ -317,7 +317,14 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
                 }
 
                 pf.overlay_image = getStr(fr, "overlay_image");
+                pf.aligned_avatar_image = getStr(fr, "aligned_avatar_image");
                 pf.textured_image = getStr(fr, "textured_image");
+                if (fr.contains("iou_pct") && fr["iou_pct"].is_number()) {
+                    pf.iou_pct = static_cast<float>(fr["iou_pct"].get<double>());
+                }
+                if (fr.contains("kp_err_px") && fr["kp_err_px"].is_number()) {
+                    pf.kp_err_px = static_cast<float>(fr["kp_err_px"].get<double>());
+                }
                 if (fr.contains("outline_2d") && fr["outline_2d"].is_array()) {
                     pf.outline_2d.reserve(fr["outline_2d"].size());
                     for (const auto& pt : fr["outline_2d"]) {

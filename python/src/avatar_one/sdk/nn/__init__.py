@@ -23,7 +23,7 @@ from avatar_one.sdk.nn.motion_gen import (
     generate_controlled_clip, load_motion_control_net, train_motion_control_net,
 )
 from avatar_one.sdk.nn.refine import clean_detections, refine_segment, solve_root_ls
-from avatar_one.sdk.nn.train import prepare_clip_inputs, train_on_clips, train_step_teacher
+from avatar_one.sdk.nn.train import discover_corpus_clips, prepare_clip_inputs, train_on_clips, train_step_teacher
 
 __all__ = [
     "BODY", "BONES", "CONTACT_MODEL", "CONTACT_TO_CANONICAL", "DEFAULT", "K_HYP", "N_DOF", "N_KP", "SECTIONS",

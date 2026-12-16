@@ -104,9 +104,41 @@ void WorkflowState::reset() {
     };
     log_lines_.clear();
     has_intent_ = false;
+    training_ = TrainingProgress{};
 }
 
 void WorkflowState::applyEvent(const JobEvent& ev) {
+    // Update live training & active job progress + loss curve history
+    training_.active_stage = ev.stage;
+    if (!ev.detail.empty()) training_.active_detail = ev.detail;
+    training_.progress = ev.progress;
+    if (ev.stage == "nn.init" || ev.stage == "motion_gen.train") {
+        if (ev.status == "running") {
+            training_.loss_history.clear();
+            training_.step = 0;
+        }
+    }
+    if (auto it = ev.metrics.find("step"); it != ev.metrics.end()) training_.step = static_cast<int>(it->second);
+    if (auto it = ev.metrics.find("steps"); it != ev.metrics.end()) training_.steps = static_cast<int>(it->second);
+    if (auto it = ev.metrics.find("total_steps"); it != ev.metrics.end()) training_.total_steps = static_cast<int>(it->second);
+    if (auto it = ev.metrics.find("runs"); it != ev.metrics.end()) training_.runs = static_cast<int>(it->second);
+    if (auto it = ev.metrics.find("n_clips"); it != ev.metrics.end()) training_.n_clips = static_cast<int>(it->second);
+    if (auto it = ev.metrics.find("loss"); it != ev.metrics.end()) {
+        training_.loss_history.push_back(static_cast<float>(it->second));
+    } else {
+        if (auto it0 = ev.metrics.find("loss_start"); it0 != ev.metrics.end() && training_.loss_history.empty()) {
+            training_.loss_history.push_back(static_cast<float>(it0->second));
+        }
+        if (auto it1 = ev.metrics.find("loss_end"); it1 != ev.metrics.end()) {
+            training_.loss_history.push_back(static_cast<float>(it1->second));
+        } else if (auto it2 = ev.metrics.find("loss_last"); it2 != ev.metrics.end()) {
+            training_.loss_history.push_back(static_cast<float>(it2->second));
+        }
+    }
+    if (training_.loss_history.size() > 80) {
+        training_.loss_history.erase(training_.loss_history.begin());
+    }
+
     for (auto& st : stages_) {
         if (st.stage == ev.stage) {
             st.status = ev.status;

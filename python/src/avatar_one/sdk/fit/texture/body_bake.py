@@ -21,8 +21,69 @@ from scipy.spatial.transform import Rotation
 
 from avatar_one.sdk.core.camera import Camera
 from avatar_one.sdk.core.motion import MotionClip
-from avatar_one.sdk.fit.body_shape import extract_clean_silhouette
+from avatar_one.sdk.fit.body_shape import extract_clean_silhouette, sanitize_body_shape
 from avatar_one.sdk.nn.mesh import Mesh
+
+
+def _pull_push_fill(img_f32: np.ndarray, valid_mask: np.ndarray) -> np.ndarray:
+    """Multi-scale pull-push pyramid hole filling for seamless UV atlas completion."""
+    h, w, c = img_f32.shape
+    if valid_mask.all() or not valid_mask.any():
+        return img_f32.copy()
+
+    # Build pyramid (pull phase)
+    imgs = [img_f32 * valid_mask[:, :, None].astype(np.float32)]
+    ws = [valid_mask.astype(np.float32)]
+    cur_h, cur_w = h, w
+    while cur_h > 4 and cur_w > 4:
+        nh, nw = max(2, cur_h // 2), max(2, cur_w // 2)
+        c_down = cv2.resize(imgs[-1], (nw, nh), interpolation=cv2.INTER_AREA)
+        w_down = cv2.resize(ws[-1], (nw, nh), interpolation=cv2.INTER_AREA)
+        imgs.append(c_down)
+        ws.append(w_down)
+        cur_h, cur_w = nh, nw
+
+    # Normalize coarsest level
+    w_top = ws[-1]
+    c_top = imgs[-1] / np.maximum(w_top[:, :, None], 1e-6)
+    if (w_top <= 1e-6).any() and (w_top > 1e-6).any():
+        med = np.median(c_top[w_top > 1e-6], axis=0)
+        c_top[w_top <= 1e-6] = med
+
+    # Push phase (upsample and blend into uncovered texels)
+    cur = c_top
+    for lvl in range(len(imgs) - 2, -1, -1):
+        lh, lw = imgs[lvl].shape[:2]
+        up = cv2.resize(cur, (lw, lh), interpolation=cv2.INTER_LINEAR)
+        wl = ws[lvl]
+        has_w = wl > 1e-4
+        # Normalize valid texels at this level and smoothly blend partial border weights
+        norm_c = np.where(has_w[:, :, None], imgs[lvl] / np.maximum(wl[:, :, None], 1e-6), up)
+        alpha = np.clip(wl * 1.5, 0.0, 1.0)[:, :, None]
+        cur = norm_c * alpha + up * (1.0 - alpha)
+    return cur.astype(np.float32)
+
+
+def generate_body_bump_map(texture_bgr: np.ndarray) -> np.ndarray:
+    """Vygeneruje čistou 8-bitovou výškovou/bump mapu (kůže + struktura látky) z UV albeda pro OpenGL relief."""
+    gray = cv2.cvtColor(texture_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+    # Středně-vysokofrekvenční detail (šev látky, struktura vlasů, jemné rysy obličeje)
+    low = cv2.GaussianBlur(gray, (0, 0), 3.0)
+    high = gray - low
+    # Jemný deterministický mikro-reliéf pórů kůže
+    rng = np.random.default_rng(42)
+    h, w = gray.shape[:2]
+    micro = rng.normal(0.0, 0.018, size=(max(h // 2, 1), max(w // 2, 1))).astype(np.float32)
+    micro = cv2.resize(micro, (w, h), interpolation=cv2.INTER_LINEAR)
+    micro = cv2.GaussianBlur(micro, (3, 3), 0.7)
+    bump = 0.5 + np.clip(high * 1.65 + micro, -0.45, 0.45)
+    return np.clip(np.round(bump * 255.0), 0, 255).astype(np.uint8)
+
+
+def _aces_tonemap(x: np.ndarray) -> np.ndarray:
+    """ACES filmic tone mapping pro přirozený kontrast bez přepalů a plastových stínů."""
+    a, b, c, d, e = 2.51, 0.03, 2.43, 0.59, 0.14
+    return np.clip((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0)
 
 
 @dataclass
@@ -134,11 +195,17 @@ def bake_body_texture(
     resolution: int = 1024,
     n_views: int = 12,
 ) -> BodyBakeResult:
-    """Zapeče 1024×1024 (nebo 2048×2048) UV texturu celého 3D těla z více pohledů videa."""
+    """Zapeče 1024×1024 (nebo 2048×2048) fotorealistickou UV texturu celého 3D těla z více pohledů videa.
+
+    Používá per-view barevnou/expoziční normalizaci, měkkou Tukey robustní fúzi proti stínům/vlasům/pozadí,
+    víceúrovňové pull-push doplnění nepokrytých oblastí a mip-safe dilataci UV ostrovů.
+    """
     torch.set_num_threads(4)
+    bone, girth = sanitize_body_shape(bone, girth)
     mesh, T_v, T_uv = _load_full_rig_and_uv(rig_path)
     ys, xs, tids, bary = _rasterize_uv_atlas(T_uv, resolution)
     tv_tex = T_v[tids]  # (N_tex, 3)
+    n_tex = len(ys)
 
     T = min(clip.T, len(cams), len(frames_bgr))
     sel = np.unique(np.linspace(0, max(T - 1, 0), min(n_views, T), dtype=int))
@@ -154,8 +221,9 @@ def bake_body_texture(
     with torch.no_grad():
         V_all = mesh.vertices(rr_s, rp_s, q_s, H_s, bone=b_t, girth=g_t).cpu().numpy()
 
-    acc_col = np.zeros((len(ys), 3), dtype=np.float64)
-    acc_w = np.zeros((len(ys),), dtype=np.float64)
+    # Kompaktní per-view buffery pro expoziční normalizaci a robustní fúzi
+    samples_col = np.zeros((K, n_tex, 3), dtype=np.uint8)
+    samples_w = np.zeros((K, n_tex), dtype=np.float32)
 
     for k_i, t_idx in enumerate(sel):
         bgr = frames_bgr[t_idx]
@@ -170,7 +238,7 @@ def bake_body_texture(
         zbuf = _render_zbuffer_camera(V_cam, T_v, fx, fy, cx, cy, W_im, H_im)
         mesh_hint = (zbuf < 1e5).astype(np.uint8) * 255
         gt_mask, _ = extract_clean_silhouette(bgr, hint_mask=mesh_hint)
-        # Odstup od okraje masky popředí (chrání před napečením bílého pozadí na hranách!)
+        # Odstup od okraje masky popředí (chrání před napečením pozadí na hranách končetin!)
         fg_dist = cv2.distanceTransform((gt_mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
 
         # Normály trojúhelníků v rámu kamery
@@ -187,7 +255,7 @@ def bake_body_texture(
             + bary[:, 2:3] * V_cam[tv_tex[:, 2]]
         )
         nz_tex = n_tri[tids, 2]
-        facing = np.clip(-nz_tex, 0.0, 1.0)  # >0 = míří ke kameře
+        facing = np.clip(-nz_tex, 0.0, 1.0)
 
         z_tex = p_tex[:, 2]
         u_tex = fx * p_tex[:, 0] / np.maximum(z_tex, 1e-4) + cx
@@ -201,13 +269,13 @@ def bake_body_texture(
         if len(idx_ok) == 0:
             continue
         ui_ok, vi_ok = ui[idx_ok], vi[idx_ok]
-        # Přísná Z-buffer viditelnost + ochrana >= 6 px od okraje masky popředí (žádné bílé šmouhy na stehnech!)
-        vis = (z_tex[idx_ok] <= zbuf[vi_ok, ui_ok] + 0.035) & (fg_dist[vi_ok, ui_ok] >= 6.0)
+        min_fg_dist = max(3.5, 0.007 * float(min(H_im, W_im)))
+        vis = (z_tex[idx_ok] <= zbuf[vi_ok, ui_ok] + 0.032) & (fg_dist[vi_ok, ui_ok] >= min_fg_dist)
         idx_vis = idx_ok[vis]
         if len(idx_vis) == 0:
             continue
 
-        # Vektorizované bilineární vzorkování barvy z reálného videa (bez limitu SHRT_MAX v cv2.remap)
+        # Bilineární vzorkování barvy z reálného videa
         ux = np.clip(u_tex[idx_vis], 0.0, W_im - 1.001)
         vy = np.clip(v_tex[idx_vis], 0.0, H_im - 1.001)
         x0 = np.floor(ux).astype(np.int32)
@@ -220,50 +288,101 @@ def bake_body_texture(
         c11 = bgr[y0 + 1, x0 + 1].astype(np.float32)
         col = (c00 * (1.0 - fx_b) + c10 * fx_b) * (1.0 - fy_b) + (c01 * (1.0 - fx_b) + c11 * fx_b) * fy_b
 
-        # Potlačení bílého pozadí (pokud by se přes z-buffer/siluetu dostal téměř čistě bílý pixel pozadí)
-        is_bg_white = (col[:, 0] > 235.0) & (col[:, 1] > 235.0) & (col[:, 2] > 235.0)
+        # Potlačení bílého / světle šedého studiového pozadí a okrajového halo (nízká saturace + vysoký jas)
+        c_min = col.min(axis=1)
+        c_max = col.max(axis=1)
+        is_bg_white = (c_min > 205.0) & ((c_max - c_min) < 28.0)
         keep = ~is_bg_white
         if not keep.any():
             continue
         idx_vis = idx_vis[keep]
         col = col[keep]
 
-        # Váha = ostrost pohledu (facing^4) * jistota uvnitř siluety
-        edge_w = np.clip((fg_dist[vi[idx_vis], ui[idx_vis]] - 4.0) / 14.0, 0.15, 1.0)
-        w = (facing[idx_vis] ** 4) * edge_w
-        acc_col[idx_vis] += col.astype(np.float64) * w[:, None]
-        acc_w[idx_vis] += w
+        # Hladká rampa od okraje viditelnosti (eliminuje tvrdé přechody švů)
+        f_ramp = np.clip((facing[idx_vis] - 0.34) / 0.66, 0.0, 1.0)
+        edge_w = np.clip((fg_dist[vi[idx_vis], ui[idx_vis]] - (min_fg_dist - 1.0)) / max(12.0, min_fg_dist * 2.0), 0.10, 1.0)
+        w = (f_ramp ** 3.2) * edge_w
 
-    tex = np.zeros((resolution, resolution, 3), dtype=np.uint8)
+        samples_col[k_i, idx_vis] = np.clip(np.round(col), 0, 255).astype(np.uint8)
+        samples_w[k_i, idx_vis] = w.astype(np.float32)
+
+    # 1) Per-view expoziční a barevná normalizace vůči nejlepšímu referenčnímu pohledu
+    view_totals = samples_w.sum(axis=1)
+    if K >= 2 and float(view_totals.max()) > 1e-3:
+        ref_i = int(np.argmax(view_totals))
+        ref_vis = samples_w[ref_i] > 0.05
+        ref_col_f = samples_col[ref_i].astype(np.float32)
+        for k_i in range(K):
+            if k_i == ref_i or view_totals[k_i] <= 1e-3:
+                continue
+            ov = ref_vis & (samples_w[k_i] > 0.05)
+            if int(ov.sum()) < 200:
+                continue
+            src_ov = samples_col[k_i, ov].astype(np.float32)
+            ref_ov = ref_col_f[ov]
+            mid = (src_ov.mean(axis=1) > 25.0) & (src_ov.mean(axis=1) < 225.0) & (ref_ov.mean(axis=1) > 25.0)
+            if int(mid.sum()) < 100:
+                continue
+            gain = np.median(ref_ov[mid], axis=0) / np.maximum(np.median(src_ov[mid], axis=0), 1.0)
+            gain = np.clip(gain, 0.82, 1.22).astype(np.float32)
+            vis_k = samples_w[k_i] > 0.0
+            adj = np.clip(samples_col[k_i, vis_k].astype(np.float32) * gain[None, :], 0.0, 255.0)
+            samples_col[k_i, vis_k] = np.round(adj).astype(np.uint8)
+
+    # 2) Robustní měkká fúze přes pohledy (potlačí tmavé šmouhy vlasů/stínů bez ostrých Voronoi švů)
+    w_sum = samples_w.sum(axis=0)
+    filled = w_sum > 1e-5
+    fused = np.zeros((n_tex, 3), dtype=np.float32)
+    if filled.any():
+        # První průchod: hladký vážený průměr
+        acc = np.zeros((int(filled.sum()), 3), dtype=np.float32)
+        f_idx = np.flatnonzero(filled)
+        for k_i in range(K):
+            wk = samples_w[k_i, f_idx]
+            nz = wk > 0.0
+            if nz.any():
+                acc[nz] += samples_col[k_i, f_idx[nz]].astype(np.float32) * wk[nz, None]
+        base_col = acc / np.maximum(w_sum[f_idx, None], 1e-6)
+
+        # Druhý průchod: měkké potlačení barevných outlierů (podlaha váhy 0.12 -> nulové ostré švy!)
+        acc2 = np.zeros_like(base_col)
+        w2_sum = np.zeros(len(f_idx), dtype=np.float32)
+        sigma_col = 42.0
+        for k_i in range(K):
+            wk = samples_w[k_i, f_idx]
+            nz = wk > 0.0
+            if not nz.any():
+                continue
+            ck = samples_col[k_i, f_idx[nz]].astype(np.float32)
+            diff = np.linalg.norm(ck - base_col[nz], axis=1)
+            rob_w = 0.12 + 0.88 * np.exp(-0.5 * (diff / sigma_col) ** 2)
+            we = wk[nz] * rob_w
+            acc2[nz] += ck * we[:, None]
+            w2_sum[nz] += we
+        fused[f_idx] = np.clip(acc2 / np.maximum(w2_sum[:, None], 1e-6), 0.0, 255.0)
+
+    tex_f = np.zeros((resolution, resolution, 3), dtype=np.float32)
     cov = np.zeros((resolution, resolution), dtype=bool)
-    filled = acc_w > 1e-6
-    tex[ys[filled], xs[filled]] = np.clip(acc_col[filled] / acc_w[filled, None], 0, 255).astype(np.uint8)
+    tex_f[ys[filled], xs[filled]] = fused[filled]
     cov[ys[filled], xs[filled]] = True
 
     atlas_mask = np.zeros((resolution, resolution), dtype=bool)
     atlas_mask[ys, xs] = True
     cov_pct = 100.0 * float(cov.sum()) / max(float(atlas_mask.sum()), 1.0)
 
-    # Jemné dopnění nepokrytých švů/zákrytů pomocí inpaint (zůstává 100 % naše textura!)
-    holes = (atlas_mask & (~cov)).astype(np.uint8) * 255
-    if holes.any() and cov.any():
-        # Nejdřív základní výplň průměrnou barvou kůže/těla do úplně prázdných oblastí a pak inpaint
-        med_col = np.median(tex[cov], axis=0).astype(np.uint8)
-        tex_fill = tex.copy()
-        tex_fill[~cov] = med_col
-        # Inpaint jen v blízkosti pokrytých texelů (do 25 px) pro plynulé přechody švů
-        near_cov = cv2.dilate(cov.astype(np.uint8) * 255, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31)))
-        inpaint_mask = cv2.bitwise_and(holes, near_cov)
-        if inpaint_mask.any():
-            tex = cv2.inpaint(tex_fill, inpaint_mask, 5, cv2.INPAINT_TELEA)
-        else:
-            tex = tex_fill
-
-    # Jemné doostření (unsharp mask) jen na pokrytých texelech pro ostřejší rysy obličeje, vlasů a látky
+    # 3) Multi-scale pull-push doplnění děr + mip-safe dilatace za okraje UV ostrovů (žádné tmavé švy v OpenGL!)
     if cov.any():
-        blur = cv2.GaussianBlur(tex, (0, 0), 1.1)
-        sharp = cv2.addWeighted(tex, 1.26, blur, -0.26, 0)
+        filled_f = _pull_push_fill(tex_f, cov)
+        tex = np.clip(np.round(filled_f), 0, 255).astype(np.uint8)
+        # Jemný bilateral filter v oblastech pokrytých více pohledy (potlačí barevný šum, zachová hrany!)
+        smooth_b = cv2.bilateralFilter(tex, d=5, sigmaColor=16, sigmaSpace=4)
+        tex = cv2.addWeighted(tex, 0.55, smooth_b, 0.45, 0)
+        # Jemné doostření na pokrytých texelech pro čisté rysy
+        blur = cv2.GaussianBlur(tex, (0, 0), 1.0)
+        sharp = cv2.addWeighted(tex, 1.22, blur, -0.22, 0)
         tex = np.where(cov[:, :, None], sharp, tex)
+    else:
+        tex = np.zeros((resolution, resolution, 3), dtype=np.uint8)
 
     return BodyBakeResult(texture_bgr=tex, coverage=cov, coverage_pct=round(cov_pct, 2), views_used=K)
 
@@ -288,6 +407,7 @@ def render_textured_dqs_sequence(
     a bilineárně vzorkuje naši zapečenou `texture_bgr` s hladkým Phong/Gouraud 3D stínováním!
     """
     torch.set_num_threads(4)
+    bone, girth = sanitize_body_shape(bone, girth)
     mesh, T_v, T_uv = _load_full_rig_and_uv(rig_path)
     res_h, res_w = texture_bgr.shape[:2]
 
@@ -324,11 +444,23 @@ def render_textured_dqs_sequence(
     cam_dist = max(3.75, max_z + max_abs_x * f / max(width * 0.43, 1.0))
     cam_y = 0.88
 
-    # 3-bodové studiové osvětlení (klíčové + měkké výplňové + jemný konturový rim)
-    key_light = np.array([-0.24, 0.44, 0.86], dtype=np.float32)
+    # 3-bodové studiové osvětlení (teplé klíčové + chladné výplňové + konturový rim)
+    key_light = np.array([-0.26, 0.46, 0.85], dtype=np.float32)
     key_light /= np.linalg.norm(key_light)
-    fill_light = np.array([0.62, 0.22, 0.75], dtype=np.float32)
+    fill_light = np.array([0.65, 0.24, 0.72], dtype=np.float32)
     fill_light /= np.linalg.norm(fill_light)
+    view_dir = np.array([0.0, 0.0, 1.0], dtype=np.float32)
+    half_key = key_light + view_dir
+    half_key /= np.linalg.norm(half_key)
+    half_fill = fill_light + view_dir
+    half_fill /= np.linalg.norm(half_fill)
+    # Lineární barvy světel (BGR pořadí!)
+    key_tint_bgr = np.array([0.94, 0.99, 1.05], dtype=np.float32)
+    fill_tint_bgr = np.array([1.10, 1.02, 0.93], dtype=np.float32)
+    sss_tint_bgr = np.array([0.52, 0.68, 1.00], dtype=np.float32)
+    sky_amb_bgr = np.array([0.34, 0.31, 0.28], dtype=np.float32)
+    gnd_amb_bgr = np.array([0.16, 0.17, 0.20], dtype=np.float32)
+    rim_tint_bgr = np.array([1.05, 0.98, 0.92], dtype=np.float32)
 
     out_p = pathlib.Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
@@ -384,16 +516,12 @@ def render_textured_dqs_sequence(
         n = np.cross(v1 - v0, v2 - v0)
         n_u = n / np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-8)
 
-        # Hladké vrcholové normály pro 3-bodové Gouraud stínování (nulové fazetky!)
+        # Hladké vrcholové normály pro per-pixel Phong + SSS + Blinn-Phong stínování
         v_norm = np.zeros_like(Vt, dtype=np.float32)
         np.add.at(v_norm, T_v[:, 0], n_u)
         np.add.at(v_norm, T_v[:, 1], n_u)
         np.add.at(v_norm, T_v[:, 2], n_u)
         v_norm /= np.maximum(np.linalg.norm(v_norm, axis=-1, keepdims=True), 1e-8)
-        diff_key = np.clip(v_norm @ key_light, 0.0, 1.0)
-        diff_fill = np.clip(v_norm @ fill_light, 0.0, 1.0)
-        rim = np.power(np.clip(1.0 - np.abs(v_norm[:, 2]), 0.0, 1.0), 2.6)
-        v_shade = (0.38 + 0.54 * diff_key + 0.16 * diff_fill + 0.12 * rim).astype(np.float32)
 
         z_tri = (zc[T_v[:, 0]] + zc[T_v[:, 1]] + zc[T_v[:, 2]]) / 3.0
         front = (n_u[:, 2] > 0.0) & (z_tri > 0.3)
@@ -426,7 +554,7 @@ def render_textured_dqs_sequence(
             ws = np.maximum(w0 + w1 + w2, 1e-6)
             w0, w1, w2 = w0 / ws, w1 / ws, w2 / ws
 
-            # Per-pixel interpolace UV souřadnic + bilineární vzorkování z naší zapečené UV textury
+            # Per-pixel interpolace UV souřadnic + bilineární vzorkování v lineárním prostoru
             uv_p = (
                 w0[:, None] * T_uv[tids, 0, :]
                 + w1[:, None] * T_uv[tids, 1, :]
@@ -440,11 +568,54 @@ def render_textured_dqs_sequence(
             c10 = texture_bgr[ty0, tx0 + 1].astype(np.float32)
             c01 = texture_bgr[ty0 + 1, tx0].astype(np.float32)
             c11 = texture_bgr[ty0 + 1, tx0 + 1].astype(np.float32)
-            col = (c00 * (1.0 - fx_t) + c10 * fx_t) * (1.0 - fy_t) + (c01 * (1.0 - fx_t) + c11 * fx_t) * fy_t
+            col_srgb = ((c00 * (1.0 - fx_t) + c10 * fx_t) * (1.0 - fy_t) + (c01 * (1.0 - fx_t) + c11 * fx_t) * fy_t) / 255.0
+            albedo_lin = np.power(np.clip(col_srgb, 0.0, 1.0), 2.2)
 
-            # Hladké Gouraud 3D stínování
-            sh_p = (w0 * v_shade[tv_p[:, 0]] + w1 * v_shade[tv_p[:, 1]] + w2 * v_shade[tv_p[:, 2]])[:, None]
-            studio[ys, xs] = np.clip(col * sh_p, 0, 255).astype(np.uint8)
+            # Per-pixel interpolovaná normála
+            n_p = (
+                w0[:, None] * v_norm[tv_p[:, 0]]
+                + w1[:, None] * v_norm[tv_p[:, 1]]
+                + w2[:, None] * v_norm[tv_p[:, 2]]
+            )
+            n_p /= np.maximum(np.linalg.norm(n_p, axis=-1, keepdims=True), 1e-6)
+
+            # Pre-integrated SSS wrap-diffuse + hemisphere IBL + Blinn-Phong specular + Fresnel rim
+            ndotk = n_p @ key_light
+            diff_k = np.clip(ndotk, 0.0, 1.0)[:, None]
+            wrap_k = np.clip((ndotk + 0.35) / 1.35, 0.0, 1.0)[:, None]
+            sss_band = np.clip(wrap_k - diff_k, 0.0, 1.0)
+            diff_f = np.clip((n_p @ fill_light + 0.20) / 1.20, 0.0, 1.0)[:, None]
+
+            hemi = (0.5 * (n_p[:, 1] + 1.0))[:, None]
+            amb = hemi * sky_amb_bgr[None, :] + (1.0 - hemi) * gnd_amb_bgr[None, :]
+
+            ndotv = np.clip(n_p[:, 2], 0.0, 1.0)
+            fres = np.power(1.0 - ndotv, 3.2)[:, None]
+            spec_k = np.power(np.clip(n_p @ half_key, 0.0, 1.0), 28.0)[:, None] * 0.075
+            spec_f = np.power(np.clip(n_p @ half_fill, 0.0, 1.0), 18.0)[:, None] * 0.025
+            rim = fres * 0.14 * rim_tint_bgr[None, :]
+
+            lit_lin = (
+                albedo_lin * (amb + 0.80 * diff_k * key_tint_bgr[None, :] + 0.30 * sss_band * sss_tint_bgr[None, :] + 0.24 * diff_f * fill_tint_bgr[None, :])
+                + (spec_k * key_tint_bgr[None, :] + spec_f * fill_tint_bgr[None, :] + rim) * (0.4 + 0.6 * fres)
+            )
+            mapped = _aces_tonemap(lit_lin * 0.96)
+            out_srgb = np.power(np.clip(mapped, 0.0, 1.0), 1.0 / 2.2) * 255.0
+
+            fg_img = studio.copy()
+            fg_img[ys, xs] = np.clip(out_srgb, 0, 255).astype(np.uint8)
+            # Jemný anti-aliasing siluety na hraně avatara proti studiovému pozadí
+            fg_mask = (tri_id >= 0).astype(np.uint8) * 255
+            edge_blur = cv2.GaussianBlur(fg_mask, (3, 3), 0.7).astype(np.float32) / 255.0
+            edge_band = (edge_blur > 0.02) & (edge_blur < 0.98)
+            studio[ys, xs] = fg_img[ys, xs]
+            if edge_band.any():
+                a = edge_blur[edge_band, None]
+                fg_soft = cv2.GaussianBlur(fg_img, (3, 3), 0.6)
+                studio[edge_band] = np.clip(
+                    fg_soft[edge_band].astype(np.float32) * a + bg_studio[edge_band].astype(np.float32) * (1.0 - a),
+                    0, 255,
+                ).astype(np.uint8)
 
         cv2.rectangle(studio, (0, 0), (width, 28), (30, 22, 18), -1)
         cv2.putText(studio, f"3D UV Avatar (generated) | {label or clip.solver} | fr {int(clip.frames[t])}", (10, 19),
@@ -477,6 +648,7 @@ def export_preview_mesh_bin(
     import struct
 
     torch.set_num_threads(4)
+    bone, girth = sanitize_body_shape(bone, girth)
     mesh, T_v, T_uv = _load_full_rig_and_uv(rig_path)
     T = clip.T
 
@@ -541,10 +713,24 @@ def export_preview_mesh_bin(
         N_gl.tofile(f)
     tmp_bin.replace(bin_p)
 
+    tex_resolved = str(pathlib.Path(texture_path).resolve()) if texture_path else ""
+    bump_resolved = ""
+    if texture_path and pathlib.Path(texture_path).is_file():
+        tp = pathlib.Path(texture_path)
+        bp = tp.with_name(tp.stem + "_bump.png")
+        if not bp.is_file():
+            tbgr = cv2.imread(str(tp), cv2.IMREAD_COLOR)
+            if tbgr is not None:
+                cv2.imwrite(str(bp), generate_body_bump_map(tbgr))
+        if bp.is_file():
+            bump_resolved = str(bp.resolve())
+
     meta = {
         "format": "ithaca-mesh/1",
         "mesh_bin": str(bin_p.resolve()),
-        "texture_file": str(pathlib.Path(texture_path).resolve()) if texture_path else "",
+        "texture_file": tex_resolved,
+        "texture_path": tex_resolved,
+        "bump_texture_path": bump_resolved,
         "n_frames": int(T),
         "n_verts": Nv,
         "n_tris": Nt,

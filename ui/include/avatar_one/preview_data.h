@@ -64,7 +64,10 @@ struct PreviewFrame {
     std::vector<std::array<float, 3>> joints;      // meters, +Y up, +Z forward
     std::vector<Capsule3D> capsules;               // volumetric 3D body capsules
     std::string overlay_image;                     // real video frame with 3D outline overlay
+    std::string aligned_avatar_image;              // 1:1 camera-matched avatar above video (exact size/pos)
     std::string textured_image;                    // DQS textured 3D body+head render from video
+    float iou_pct = 0.0f;                          // per-frame silhouette IoU %
+    float kp_err_px = 0.0f;                        // per-frame median 2D keypoint error (px)
     std::vector<std::array<float, 2>> outline_2d;  // normalized [0..1] 2D silhouette points
     std::array<float, 2> contact_feet{0.0f, 0.0f}; // [L, R] stance contact [0..1]
     std::array<float, 2> root_vel_xz{0.0f, 0.0f};  // [vx, vz] m/s for infinite treadmill

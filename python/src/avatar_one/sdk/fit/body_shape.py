@@ -24,6 +24,40 @@ from avatar_one.sdk.nn.mesh import Mesh
 from avatar_one.sdk.nn.model import BODY, BONES
 
 
+# Anatomické meze v lineárním prostoru (1.0 = výchozí šablona) pro zachování lidských proporcí
+# BODY:  [boky, pas, hrudník, krk, hlava, nadloktí, předloktí, stehno, lýtko]
+GIRTH_LO = np.array([0.86, 0.86, 0.86, 0.92, 0.96, 0.88, 0.88, 0.86, 0.86], dtype=np.float32)
+GIRTH_HI = np.array([1.15, 1.14, 1.15, 1.06, 1.04, 1.12, 1.12, 1.15, 1.14], dtype=np.float32)
+# BONES: [pánev, bederní, hrudní, krk, hlava, klíční, nadloktí, předloktí, ruka, stehno, holeň, chodidlo]
+BONE_LO = np.array([0.90, 0.90, 0.90, 0.94, 0.96, 0.90, 0.90, 0.90, 0.92, 0.90, 0.90, 0.92], dtype=np.float32)
+BONE_HI = np.array([1.10, 1.10, 1.10, 1.06, 1.04, 1.10, 1.10, 1.10, 1.08, 1.10, 1.10, 1.08], dtype=np.float32)
+
+
+def sanitize_body_shape(
+    bone: np.ndarray | list[float] | None,
+    girth: np.ndarray | list[float] | None,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Ořízne a zjemní načtený tvar těla do anatomicky realistických mezí (brání deformaci hlavy a paží)."""
+    b_out = None
+    g_out = None
+    if bone is not None:
+        b = np.asarray(bone, dtype=np.float32).reshape(-1)
+        if b.shape[0] == len(BONE_LO):
+            b_out = np.clip(np.where(np.isfinite(b), b, 1.0), BONE_LO, BONE_HI).astype(np.float32)
+    if girth is not None:
+        g = np.asarray(girth, dtype=np.float32).reshape(-1)
+        if g.shape[0] == len(GIRTH_LO):
+            g_out = np.clip(np.where(np.isfinite(g), g, 1.0), GIRTH_LO, GIRTH_HI).astype(np.float32)
+            # Zabrání náhlému zúžení mezi sousedními segmenty končetin a trupu
+            arm_mid = 0.5 * (g_out[5] + g_out[6])
+            g_out[5] = 0.7 * g_out[5] + 0.3 * arm_mid
+            g_out[6] = 0.7 * g_out[6] + 0.3 * arm_mid
+            leg_mid = 0.5 * (g_out[7] + g_out[8])
+            g_out[7] = 0.7 * g_out[7] + 0.3 * leg_mid
+            g_out[8] = 0.7 * g_out[8] + 0.3 * leg_mid
+    return b_out, g_out
+
+
 @dataclass
 class BodyShapeResult:
     """Výsledek multi-view fitu 3D tvaru těla na DQS meshi."""
@@ -223,11 +257,13 @@ def fit_dqs_body_shape(
         iou_b_list.append(iou_0)
         err_b_list.append(err_0)
 
-    # Optimalizované parametry v log-prostoru (1.0 = výchozí šablona)
-    # Anatomické meze: hlava/krk těsně (±8 %, aby vlasy nenafukovaly krk/čelist), tělo a končetiny (-22 % .. +20 %)
-    g_lo = torch.tensor([-0.22, -0.22, -0.22, -0.08, -0.08, -0.22, -0.22, -0.22, -0.22], dtype=torch.float32)
-    g_hi = torch.tensor([0.20, 0.20, 0.20, 0.08, 0.08, 0.18, 0.18, 0.20, 0.20], dtype=torch.float32)
-    g_reg_w = torch.tensor([1.0, 1.0, 1.0, 4.0, 4.0, 1.5, 1.5, 1.0, 1.0], dtype=torch.float32)
+    # Optimalizované parametry v log-prostoru (1.0 = výchozí šablona) s přísnými anatomickými mezemi
+    g_lo = torch.tensor(np.log(GIRTH_LO), dtype=torch.float32)
+    g_hi = torch.tensor(np.log(GIRTH_HI), dtype=torch.float32)
+    b_lo = torch.tensor(np.log(BONE_LO), dtype=torch.float32)
+    b_hi = torch.tensor(np.log(BONE_HI), dtype=torch.float32)
+    g_reg_w = torch.tensor([1.5, 1.8, 1.5, 6.0, 10.0, 2.5, 2.5, 1.5, 1.5], dtype=torch.float32)
+    b_reg_w = torch.tensor([1.5, 1.5, 1.5, 5.0, 10.0, 1.5, 1.8, 1.8, 3.0, 1.5, 1.5, 3.0], dtype=torch.float32)
     log_girth = torch.zeros(len(BODY), dtype=torch.float32, requires_grad=True)
     log_bone = torch.zeros(len(BONES), dtype=torch.float32, requires_grad=True)
     opt = torch.optim.Adam([log_girth, log_bone], lr=lr)
@@ -235,7 +271,7 @@ def fit_dqs_body_shape(
     for _ in range(steps):
         opt.zero_grad()
         girth = torch.exp(torch.clamp(log_girth, min=g_lo, max=g_hi))[None].expand(K, -1)
-        bone = torch.exp(log_bone.clamp(-0.14, 0.14))[None].expand(K, -1)
+        bone = torch.exp(torch.clamp(log_bone, min=b_lo, max=b_hi))[None].expand(K, -1)
         V = mesh.vertices(rr_s, rp_s, q_s, H_s, bone=bone, girth=girth)
         N = mesh.normals(V)  # (K, N_v, 3)
 
@@ -260,14 +296,25 @@ def fit_dqs_body_shape(
             loss_out = (F.relu(sdf_val) ** 2).mean()
             loss = loss + loss_rim + 0.25 * loss_out
 
-        # Regularizace k anatomickým proporcím (silnější na krk/hlavu proti vlivu vlasů)
-        loss = loss / K + 25.0 * (g_reg_w * (log_girth ** 2)).mean() + 50.0 * (log_bone ** 2).mean()
+        # Regularizace k anatomickým proporcím + hladkost mezi sousedními segmenty (paže, nohy, trup)
+        smooth_g = (
+            (log_girth[0] - log_girth[1]) ** 2
+            + (log_girth[1] - log_girth[2]) ** 2
+            + (log_girth[5] - log_girth[6]) ** 2
+            + (log_girth[7] - log_girth[8]) ** 2
+        )
+        loss = (
+            loss / K
+            + 30.0 * (g_reg_w * (log_girth ** 2)).mean()
+            + 60.0 * (b_reg_w * (log_bone ** 2)).mean()
+            + 20.0 * smooth_g
+        )
         loss.backward()
         opt.step()
 
     with torch.no_grad():
         girth_opt = torch.exp(torch.clamp(log_girth, min=g_lo, max=g_hi))
-        bone_opt = torch.exp(log_bone.clamp(-0.14, 0.14))
+        bone_opt = torch.exp(torch.clamp(log_bone, min=b_lo, max=b_hi))
         V_after = mesh.vertices(
             rr_s, rp_s, q_s, H_s,
             bone=bone_opt[None].expand(K, -1),

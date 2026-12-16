@@ -38,6 +38,18 @@ struct StageProgress {
     std::map<std::string, double> metrics;
 };
 
+struct TrainingProgress {
+    std::string active_stage;
+    std::string active_detail;
+    double progress = 0.0;
+    int step = 0;
+    int steps = 0;
+    int total_steps = 0;
+    int runs = 0;
+    int n_clips = 0;
+    std::vector<float> loss_history;
+};
+
 // Parse one NDJSON line emitted by avatar_one.sdk.workflow.emit_event().
 bool parseJobEventLine(const std::string& line, JobEvent& out);
 
@@ -58,12 +70,14 @@ public:
     const std::vector<std::string>& logLines() const { return log_lines_; }
     const AvatarIntentSummary& lastIntent() const { return last_intent_; }
     bool hasIntent() const { return has_intent_; }
+    const TrainingProgress& training() const { return training_; }
 
 private:
     std::vector<StageProgress> stages_;
     std::vector<std::string> log_lines_;
     AvatarIntentSummary last_intent_;
     bool has_intent_ = false;
+    TrainingProgress training_;
 };
 
 }  // namespace avatar_one::ui

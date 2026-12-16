@@ -18,6 +18,7 @@ struct PreviewRenderOptions {
     bool show_head_texture = false;
     bool show_head_3d = false;
     ithaca::view::ImageId overlay_image_id{};
+    ithaca::view::ImageId aligned_avatar_image_id{};
     ithaca::view::ImageId textured_image_id{};
     ithaca::view::ImageId head_texture_id{};
 };

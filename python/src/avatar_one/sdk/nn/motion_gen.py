@@ -195,19 +195,24 @@ def train_motion_control_net(
     w_collision: float = 12.0,
     w_footprint: float = 4.0,
     w_smooth: float = 0.4,
+    ckpt_in: str | os.PathLike | None = None,
     ckpt_out: str | os.PathLike | None = None,
+    clip_weights: Sequence[float] | None = None,
+    clip_ids: Sequence[str] | None = None,
     threads: int = 2,
     device: str = "cpu",
     seed: int = 42,
 ) -> tuple[MotionControlNet, dict]:
-    """Natrénuje `MotionControlNet` na jednom či více `spacetime/1` klipech s physics losses."""
+    """Kumulativně natrénuje/doučí `MotionControlNet` na jednom či více `spacetime/1` klipech s physics losses."""
     torch.set_num_threads(max(1, min(int(threads), 4)))
     torch.manual_seed(seed)
     kin = kin or Kin(device=device)
     dev = torch.device(device)
 
     dataset = []
-    for item in clips:
+    valid_w: list[float] = []
+    valid_ids: list[str] = []
+    for idx_i, item in enumerate(clips):
         mc = _load_clip_for_gen(item)
         if mc is None:
             continue
@@ -228,11 +233,37 @@ def train_motion_control_net(
             "cf": cf_t,
             "H": float(mc.height),
         })
+        w_i = float(clip_weights[idx_i]) if (clip_weights is not None and idx_i < len(clip_weights)) else 1.0
+        valid_w.append(max(w_i, 1e-3))
+        if clip_ids is not None and idx_i < len(clip_ids):
+            valid_ids.append(str(clip_ids[idx_i]))
+        elif isinstance(item, (str, os.PathLike)):
+            valid_ids.append(str(item))
 
     if not dataset:
         raise ValueError("train_motion_control_net: žádný platný klip k trénování.")
 
-    net = MotionControlNet(n_dof=kin.rom_lo.shape[0], hidden=hidden).to(dev)
+    probs = np.asarray(valid_w, dtype=np.float64)
+    probs /= probs.sum()
+
+    n_dof = int(kin.rom_lo.shape[0])
+    net = MotionControlNet(n_dof=n_dof, hidden=hidden).to(dev)
+    prev_cum: dict = {}
+    resumed_from = ""
+    if ckpt_in is not None and pathlib.Path(ckpt_in).is_file():
+        try:
+            ck = torch.load(ckpt_in, map_location=dev, weights_only=False)
+            if int(ck.get("n_dof", n_dof)) == n_dof and int(ck.get("hidden", hidden)) == hidden:
+                net.load_state_dict(ck["state"])
+                prev_cum = ck.get("cumulative") if isinstance(ck.get("cumulative"), dict) else {
+                    "total_steps": int(ck.get("steps", 0)),
+                    "runs": 1,
+                    "trained_clip_ids": [],
+                }
+                resumed_from = str(pathlib.Path(ckpt_in).resolve())
+        except Exception:
+            pass
+
     opt = torch.optim.Adam(net.parameters(), lr=float(lr))
     bce = nn.BCEWithLogitsLoss()
     rng = np.random.default_rng(seed)
@@ -241,7 +272,7 @@ def train_motion_control_net(
     for st in range(1, int(steps) + 1):
         sc = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (st - 1) / max(1, int(steps) - 1)))
         opt.param_groups[0]["lr"] = float(lr) * sc
-        sample = dataset[int(rng.integers(0, len(dataset)))]
+        sample = dataset[int(rng.choice(len(dataset), p=probs))]
         T = sample["q"].shape[0]
         # Krátký náhodný výřez (max 64 snímků) pro rychlé kroky
         if T > 64:
@@ -289,23 +320,40 @@ def train_motion_control_net(
         last_coll = float(l_coll.detach().cpu())
         last_foot = float(l_foot.detach().cpu())
 
+    prev_ids = set(prev_cum.get("trained_clip_ids", []))
+    all_ids = sorted(prev_ids | set(valid_ids))
+    total_steps = int(prev_cum.get("total_steps", 0)) + int(steps)
+    runs = int(prev_cum.get("runs", 0)) + 1
+
     if ckpt_out is not None:
         cp = pathlib.Path(ckpt_out)
         cp.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cp.with_suffix(cp.suffix + ".tmp")
         torch.save({
             "format": "ithaca-motion-gen/1",
             "n_dof": net.n_dof,
             "hidden": net.hidden,
-            "state": net.state_dict(),
+            "state": {k: v.detach().cpu() for k, v in net.state_dict().items()},
             "n_clips": len(dataset),
             "steps": int(steps),
             "loss_start": round(loss_start, 5),
             "loss_end": round(loss_end, 5),
-        }, cp)
+            "cumulative": {
+                "total_steps": total_steps,
+                "runs": runs,
+                "n_unique_clips": len(all_ids),
+                "trained_clip_ids": all_ids,
+            },
+        }, tmp)
+        os.replace(tmp, cp)
 
     return net.eval(), {
         "n_clips": len(dataset),
+        "n_unique_clips": len(all_ids),
         "steps": int(steps),
+        "total_steps": total_steps,
+        "runs": runs,
+        "resumed_from": resumed_from,
         "loss_start": round(loss_start, 5),
         "loss_end": round(loss_end, 5),
         "collision_loss": round(last_coll, 6),

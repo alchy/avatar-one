@@ -134,6 +134,21 @@ void drawAvatarPreview3D(
         return;
     }
 
+    // 1:1 Pixel-Aligned Compare: TOP = Avatar in exact same camera/position/size as video, BOTTOM = Real Video!
+    if (opts.view_mode == ViewMode::VideoCompare &&
+        opts.aligned_avatar_image_id.valid() &&
+        opts.overlay_image_id.valid()) {
+        const float gap = 6.f;
+        const float half_h = std::max(20.f, (box.h - 2.f * pad - gap) * 0.5f);
+        const Box top_box{box.x + pad, box.y + pad, box.w - 2.f * pad, half_h};
+        const Box bot_box{box.x + pad, box.y + pad + half_h + gap, box.w - 2.f * pad, half_h};
+        c.frame(top_box, Ink::LineSoft, 4.f, 1.f);
+        c.frame(bot_box, Ink::LineSoft, 4.f, 1.f);
+        ui.image(opts.aligned_avatar_image_id, top_box.inset(2.f), ithaca::view::ImageFit::Contain);
+        ui.image(opts.overlay_image_id, bot_box.inset(2.f), ithaca::view::ImageFit::Contain);
+        return;
+    }
+
     // Split vertically ONLY when showing Video Compare / Outline overlay; otherwise full height for 3D body!
     const bool split_view = draw_overlay_img ||
         ((opts.view_mode == ViewMode::Outline) && clip != nullptr && !clip->empty());

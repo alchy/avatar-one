@@ -182,7 +182,10 @@ def find_default_checkpoint(ckpt_path: str | os.PathLike | None = None) -> pathl
         if p.is_file():
             return p
     repo = pathlib.Path(__file__).resolve().parents[5]
-    candidates = []
+    candidates = [
+        repo / "data" / "derived" / "editor" / "fitnet_teacher.pt",
+        repo / "data" / "models" / "fitnet_teacher.pt",
+    ]
     for name in ("m2s.pt", "m2r.pt"):
         candidates.extend([
             repo / "data" / "models" / name,
