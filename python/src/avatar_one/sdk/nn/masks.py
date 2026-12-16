@@ -1,0 +1,291 @@
+"""Čistá extrakce masek popředí pro libovolná (i ne-studiová) videa bez vazeb na starý kód.
+
+3-vrstvý pipeline v `extract_foreground_masks(video_path, frames, ...)`:
+  1. Okamžitá cache (`masks.npz` / `outline.npz` v `cache_dir`, `data/masks/<video>/` nebo `ithaca-avatar4/data/nn/real/<video>/`).
+  2. Přímá ONNX inference `u2net_human_seg.onnx` přes `onnxruntime` (funguje na libovolném rušném pozadí bez balíčku `rembg`).
+  3. OpenCV fallback: přesný ořez jednolitého pozadí (`bg_std < 20`) nebo GrabCut s volitelnou `hint_mask`.
+
+Exportované pomocné funkce:
+  - `extract_foreground_masks(...) -> ForegroundMasks`
+  - `extract_mask_spline(mask) -> np.ndarray (K, 2)`
+  - `compute_mask_iou(mask_a, mask_b) -> float`
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+
+@dataclass
+class ForegroundMasks:
+    """Sada binárních masek popředí pro vybrané snímky videa."""
+
+    masks: dict[int, np.ndarray]   # frame_idx -> bool (h, w)
+    scale: float                   # px masky / px zdrojového videa
+    src_size: tuple[int, int]      # (W_src, H_src)
+    source: str                    # "cache" | "onnx" | "studio" | "grabcut"
+
+
+def find_mask_cache(
+    video_stem: str,
+    cache_dir: str | os.PathLike | None = None,
+) -> pathlib.Path | None:
+    """Najde předpočítaný `masks.npz` pro `video_stem`."""
+    repo = pathlib.Path(__file__).resolve().parents[5]
+    cands: list[pathlib.Path] = []
+    if cache_dir:
+        cd = pathlib.Path(cache_dir)
+        cands.extend([cd / "masks.npz", cd / video_stem / "masks.npz"])
+    cands.extend([
+        repo / "data" / "masks" / video_stem / "masks.npz",
+        repo / "data" / "derived" / "masks" / video_stem / "masks.npz",
+        repo.parent / "ithaca-avatar4" / "data" / "nn" / "real" / video_stem / "masks.npz",
+        repo.parent.parent / "ithaca-avatar4" / "data" / "nn" / "real" / video_stem / "masks.npz",
+        pathlib.Path.home() / "Projects" / "ithaca-avatar4" / "data" / "nn" / "real" / video_stem / "masks.npz",
+    ])
+    for p in cands:
+        if p.is_file():
+            return p
+    return None
+
+
+def find_u2net_onnx(onnx_path: str | os.PathLike | None = None) -> pathlib.Path | None:
+    """Najde ONNX model `u2net_human_seg.onnx`."""
+    if onnx_path and pathlib.Path(onnx_path).is_file():
+        return pathlib.Path(onnx_path)
+    env_p = os.environ.get("AVATAR_ONE_U2NET_ONNX", "").strip()
+    if env_p and pathlib.Path(env_p).is_file():
+        return pathlib.Path(env_p)
+    repo = pathlib.Path(__file__).resolve().parents[5]
+    cands = [
+        repo / "data" / "models" / "u2net_human_seg.onnx",
+        repo.parent / "ithaca-avatar4" / "data" / "ext" / "rembg" / "models" / "u2net_human_seg" / "u2net_human_seg.onnx",
+        repo.parent.parent / "ithaca-avatar4" / "data" / "ext" / "rembg" / "models" / "u2net_human_seg" / "u2net_human_seg.onnx",
+        pathlib.Path.home() / "Projects" / "ithaca-avatar4" / "data" / "ext" / "rembg" / "models" / "u2net_human_seg" / "u2net_human_seg.onnx",
+        pathlib.Path.home() / ".rembg" / "models" / "u2net_human_seg" / "u2net_human_seg.onnx",
+        pathlib.Path.home() / ".u2net" / "u2net_human_seg.onnx",
+    ]
+    for p in cands:
+        if p.is_file():
+            return p
+    return None
+
+
+def _clean_largest_component(mask_u8: np.ndarray) -> np.ndarray:
+    """Morfologické vyčištění + ponechání největší souvislé oblasti (zachovává vnitřní díry)."""
+    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    m = cv2.morphologyEx(mask_u8, cv2.MORPH_CLOSE, k5)
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, k3)
+    n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    if n_lbl <= 1:
+        return m > 0
+    best = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    return labels == best
+
+
+def segment_person_onnx(bgr: np.ndarray, session) -> np.ndarray:
+    """Segmentace osoby z BGR snímku pomocí `u2net_human_seg.onnx` (`onnxruntime.InferenceSession`)."""
+    H, W = bgr.shape[:2]
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    inp = cv2.resize(rgb, (320, 320), interpolation=cv2.INTER_AREA).astype(np.float32)
+    mx = float(inp.max())
+    if mx > 1e-6:
+        inp /= mx
+    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+    inp = ((inp - mean) / std).transpose(2, 0, 1)[None, ...]
+
+    in_name = session.get_inputs()[0].name
+    out = session.run(None, {in_name: inp})[0]
+    pred = np.asarray(out[0, 0], dtype=np.float32)
+    pmin, pmax = float(pred.min()), float(pred.max())
+    if pmax - pmin > 1e-6:
+        pred = (pred - pmin) / (pmax - pmin)
+    prob = cv2.resize(pred, (W, H), interpolation=cv2.INTER_LINEAR)
+    return _clean_largest_component((prob > 0.5).astype(np.uint8) * 255)
+
+
+def segment_person_opencv(
+    bgr: np.ndarray,
+    hint_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, str]:
+    """Fallback bez ONNX: přesný ořez na studiovém pozadí (`bg_std < 20`), jinak GrabCut."""
+    H, W = bgr.shape[:2]
+    corners = np.concatenate([
+        bgr[:12, :12].reshape(-1, 3),
+        bgr[:12, -12:].reshape(-1, 3),
+        bgr[-12:, :12].reshape(-1, 3),
+        bgr[-12:, -12:].reshape(-1, 3),
+    ], axis=0).astype(np.float32)
+    bg_med = np.median(corners, axis=0)
+    bg_std = float(np.std(corners))
+
+    if bg_std < 20.0:
+        diff = np.linalg.norm(bgr.astype(np.float32) - bg_med[None, None, :], axis=-1)
+        m = (diff > 20.0).astype(np.uint8) * 255
+        if hint_mask is not None and hint_mask.shape[:2] == (H, W) and (hint_mask > 0).any():
+            dil = cv2.dilate((hint_mask > 0).astype(np.uint8) * 255,
+                             cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (35, 35)))
+            m = cv2.bitwise_and(m, dil)
+        return _clean_largest_component(m), "studio"
+
+    bgd_m, fgd_m = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
+    gc = np.full((H, W), cv2.GC_PR_BGD, dtype=np.uint8)
+    if hint_mask is not None and hint_mask.shape[:2] == (H, W) and (hint_mask > 0).any():
+        hm = (hint_mask > 0).astype(np.uint8)
+        er = cv2.erode(hm, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+        di = cv2.dilate(hm, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (29, 29)))
+        gc[di == 0] = cv2.GC_BGD
+        gc[hm > 0] = cv2.GC_PR_FGD
+        gc[er > 0] = cv2.GC_FGD
+        mode = cv2.GC_INIT_WITH_MASK
+        rect = None
+    else:
+        mx, my = max(2, int(W * 0.12)), max(2, int(H * 0.05))
+        rect = (mx, my, max(4, W - 2 * mx), max(4, H - 2 * my))
+        mode = cv2.GC_INIT_WITH_RECT
+
+    try:
+        cv2.grabCut(bgr, gc, rect, bgd_m, fgd_m, 2, mode)
+        m = np.where((gc == cv2.GC_FGD) | (gc == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+        return _clean_largest_component(m), "grabcut"
+    except Exception:
+        if hint_mask is not None and hint_mask.shape[:2] == (H, W):
+            return (hint_mask > 0), "grabcut"
+        return np.zeros((H, W), dtype=bool), "grabcut"
+
+
+def extract_mask_spline(mask: np.ndarray, smooth_win: int = 7) -> np.ndarray:
+    """Extrahuje vyhlazený vnější obrys `(K, 2)` float32 v pixelech masky."""
+    m_u8 = (np.asarray(mask) > 0).astype(np.uint8) * 255
+    contours, _ = cv2.findContours(m_u8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        return np.zeros((0, 2), dtype=np.float32)
+    big = max(contours, key=cv2.contourArea)
+    pts = big.reshape(-1, 2).astype(np.float32)
+    w = int(smooth_win)
+    if w > 0 and len(pts) >= 2 * w + 3:
+        pad = np.vstack([pts[-w:], pts, pts[:w]])
+        ker = np.ones(2 * w + 1, dtype=np.float32) / float(2 * w + 1)
+        sx = np.convolve(pad[:, 0], ker, mode="valid")
+        sy = np.convolve(pad[:, 1], ker, mode="valid")
+        pts = np.stack([sx, sy], axis=-1).astype(np.float32)
+    return pts
+
+
+def compute_mask_iou(mask_a: np.ndarray, mask_b: np.ndarray) -> float:
+    """2D IoU dvou binárních masek stejného tvaru."""
+    a = np.asarray(mask_a) > 0
+    b = np.asarray(mask_b) > 0
+    if a.shape != b.shape:
+        b = cv2.resize(b.astype(np.uint8), (a.shape[1], a.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+    union = int((a | b).sum())
+    if union == 0:
+        return 0.0
+    return float((a & b).sum()) / float(union)
+
+
+def extract_foreground_masks(
+    video_path: str | os.PathLike,
+    frames: list[int] | np.ndarray,
+    max_width: int = 640,
+    prefer_outline: bool = True,
+    cache_dir: str | os.PathLike | None = None,
+    onnx_path: str | os.PathLike | None = None,
+    hint_masks: dict[int, np.ndarray] | None = None,
+    threads: int = 2,
+    video_stem: str | None = None,
+) -> ForegroundMasks:
+    """Extrahuje čisté masky popředí pro zadané snímky videa (`cache -> ONNX u2net_human_seg -> OpenCV`).
+
+    Parametry:
+      - `video_path`: cesta k videu (.mp4/.mov).
+      - `frames`: seznam nebo pole indexů snímků videa.
+      - `max_width`: maximální rozměr masky (delší strana) při výpočtu z videa.
+      - `prefer_outline`: pokud v cache existuje `outline.npz` (studiové otočky), použije ho místo `rembg`.
+      - `cache_dir`: volitelný adresář pro načtení předpočítané cache `masks.npz`.
+      - `onnx_path`: volitelná cesta k `u2net_human_seg.onnx`.
+      - `hint_masks`: volitelný `dict[frame_idx, mask]` pro OpenCV fallback.
+      - `threads`: strop vláken pro `onnxruntime` (1–4).
+    """
+    vp = pathlib.Path(video_path)
+    stem = video_stem or vp.stem
+    want = sorted({int(f) for f in frames})
+    if not want:
+        return ForegroundMasks({}, 1.0, (0, 0), "cache")
+
+    # 1) Rychlá cache z předpočítaných masek (pokud pokrývá všechny požadované snímky)
+    cache_p = find_mask_cache(stem, cache_dir=cache_dir)
+    if cache_p is not None:
+        try:
+            with np.load(cache_p, allow_pickle=False) as mz:
+                fr_arr = mz["frame"].astype(int) if "frame" in mz.files else np.arange(len(mz["mask"]), dtype=int)
+                m_arr = mz["mask"]
+                op = cache_p.with_name("outline.npz")
+                if prefer_outline and op.is_file():
+                    om = np.load(op, allow_pickle=True)["mask"]
+                    if len(om) >= len(m_arr):
+                        m_arr = om[:len(m_arr)]
+                ix = {int(f): i for i, f in enumerate(fr_arr)}
+                if all(f in ix for f in want):
+                    out = {f: (np.asarray(m_arr[ix[f]]) > 0) for f in want}
+                    sc = float(mz["scale"]) if "scale" in mz.files else 1.0
+                    W0 = int(mz["W"]) if "W" in mz.files else out[want[0]].shape[1]
+                    H0 = int(mz["H"]) if "H" in mz.files else out[want[0]].shape[0]
+                    return ForegroundMasks(out, sc, (W0, H0), "cache")
+        except Exception:
+            pass
+
+    if not vp.is_file():
+        raise FileNotFoundError(f"Video nebylo nalezeno: {vp}")
+
+    # 2) Přímý ONNX `u2net_human_seg.onnx` přes onnxruntime (pokud je k dispozici)
+    session = None
+    onnx_p = find_u2net_onnx(onnx_path)
+    if onnx_p is not None:
+        try:
+            import onnxruntime as ort
+            so = ort.SessionOptions()
+            n_th = max(1, min(int(threads), 4))
+            so.intra_op_num_threads = n_th
+            so.inter_op_num_threads = 1
+            session = ort.InferenceSession(str(onnx_p), sess_options=so, providers=["CPUExecutionProvider"])
+        except Exception:
+            session = None
+
+    cap = cv2.VideoCapture(str(vp))
+    if not cap.isOpened():
+        raise RuntimeError(f"Nelze otevřít video: {vp}")
+
+    W0 = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    H0 = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    scale = min(1.0, float(max_width) / max(W0, H0, 1))
+    W, H = max(1, int(round(W0 * scale))), max(1, int(round(H0 * scale)))
+
+    masks: dict[int, np.ndarray] = {}
+    src_used = "onnx" if session is not None else "grabcut"
+    try:
+        for f_idx in want:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                continue
+            im = cv2.resize(bgr, (W, H), interpolation=cv2.INTER_AREA) if scale < 1.0 else bgr
+            if session is not None:
+                masks[f_idx] = segment_person_onnx(im, session)
+                src_used = "onnx"
+            else:
+                hm = hint_masks.get(f_idx) if hint_masks else None
+                if hm is not None and hm.shape[:2] != (H, W):
+                    hm = cv2.resize((hm > 0).astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0
+                masks[f_idx], src_used = segment_person_opencv(im, hint_mask=hm)
+    finally:
+        cap.release()
+
+    return ForegroundMasks(masks=masks, scale=scale, src_size=(W0, H0), source=src_used)

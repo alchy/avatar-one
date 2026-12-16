@@ -399,3 +399,40 @@ def test_fit_body_shape_to_silhouette_mask_and_spline():
     assert "body_shape" in clip.meta
     assert np.all((fit.bone >= 0.879) & (fit.bone <= 1.121))
     assert np.all((fit.girth >= 0.719) & (fit.girth <= 1.321))
+
+
+def test_masks_cache_spline_iou_and_opencv_fallback(tmp_path):
+    from avatar_one.sdk.nn import (
+        compute_mask_iou, extract_foreground_masks, extract_mask_spline, segment_person_opencv,
+    )
+
+    # 1) Cache load z masks.npz
+    H, W = 120, 160
+    m0 = np.zeros((H, W), dtype=bool)
+    m0[20:100, 50:110] = True
+    m1 = np.zeros((H, W), dtype=bool)
+    m1[25:105, 55:115] = True
+    cdir = tmp_path / "demo_vid"
+    cdir.mkdir()
+    np.savez_compressed(
+        cdir / "masks.npz",
+        mask=np.stack([m0, m1], axis=0),
+        frame=np.array([10, 20], dtype=int),
+        scale=0.5, W=320, H=240,
+    )
+    fm = extract_foreground_masks(tmp_path / "demo_vid.mp4", [10, 20], cache_dir=tmp_path)
+    assert fm.source == "cache" and fm.scale == 0.5 and fm.src_size == (320, 240)
+    assert set(fm.masks.keys()) == {10, 20}
+    assert compute_mask_iou(fm.masks[10], m0) == 1.0
+    assert 0.5 < compute_mask_iou(m0, m1) < 0.95
+
+    # 2) Vyhlazený spline obrys
+    sp = extract_mask_spline(m0)
+    assert sp.ndim == 2 and sp.shape[1] == 2 and len(sp) > 50
+
+    # 3) OpenCV studio fallback (bílé pozadí + tmavá postava)
+    bgr = np.full((H, W, 3), 245, dtype=np.uint8)
+    bgr[20:100, 50:110] = (40, 60, 80)
+    m_cv, src = segment_person_opencv(bgr)
+    assert src == "studio"
+    assert compute_mask_iou(m_cv, m0) > 0.92
