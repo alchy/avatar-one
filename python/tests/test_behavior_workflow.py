@@ -178,3 +178,40 @@ def test_runtime_smooth_transition_between_clips():
     assert 0.35 < f_mid.pose.q[idx_sh] < 0.65
     f_end = rt.step(0.25)
     assert f_end.pose.q[idx_sh] > 0.95
+
+
+def test_cli_import_video_and_fit_motion_in_place(tmp_path: pathlib.Path):
+    import cv2
+
+    # 1. import-video na syntetickém 10snímkovém MP4 do izolovaného adresáře
+    vid = tmp_path / "mini_import.mp4"
+    vw = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 25.0, (160, 120))
+    for i in range(10):
+        frame = np.full((120, 160, 3), 240, dtype=np.uint8)
+        cv2.circle(frame, (50 + i * 5, 60), 18, (80, 110, 180), -1)
+        vw.write(frame)
+    vw.release()
+    assert vid.is_file()
+
+    idx_out = tmp_path / "clips_index.json"
+    p_imp = _run_cli(["import-video", "--video", str(vid), "--out", str(idx_out)])
+    assert p_imp.returncode == 0, p_imp.stderr
+    evs_imp = _parse_ndjson_lines(p_imp.stdout)
+    assert any(e.get("stage") == "import.done" and e.get("status") == "ok" for e in evs_imp)
+    assert idx_out.is_file()
+    idx_data = json.loads(idx_out.read_text(encoding="utf-8"))
+    assert any(c.get("video") == "mini_import" and c.get("frames") == 10 for c in idx_data["clips"])
+
+    # 2. fit-motion --in-place --no-preview na izolované kopii .npz
+    out_npz = tmp_path / "seg_inplace.arrays.npz"
+    p_gen = _run_cli(["fit-motion", "--max-iters", "4", "--out", str(out_npz), "--no-preview"])
+    assert p_gen.returncode == 0, p_gen.stderr
+    assert out_npz.is_file()
+
+    p_ip = _run_cli(["fit-motion", "--arrays", str(out_npz), "--max-iters", "4", "--in-place", "--no-preview"])
+    assert p_ip.returncode == 0, p_ip.stderr
+    evs_ip = _parse_ndjson_lines(p_ip.stdout)
+    assert any(e.get("stage") == "fit.done" and e.get("status") == "ok" for e in evs_ip)
+    with np.load(out_npz, allow_pickle=True) as d:
+        assert "q_fit" in d and "root_pos_fit" in d
+        assert str(d["solver"]) == "spacetime/1"

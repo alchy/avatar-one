@@ -1,6 +1,6 @@
 # Ranní přehled nočního sprintu `avatar-one` (2026-12-16)
 
-Sjednocený repozitář **`https://github.com/alchy/avatar-one.git`** (`main` @ `fbc262f+`) a nativní C++ editor **`./build/ui/avatar-one-gui`** jsou kompletně sestavené, otestované a pushnuté.
+Sjednocený repozitář **`https://github.com/alchy/avatar-one.git`** (`main`) a nativní C++ editor **`./build/ui/avatar-one-gui`** jsou kompletně sestavené, otestované a pushnuté.
 
 ## 1. Jak rovnou spustit editor
 
@@ -60,12 +60,12 @@ cd /Users/j/Projects/avatar-one
 | `001-walk` | `31.0 %` → **`46.1 %`** (+15.1 pp) | `19.7` → **`14.3 px`** |
 
 ### 3D UV texturování & 3D hlava
-- **3D tělo (`sdk/fit/texture/body_bake.py`)**: 20-pohledový 1K UV bake z `101-shortclip-pose-mode` za **7.0 s** (`76.2 %` pokrytí bez bílých okrajů); 100 % námi generovaný 3D UV render libovolného pohybu (`001-walk` na modelce ze `101`, 60 snímků za **2.0 s** = 30 fps CPU).
+- **3D tělo (`sdk/fit/texture/body_bake.py`)**: 24-pohledový 360° multi-segment 2K UV bake přes všechny segmenty turnaround videa — **`100-shortclip-pose-model`: `95.4 %` pokrytí** (`avatars/avatar_100.png`, 26 s) a **`101-shortclip-pose-mode`: `91.7 %` pokrytí** (`avatars/avatar_101.png`, 31 s); 100 % námi generovaný 3D UV render libovolného pohybu s hladkým Gouraud stínováním (`001-walk` na zapečeném 3D avataru ze `100`/`101`, 60 snímků za **~2 s** = 30 fps CPU).
 - **3D hlava (`sdk/fit/head/turnaround_fit.py`, `avatar-head`)**: multi-view C2 fit na `102` za **6.5 s**, **0 flipů**, holdout SDF `30.3 → 11.5 px` (−62 %), UV pokrytí **`93.2 %`**, 2-pohledový 3D stínovaný + otexturovaný render (`head_render.png`).
-- **FitNet (`avatar4`)**: `m2s_ref1` na 10/10 videích s **`0.00` otoček** a **`0.00` kmitání**, IoU až **`0.770`** (`011`) a **`0.725`** (`101`); probíhá noční destilace `m2s2` na všech 23 přepočítaných segmentech.
+- **FitNet (`avatar4`)**: `m2s.pt` potvrzen jako nejsilnější produkční checkpoint po vyhodnocení noční destilace `m2s2` na 3 holdout videích (**`0` otoček**, **`0` předozad**, **`0` míhání opory** na 8/8 stáních, IoU `0.725 / 0.641 / 0.730`). Zároveň `avatar4` nezávisle potvrdil zlepšení našeho batch refitu `spacetime/1` na svých metrikách (`101` IoU **`0.748`**, `001-walk` IoU **`0.705`** / 0 otoček, `c43L11` IoU **`0.734`**). Živé srovnání v editoru (`480-540`): `FitNet m2s` (`IoU 66.6 %, kp 5.7 px`) vs `spacetime/1` (`IoU 74.6 %, kp 2.3 px`).
 
 ## 4. Testy a ověření
-- **Python `pytest`**: **34/34 PASSED** (vč. `test_body_shape.py`, `test_body_bake.py`, `test_behavior_workflow.py`, `test_sdk_nn.py`, `test_head_sdk.py`, `test_runtime.py`, `test_sdk.py`).
+- **Python `pytest`**: **35/35 PASSED** (vč. `test_body_shape.py`, `test_body_bake.py`, `test_behavior_workflow.py` vč. `import-video` a `fit-motion --in-place`, `test_sdk_nn.py`, `test_head_sdk.py`, `test_runtime.py`, `test_sdk.py`).
 - **C++ build (`cmake --build build/ui -j 4`)**: **0 varování**.
 - **C++ `ctest`**: **1/1 PASSED (11/11 doctest)**.
-- **Vizuální kontrola screenshoty přes Control API**: `shot_v4_studio.png`, `shot_walk_aligned.png`, `shot_480_fixed.png`, `shot_generated_3d_walk.png` (všechny v `data/derived/editor/`).
+- **Vizuální kontrola screenshoty přes Control API**: `shot_v4_studio.png`, `shot_480_fixed.png`, `shot_360_walk.png`, `shot_360_texture.png`, `shot_avatar100_walk.png`, `shot_infer_nn_compare.png` (všechny v `data/derived/editor/`).

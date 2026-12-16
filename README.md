@@ -47,7 +47,7 @@ PYTHONPATH=python/src .venv/bin/python -m avatar_one.sdk.workflow demo-tour
 ## Ověření (testy)
 
 ```bash
-# Python SDK (34 testů)
+# Python SDK (35 testů)
 ITHACA_THREADS=4 OMP_NUM_THREADS=4 PYTHONPATH=python/src .venv/bin/pytest python/tests -v
 
 # C++ editor + živé integrační testy (CTest, 11/11 doctest)

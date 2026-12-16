@@ -958,7 +958,7 @@ def _cmd_import_video(args) -> int:
     cap.release()
 
     # Registrujeme video do clips_index.json (pokud už není, přidáme jako 'imported')
-    idx_path = REPO / "data" / "derived" / "editor" / "clips_index.json"
+    idx_path = pathlib.Path(args.out) if getattr(args, "out", "") else (REPO / "data" / "derived" / "editor" / "clips_index.json")
     idx = scan_available_clips([
         REPO / "data" / "derived",
         REPO.parent / "ithaca-avatar3" / "data" / "derived" / "avatar" / "meta",
@@ -1136,6 +1136,7 @@ def main() -> None:
 
     p_iv = sub.add_parser("import-video", help="Importuje a zaregistruje nové zdrojové video (.mp4/.mov)")
     p_iv.add_argument("--video", type=str, required=True, help="Cesta k video souboru")
+    p_iv.add_argument("--out", type=str, default="", help="Volitelná cesta k výstupnímu clips_index.json")
 
     p_bb = sub.add_parser("bake-body", help="Zapeče 1K/2K UV texturu celého 3D těla (base_rig.npz) z turnaround videa")
     p_bb.add_argument("--arrays", type=str, default="", help="Cesta k turnaround .arrays.npz")
