@@ -65,8 +65,8 @@ AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig co
 
     viewport_3d_ = std::make_unique<ithaca::view3d::Viewport>(services_);
     viewport_3d_->setBackground({0.10f, 0.12f, 0.16f, 1.0f});
-    camera_3d_.target = {0.0f, 0.90f, 0.0f};
-    camera_3d_.distance = 2.85f;
+    camera_3d_.target = {0.0f, 0.92f, 0.0f};
+    camera_3d_.distance = 3.50f;
     camera_3d_.fov_y_deg = 36.0f;
     camera_3d_.yaw = 0.0f;
     camera_3d_.pitch = 0.0f;
@@ -143,9 +143,35 @@ void AvatarOneApp::reloadMesh3DFromDisk() {
         tex_path = resolveOutPath(config_.repo_root, tex_path);
     }
     if (std::filesystem::exists(tex_path, ec)) {
-        auto res = services_.images().load(tex_path);
-        if (res.ok()) {
-            body_uv_tex_id_ = res.value();
+        // Force fully opaque alpha (255) on all texels so the shader never discards surface pixels
+        std::ifstream tfs(tex_path, std::ios::binary | std::ios::ate);
+        bool loaded_opaque = false;
+        if (tfs) {
+            const auto sz = tfs.tellg();
+            if (sz > 0) {
+                std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+                tfs.seekg(0);
+                if (tfs.read(reinterpret_cast<char*>(bytes.data()), sz)) {
+                    auto dec = ithaca::io::decodeImage(bytes.data(), bytes.size(), ithaca::io::PixelFormat::Rgba8);
+                    if (dec.ok()) {
+                        ithaca::io::Image img = std::move(dec.value());
+                        for (size_t i = 3; i < img.pixels.size(); i += 4) {
+                            img.pixels[i] = 255;
+                        }
+                        auto res = services_.images().create(img);
+                        if (res.ok()) {
+                            body_uv_tex_id_ = res.value();
+                            loaded_opaque = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!loaded_opaque) {
+            auto res = services_.images().load(tex_path);
+            if (res.ok()) {
+                body_uv_tex_id_ = res.value();
+            }
         }
     }
 
