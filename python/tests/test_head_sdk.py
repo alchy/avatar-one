@@ -201,9 +201,40 @@ def test_head_pose_track_real_export_011_101():
         assert np.isfinite(ht.head_pos_cam).all()
 
 
+def test_c2_head_expression_and_pixel_render():
+    """C2 expression rig deforms smoothly with 0 flips and pixel-level renderer produces valid PNG."""
+    import tempfile
+    from avatar_one.sdk.fit.head import (
+        HeadExpressionParams,
+        apply_head_expression,
+        count_flipped_triangles,
+        render_head_preview_sheet,
+    )
+
+    verts, tris, _ = _make_ellipsoid_head()
+    neutral = apply_head_expression(verts, HeadExpressionParams())
+    assert np.allclose(neutral, verts)
+
+    expr = HeadExpressionParams(jaw_open=0.8, smile=0.7, brow_raise=0.6, blink=0.5, gaze_yaw_rad=0.25)
+    deformed = apply_head_expression(verts, expr)
+    assert count_flipped_triangles(verts, deformed, tris) == 0
+    chin_idx = int(np.argmax(verts[:, 2] - 1.5 * np.abs(verts[:, 0]) - 0.8 * verts[:, 1]))
+    assert deformed[chin_idx, 1] < verts[chin_idx, 1]
+    assert np.linalg.norm(deformed - verts, axis=1).max() > 0.002
+
+    with tempfile.TemporaryDirectory() as td:
+        out_png = pathlib.Path(td) / "head_test.png"
+        render_head_preview_sheet(
+            deformed, tris, None, None, out_png,
+            size=128, gaze_yaw_rad=expr.gaze_yaw_rad, gaze_pitch_rad=expr.gaze_pitch_rad,
+        )
+        assert out_png.is_file() and out_png.stat().st_size > 1000
+
+
 if __name__ == "__main__":
     test_head_deform_basis_symmetry_and_c2()
     test_multiview_lm_sdf_converges_with_outliers()
     test_direct_texture_bake_suppresses_outlier()
     test_head_pose_track_real_export_011_101()
+    test_c2_head_expression_and_pixel_render()
     print("ALL test_head_sdk.py TESTS PASSED!")

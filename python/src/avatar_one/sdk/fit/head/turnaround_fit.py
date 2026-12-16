@@ -466,83 +466,15 @@ def render_head_preview_sheet(
     texture_rgb: np.ndarray | None,
     out_path: str | pathlib.Path,
     size: int = 512,
+    gaze_yaw_rad: float = 0.0,
+    gaze_pitch_rad: float = 0.0,
+    title_prefix: str = "3D Head",
 ) -> pathlib.Path:
-    """Render a 2-view (front 0 deg + 3/4 32 deg) shaded & textured 3D head preview PNG."""
-    pos = np.asarray(positions, dtype=np.float64)
-    tris = np.asarray(triangles, dtype=np.int32)
-    center = 0.5 * (pos.min(axis=0) + pos.max(axis=0))
-    p0 = pos - center[None, :]
-    rad = max(float(np.linalg.norm(p0, axis=1).max()), 1e-4)
-    p0 = p0 / rad  # normalized unit sphere [-1, 1]
+    """Delegate to the pixel-level barycentric 3D head renderer with smooth shading and 3D eyes."""
+    from avatar_one.sdk.fit.head.head_render import render_head_preview_sheet as _render
 
-    # Per-triangle average UV color from baked texture (fast, clean, smooth shaded)
-    M = len(tris)
-    tri_rgb = np.full((M, 3), 0.78, dtype=np.float32)
-    if uv is not None and texture_rgb is not None:
-        tex = np.asarray(texture_rgb, dtype=np.float32)
-        if tex.max() > 1.5:
-            tex = tex / 255.0
-        th, tw = tex.shape[:2]
-        uv_arr = np.asarray(uv, dtype=np.float64)
-        if uv_arr.ndim == 3 and uv_arr.shape == (M, 3, 2):
-            tri_uv = uv_arr.mean(axis=1)
-        elif uv_arr.ndim == 2 and uv_arr.shape[0] == len(pos):
-            tri_uv = uv_arr[tris].mean(axis=1)
-        else:
-            tri_uv = None
-        if tri_uv is not None:
-            u_px = np.clip(np.round(tri_uv[:, 0] * (tw - 1)).astype(np.int32), 0, tw - 1)
-            v_px = np.clip(np.round((1.0 - tri_uv[:, 1]) * (th - 1)).astype(np.int32), 0, th - 1)
-            sampled = tex[v_px, u_px]
-            valid = sampled.sum(axis=1) > 0.03
-            tri_rgb[valid] = sampled[valid]
-
-    light_dir = np.array([0.32, 0.45, 0.84], dtype=np.float64)
-    light_dir /= np.linalg.norm(light_dir)
-
-    panels: list[np.ndarray] = []
-    for yaw_deg, label in ((0.0, "3D Head (Front)"), (32.0, "3D Head (3/4 Profile)")):
-        ang = np.radians(yaw_deg)
-        ca, sa = float(np.cos(ang)), float(np.sin(ang))
-        rot = np.array([[ca, 0.0, sa], [0.0, 1.0, 0.0], [-sa, 0.0, ca]], dtype=np.float64)
-        pr = p0 @ rot.T
-
-        v0 = pr[tris[:, 0]]
-        v1 = pr[tris[:, 1]]
-        v2 = pr[tris[:, 2]]
-        fn = np.cross(v1 - v0, v2 - v0)
-        fn_len = np.linalg.norm(fn, axis=1, keepdims=True)
-        fn = fn / np.maximum(fn_len, 1e-9)
-        # Ensure outward normal orientation relative to mesh center
-        tri_c = (v0 + v1 + v2) / 3.0
-        flip = np.sum(fn * tri_c, axis=1) < 0.0
-        fn[flip] = -fn[flip]
-
-        vis = fn[:, 2] > -0.05
-        z_mid = tri_c[:, 2]
-        order = np.argsort(z_mid[vis])
-        vis_idx = np.flatnonzero(vis)[order]
-
-        canvas = np.full((size, size, 3), (24, 27, 34), dtype=np.uint8)
-        scale = size * 0.44
-        cx, cy = size * 0.5, size * 0.52
-
-        px_pts = np.stack([cx + pr[:, 0] * scale, cy - pr[:, 1] * scale], axis=-1)
-        px_i = np.round(px_pts).astype(np.int32)
-
-        for ti in vis_idx:
-            ndotl = max(0.0, float(np.dot(fn[ti], light_dir)))
-            shade = 0.28 + 0.72 * ndotl
-            col_rgb = np.clip(tri_rgb[ti] * shade * 255.0, 0.0, 255.0)
-            col_bgr = (int(col_rgb[2]), int(col_rgb[1]), int(col_rgb[0]))
-            poly = px_i[tris[ti]].reshape(3, 1, 2)
-            cv2.fillConvexPoly(canvas, poly, col_bgr, lineType=cv2.LINE_AA)
-
-        cv2.putText(canvas, label, (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.62, (220, 228, 240), 1, cv2.LINE_AA)
-        panels.append(canvas)
-
-    sheet = np.hstack(panels)
-    out_p = pathlib.Path(out_path)
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out_p), sheet)
-    return out_p
+    return _render(
+        positions, triangles, uv, texture_rgb, out_path,
+        size=size, gaze_yaw_rad=gaze_yaw_rad, gaze_pitch_rad=gaze_pitch_rad,
+        title_prefix=title_prefix,
+    )
