@@ -278,6 +278,7 @@ void AvatarOneApp::onJobFinished() {
     } else if (active_action_tag_ == "export-preview" ||
                active_action_tag_ == "fit-motion" ||
                active_action_tag_ == "fit-body" ||
+               active_action_tag_ == "bake-body" ||
                active_action_tag_ == "run-behavior" ||
                active_action_tag_ == "infer-nn" ||
                active_action_tag_ == "fit-head") {
@@ -354,7 +355,7 @@ void AvatarOneApp::pollControlApi() {
         } else if (c.cmd == "action" && !c.id.empty() && !runner_.running()) {
             const ClipEntry* sel = catalog_.selected();
             std::vector<std::string> args = {c.id};
-            if ((c.id == "fit-motion" || c.id == "fit-body" || c.id == "train-nn" || c.id == "infer-nn") &&
+            if ((c.id == "fit-motion" || c.id == "fit-body" || c.id == "bake-body" || c.id == "train-nn" || c.id == "infer-nn") &&
                 sel != nullptr && !sel->arrays_path.empty()) {
                 args.push_back("--arrays");
                 args.push_back(sel->arrays_path);
@@ -606,8 +607,9 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
             startAction("version", {"--version"});
         }
     } else if (selected_tab_ == 1) {
-        ui.place({box.x, box.y, 175.f, 30.f});
-        if (ui.button("btn_fit_motion", "Fit Motion (spacetime)").clicked) {
+        const float b3 = std::min(165.f, (box.w - 12.f) / 3.f);
+        ui.place({box.x, box.y, b3, 30.f});
+        if (ui.button("btn_fit_motion", "Fit Motion").clicked) {
             std::vector<std::string> args = {"fit-motion"};
             if (sel != nullptr && !sel->arrays_path.empty()) {
                 args.push_back("--arrays");
@@ -615,14 +617,23 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
             }
             startAction("fit-motion", args);
         }
-        ui.place({box.x + 183.f, box.y, 185.f, 30.f});
-        if (ui.button("btn_fit_body", "Fit Body & Gestures").clicked) {
+        ui.place({box.x + (b3 + 6.f), box.y, b3, 30.f});
+        if (ui.button("btn_fit_body", "Fit Body Shape").clicked) {
             std::vector<std::string> args = {"fit-body", "--out-dir", resolveOutPath(config_.repo_root, "out")};
             if (sel != nullptr && !sel->arrays_path.empty()) {
                 args.push_back("--arrays");
                 args.push_back(sel->arrays_path);
             }
             startAction("fit-body", args);
+        }
+        ui.place({box.x + 2.f * (b3 + 6.f), box.y, b3, 30.f});
+        if (ui.button("btn_bake_body", "Bake Body UV").clicked) {
+            std::vector<std::string> args = {"bake-body"};
+            if (sel != nullptr && !sel->arrays_path.empty()) {
+                args.push_back("--arrays");
+                args.push_back(sel->arrays_path);
+            }
+            startAction("bake-body", args);
         }
     } else if (selected_tab_ == 2) {
         ui.place({box.x, box.y, 200.f, 30.f});
