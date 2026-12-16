@@ -251,6 +251,31 @@ void AvatarOneApp::drawViewport3D(Ui& ui, Box box) {
     }
     viewport_3d_->setPolylines(lines.data(), lines.size());
 
+    // Render Footprint Map (L/R footsteps on the 3D floor Y=0.006m) via PointMarker
+    std::vector<ithaca::view3d::PointMarker> fp_markers;
+    if (!preview_clip_.footprints.empty()) {
+        const float cx = controls_.treadmill_mode ? 0.0f : preview_clip_.center_x;
+        const float cz = controls_.treadmill_mode ? 0.0f : preview_clip_.center_z;
+        fp_markers.reserve(preview_clip_.footprints.size());
+        uint32_t pid = 100;
+        for (const auto& fm : preview_clip_.footprints) {
+            ithaca::view3d::PointMarker pm;
+            pm.id = pid++;
+            pm.position = {fm.x - cx - ox, 0.006f, fm.z - cz - oz};
+            if (fm.slip_mm > 15.0f) {
+                pm.color = {0.95f, 0.25f, 0.28f, 0.95f};  // red warning for foot slip
+            } else if (fm.foot == 0) {
+                pm.color = {0.20f, 0.85f, 0.80f, 0.90f};  // cyan-teal Left foot
+            } else {
+                pm.color = {0.98f, 0.72f, 0.22f, 0.90f};  // amber Right foot
+            }
+            pm.size_px = (std::abs(fm.frame - playback_.frame_index) <= 2) ? 11.0f : 7.0f;
+            pm.locked = true;
+            fp_markers.push_back(pm);
+        }
+    }
+    viewport_3d_->setPoints(fp_markers.data(), fp_markers.size(), ithaca::view3d::Occluded::Dim);
+
     const auto ev = viewport_3d_->draw(ui, "avatar_gl_vp", box, camera_3d_);
     if (ev.camera_changed) {
         controls_.cam_yaw_deg = std::clamp(camera_3d_.yaw * 180.0f / 3.14159265f, -180.0f, 180.0f);
@@ -1212,12 +1237,14 @@ void AvatarOneApp::draw(Ui& ui) {
             ropts);
     }
 
-    // Status bar (includes real IoU / kp_err metrics when available)
+    // Status bar (includes real IoU / kp_err / collision_mm / footprint_err_mm metrics when available)
     const Box sb = layout.row(3);
-    char metrics_buf[96] = "";
-    if (preview_clip_.mean_iou_pct > 0.0f || preview_clip_.mean_kp_err_px > 0.0f) {
-        std::snprintf(metrics_buf, sizeof(metrics_buf), " | IoU=%.1f%% kp=%.1fpx",
-                      preview_clip_.mean_iou_pct, preview_clip_.mean_kp_err_px);
+    char metrics_buf[140] = "";
+    if (preview_clip_.mean_iou_pct > 0.0f || preview_clip_.mean_kp_err_px > 0.0f ||
+        preview_clip_.collision_mm > 0.0f || preview_clip_.footprint_err_mm > 0.0f) {
+        std::snprintf(metrics_buf, sizeof(metrics_buf), " | IoU=%.1f%% kp=%.1fpx coll=%.1fmm foot=%.1fmm",
+                      preview_clip_.mean_iou_pct, preview_clip_.mean_kp_err_px,
+                      preview_clip_.collision_mm, preview_clip_.footprint_err_mm);
     }
     char sbuf[256];
     std::snprintf(sbuf, sizeof(sbuf), "Tab: %s | Job: %s | 3D: %s (%d fr%s) | Treadmill: %s",

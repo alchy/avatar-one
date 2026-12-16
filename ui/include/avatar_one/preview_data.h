@@ -81,18 +81,29 @@ struct ExtractedGesture {
     float confidence = 1.0f;
 };
 
+struct FootprintMark {
+    int frame = 0;
+    int foot = 0;        // 0 = Left, 1 = Right
+    float x = 0.0f;      // meters on floor
+    float z = 0.0f;      // meters on floor
+    float slip_mm = 0.0f;
+};
+
 struct PreviewClip {
     std::string source_name;
     std::string solver;
     float fps = 30.0f;
     float mean_iou_pct = 0.0f;
     float mean_kp_err_px = 0.0f;
+    float collision_mm = 0.0f;
+    float footprint_err_mm = 0.0f;
     float center_x = 0.0f;
     float center_z = 0.0f;
     std::vector<std::string> joint_names;
     std::vector<std::pair<int, int>> edges;
     std::vector<PreviewFrame> frames;
     std::vector<ExtractedGesture> gestures;
+    std::vector<FootprintMark> footprints;
     int head_joint_index = -1;
     int left_foot_index = -1;
     int right_foot_index = -1;
