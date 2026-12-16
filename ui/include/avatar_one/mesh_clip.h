@@ -24,6 +24,7 @@ public:
     const std::string& texturePath() const { return texture_path_; }
     const std::string& bumpTexturePath() const { return bump_texture_path_; }
     const std::string& headMeshBin() const { return head_mesh_bin_; }
+    const std::string& headExprBin() const { return head_expr_bin_; }
     const std::string& eyesMeshBin() const { return eyes_mesh_bin_; }
     const std::string& corneaMeshBin() const { return cornea_mesh_bin_; }
     const std::string& hairMeshBin() const { return hair_mesh_bin_; }
@@ -47,6 +48,7 @@ private:
     std::string texture_path_;
     std::string bump_texture_path_;
     std::string head_mesh_bin_;
+    std::string head_expr_bin_;
     std::string eyes_mesh_bin_;
     std::string cornea_mesh_bin_;
     std::string hair_mesh_bin_;
@@ -55,6 +57,25 @@ private:
     std::vector<float> uv_per_corner_;     // Nt * 3 * 2 (u, v with BottomLeft origin)
     std::vector<float> positions_;         // T * Nv * 3
     std::vector<float> frame_center_xz_;   // T * 2 (mean x, z per frame for smooth treadmill centering)
+};
+
+// Binary ITHB v1 facial expression blendshapes (jaw, smile, brow, blink) applied at 60fps in OpenGL.
+class HeadExprBlendshapes {
+public:
+    bool load(const std::string& bin_path);
+    void clear();
+    bool empty() const { return n_shapes_ == 0 || n_verts_ == 0 || n_frames_ == 0; }
+    uint32_t vertexCount() const { return n_verts_; }
+
+    void apply(int frame_idx, float w_jaw, float w_smile, float w_brow, float w_blink,
+               std::vector<float>& in_out_xyz) const;
+
+private:
+    uint32_t n_shapes_ = 0;
+    uint32_t n_verts_ = 0;
+    uint32_t n_frames_ = 0;
+    std::vector<float> rot_seq_;  // n_frames * 9 (row-major 3x3)
+    std::vector<float> deltas_;   // n_shapes * n_verts * 3
 };
 
 }  // namespace avatar_one::ui

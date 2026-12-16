@@ -102,6 +102,101 @@ def write_ithm_v1(
     return meta
 
 
+def match_head_skin_to_body(
+    head_tex_path: pathlib.Path,
+    body_tex_path: pathlib.Path | None,
+    out_path: pathlib.Path,
+    blend: float = 0.65,
+) -> pathlib.Path:
+    """Match head texture skin Lab tone gently toward body skin tone for a seamless neck transition."""
+    if not head_tex_path.is_file() or body_tex_path is None or not body_tex_path.is_file():
+        return head_tex_path
+    h_bgr = cv2.imread(str(head_tex_path), cv2.IMREAD_COLOR)
+    b_bgr = cv2.imread(str(body_tex_path), cv2.IMREAD_COLOR)
+    if h_bgr is None or b_bgr is None:
+        return head_tex_path
+
+    # Detect warm skin texels in YCrCb space (robust against black clothing, dark hair, white highlights)
+    def _skin_lab_median(bgr: np.ndarray) -> np.ndarray | None:
+        ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+        y, cr, cb = ycrcb[:, :, 0], ycrcb[:, :, 1], ycrcb[:, :, 2]
+        mask = (y > 65) & (y < 235) & (cr > 132) & (cr < 178) & (cb > 78) & (cb < 128)
+        if int(mask.sum()) < 200:
+            return None
+        lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2Lab).astype(np.float32)
+        return np.median(lab[mask], axis=0)
+
+    h_med = _skin_lab_median(h_bgr)
+    b_med = _skin_lab_median(b_bgr)
+    if h_med is None or b_med is None:
+        return head_tex_path
+
+    # Apply damped Lab shift weighted toward skin pixels so hair/eyes stay authentic
+    h_ycrcb = cv2.cvtColor(h_bgr, cv2.COLOR_BGR2YCrCb)
+    y, cr, cb = h_ycrcb[:, :, 0], h_ycrcb[:, :, 1], h_ycrcb[:, :, 2]
+    skin_m = ((y > 55) & (y < 240) & (cr > 128) & (cr < 182) & (cb > 74) & (cb < 132)).astype(np.float32)
+    skin_w = cv2.GaussianBlur(skin_m, (0, 0), 5.0)[..., None]
+
+    delta = np.clip((b_med - h_med) * float(blend), [-20.0, -10.0, -14.0], [20.0, 10.0, 14.0]).astype(np.float32)
+    h_lab = cv2.cvtColor(h_bgr, cv2.COLOR_BGR2Lab).astype(np.float32)
+    h_lab = np.clip(h_lab + delta[None, None, :] * skin_w, 0.0, 255.0).astype(np.uint8)
+    matched = cv2.cvtColor(h_lab, cv2.COLOR_Lab2BGR)
+    cv2.imwrite(str(out_path), matched)
+    return out_path
+
+
+def write_head_expression_bin(
+    Vh_rest: np.ndarray,
+    Fh_cut: np.ndarray,
+    uv_h_cut: np.ndarray,
+    R_head_view_seq: np.ndarray,
+    out_bin: pathlib.Path,
+) -> pathlib.Path:
+    """Export 4 C2 Wendland facial expression delta arrays (jaw, smile, brow, blink) in `ITHB` v1 binary format."""
+    from avatar_one.sdk.fit.head.expression import HeadExpressionParams, apply_head_expression
+
+    Vh = np.asarray(Vh_rest, dtype=np.float64)
+    T_v = np.asarray(Fh_cut, dtype=np.int32)
+    T_uv = np.asarray(uv_h_cut, dtype=np.float32)
+    if T_uv.ndim == 2:
+        T_uv = T_uv[T_v]
+
+    # Exact same vertex deduplication key as write_ithm_v1 so vertex indices match preview_head.bin 1:1!
+    flat_v = T_v.reshape(-1).astype(np.int64)
+    flat_uv = np.clip(T_uv.reshape(-1, 2), 0.0, 1.0).astype(np.float32)
+    u_q = np.round(flat_uv[:, 0] * 10000.0).astype(np.int64)
+    v_q = np.round(flat_uv[:, 1] * 10000.0).astype(np.int64)
+    keys = (flat_v << 32) | ((u_q & 0xFFFF) << 16) | (v_q & 0xFFFF)
+    _, first_idx = np.unique(keys, return_index=True)
+    orig_v_map = flat_v[first_idx]
+    Nv = int(len(orig_v_map))
+
+    specs = [
+        HeadExpressionParams(jaw_open=1.0),
+        HeadExpressionParams(smile=1.0),
+        HeadExpressionParams(brow_raise=1.0),
+        HeadExpressionParams(blink=1.0),
+    ]
+    deltas = np.zeros((len(specs), Nv, 3), dtype=np.float32)
+    for si, sp in enumerate(specs):
+        def_v = apply_head_expression(Vh, sp)
+        d_orig = (def_v - Vh).astype(np.float32)
+        deltas[si] = d_orig[orig_v_map]
+
+    R_seq = np.ascontiguousarray(R_head_view_seq, dtype=np.float32).reshape(-1, 9)
+    T = int(R_seq.shape[0])
+
+    bin_p = pathlib.Path(out_bin)
+    bin_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = bin_p.with_suffix(".bin.tmp")
+    with tmp_p.open("wb") as f:
+        f.write(struct.pack("<4sIIII", b"ITHB", 1, len(specs), Nv, T))
+        R_seq.tofile(f)
+        deltas.tofile(f)
+    tmp_p.replace(bin_p)
+    return bin_p
+
+
 def generate_eye_iris_textures(out_dir: pathlib.Path, res: int = 512) -> tuple[pathlib.Path, pathlib.Path]:
     """Generate photorealistic procedural eyeball UV texture (sclera + fibrous iris + limbal ring + pupil) and stroma bump."""
     tex_p = out_dir / "eye_iris_uv.png"
@@ -260,7 +355,7 @@ def build_eye_and_cornea_meshes(Vh_rest: np.ndarray) -> tuple[
 
 
 def build_hair_shell(Vh_rest: np.ndarray, Fh_rest: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """Create a sleek tapered 3D hair volume shell extruded smoothly over the upper & back cranium."""
+    """Create a fuller, organically waved 3D hairstyle shell with a draped back/side curtain."""
     pos = np.asarray(Vh_rest, dtype=np.float64)
     tris = np.asarray(Fh_rest, dtype=np.int32)
     y_min, y_max = float(pos[:, 1].min()), float(pos[:, 1].max())
@@ -280,27 +375,80 @@ def build_hair_shell(Vh_rest: np.ndarray, Fh_rest: np.ndarray) -> tuple[np.ndarr
     np.add.at(vn, tris[:, 2], fn)
     vn /= np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1e-9)
 
-    # Smooth scalp mask: crown + upper forehead hairline + back of head down to nape (excludes face & ears)
     yn = (pos[:, 1] - y_min) / y_span
-    zn = (pos[:, 2] - z_min) / z_span  # 0 = occiput (back), 1 = nose tip (front)
-    # Hairline curves up over the forehead (zn > 0.62 -> yn > 0.74) and drops lower in the back (zn < 0.45 -> yn > 0.34)
-    hairline_y = 0.34 + 0.42 * np.clip((zn - 0.35) / 0.45, 0.0, 1.0)
-    depth = np.clip((yn - hairline_y) / 0.14, 0.0, 1.0)
-    # Taper extrusion thickness: 0 mm at hairline -> up to 11 mm at crown/back
-    extrude_m = (0.0025 + 0.0095 * (depth * depth * (3.0 - 2.0 * depth))) * (yn > hairline_y - 0.02)
+    zn = (pos[:, 2] - z_min) / z_span  # 0 = back, 1 = front nose
+    rel = pos - center[None, :]
+    az = np.arctan2(rel[:, 0], rel[:, 2])
+
+    # Curved hairline: frames forehead & temples cleanly, drops down behind ears & nape
+    hairline_y = 0.30 + 0.44 * np.clip((zn - 0.34) / 0.46, 0.0, 1.0)
+    depth = np.clip((yn - hairline_y) / 0.16, 0.0, 1.0)
+    smooth_d = depth * depth * (3.0 - 2.0 * depth)
+    # Organic wave volume (14-22 mm crown/sides, tapered to 2 mm at hairline)
+    wave = 1.0 + 0.16 * np.sin(5.0 * az + 4.0 * yn) + 0.10 * np.cos(9.0 * az - 3.0 * yn)
+    extrude_m = (0.002 + 0.0155 * smooth_d * wave) * (yn > hairline_y - 0.02)
 
     tri_keep = np.all(yn[tris] >= hairline_y[tris] - 0.015, axis=1)
     if int(tri_keep.sum()) < 30:
         return None
     F_sel = tris[tri_keep]
     used_v, inv = np.unique(F_sel.reshape(-1), return_inverse=True)
-    V_hair = pos[used_v] + vn[used_v] * extrude_m[used_v, None]
-    F_hair = inv.reshape(-1, 3).astype(np.int32)
+    V_cap = pos[used_v] + vn[used_v] * extrude_m[used_v, None]
+    F_cap = inv.reshape(-1, 3).astype(np.int32)
 
-    # Spherical strand UVs (u around cranium azimuth, v from crown down toward nape)
-    rel = V_hair - center[None, :]
-    az = np.arctan2(rel[:, 0], rel[:, 2])
-    u = ((az / (2.0 * np.pi)) + 0.5).astype(np.float32)
-    v = np.clip((V_hair[:, 1] - y_min) / y_span, 0.0, 1.0).astype(np.float32)
-    uv_hair = np.stack([u, v], axis=-1)
-    return V_hair.astype(np.float64), F_hair, uv_hair
+    rel_c = V_cap - center[None, :]
+    az_c = np.arctan2(rel_c[:, 0], rel_c[:, 2])
+    uv_cap = np.stack([
+        ((az_c / (2.0 * np.pi)) + 0.5).astype(np.float32),
+        np.clip((V_cap[:, 1] - y_min) / y_span, 0.0, 1.0).astype(np.float32),
+    ], axis=-1)
+
+    # Add a graceful draped back/side hair curtain flowing from crown-back down to upper shoulders
+    n_az = 26
+    n_rows = 9
+    # Azimuth spans back & sides (excluding face front [-68°, +68°]): from +68° around back (180°) to +292°
+    az_grid = np.linspace(np.radians(68.0), np.radians(292.0), n_az)
+    rx = 0.5 * float(pos[:, 0].max() - pos[:, 0].min()) * 0.92
+    rz = 0.5 * float(pos[:, 2].max() - pos[:, 2].min()) * 0.92
+    y_top_curtain = y_min + 0.66 * y_span
+    y_bot_curtain = y_min - 0.12 * y_span  # drapes cleanly to nape / upper shoulder level
+
+    c_verts = []
+    c_uvs = []
+    for ri in range(n_rows):
+        t_r = float(ri) / float(n_rows - 1)  # 0=top crown-back, 1=bottom tips
+        y_r = y_top_curtain * (1.0 - t_r) + y_bot_curtain * t_r
+        # Slight natural flare & gentle S-wave down the length of the hair
+        flare = 1.0 + 0.16 * np.sin(np.pi * t_r) + 0.06 * t_r
+        for ai, a in enumerate(az_grid):
+            # Taper side front edges slightly higher & closer to jaw/cheek
+            edge_dist = min(ai, n_az - 1 - ai) / 4.0
+            edge_w = min(1.0, edge_dist)
+            wave_r = 1.0 + 0.05 * np.sin(4.0 * a + 3.5 * t_r)
+            rad_x = rx * (0.94 + 0.14 * edge_w) * flare * wave_r
+            rad_z = rz * (0.96 + 0.12 * edge_w) * flare * wave_r
+            vx = center[0] + rad_x * np.sin(a)
+            vz = center[2] + rad_z * np.cos(a) - 0.012 * t_r  # sweeps gently backward off shoulders
+            vy = y_r + 0.032 * (1.0 - edge_w) * t_r
+            c_verts.append([vx, vy, vz])
+            c_uvs.append([float(ai) / float(n_az - 1), 1.0 - t_r])
+
+    c_verts_arr = np.asarray(c_verts, dtype=np.float64)
+    c_uvs_arr = np.asarray(c_uvs, dtype=np.float32)
+    c_tris = []
+    for ri in range(n_rows - 1):
+        for ai in range(n_az - 1):
+            a0 = ri * n_az + ai
+            b0 = a0 + 1
+            c0 = (ri + 1) * n_az + ai
+            d0 = c0 + 1
+            # Double-sided curtain so hair looks solid from every orbit angle
+            c_tris.append([a0, c0, b0])
+            c_tris.append([b0, c0, d0])
+            c_tris.append([a0, b0, c0])
+            c_tris.append([b0, d0, c0])
+
+    V_all = np.vstack([V_cap, c_verts_arr])
+    F_all = np.vstack([F_cap, np.asarray(c_tris, dtype=np.int32) + len(V_cap)])
+    UV_all = np.vstack([uv_cap, c_uvs_arr])
+    return V_all.astype(np.float64), F_all, UV_all

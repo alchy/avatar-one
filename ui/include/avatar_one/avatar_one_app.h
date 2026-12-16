@@ -102,6 +102,11 @@ private:
     ithaca::view::ImageId body_uv_tex_id_{};
     ithaca::view::ImageId body_bump_tex_id_{};
     std::array<AuxMeshLayer, 4> aux_layers_{};  // 0=head, 1=eyes, 2=cornea, 3=hair
+    HeadExprBlendshapes head_expr_;
+    float last_expr_jaw_ = -1.0f;
+    float last_expr_smile_ = -1.0f;
+    float last_expr_brow_ = -1.0f;
+    float last_expr_blink_ = -1.0f;
     int camera_preset_ = 0;  // 0=Full, 1=Upper, 2=Face
     std::vector<float> mesh_frame_buf_;
     int last_uploaded_mesh_frame_ = -1;

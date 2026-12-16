@@ -370,6 +370,12 @@ void AvatarOneApp::reloadMesh3DFromDisk() {
             aux.layer_id = ares.value();
         }
     }
+
+    head_expr_.clear();
+    if (!mesh_clip_.headExprBin().empty() && std::filesystem::exists(mesh_clip_.headExprBin(), ec)) {
+        (void)head_expr_.load(mesh_clip_.headExprBin());
+        last_expr_jaw_ = -1.0f;  // force immediate expression upload on next draw
+    }
 }
 
 void AvatarOneApp::drawViewport3D(Ui& ui, Box box) {
@@ -384,22 +390,52 @@ void AvatarOneApp::drawViewport3D(Ui& ui, Box box) {
         last_slider_cam_pitch_ = controls_.cam_pitch_deg;
     }
 
+    // Natural procedural auto-blink (~0.16s smooth blink every 3.8s) combined with manual blink
+    const double blink_phase = std::fmod(std::max(0.0, last_time_), 3.8);
+    float auto_blink = 0.0f;
+    if (blink_phase < 0.16) {
+        auto_blink = static_cast<float>(std::sin((blink_phase / 0.16) * 3.14159265));
+    }
+    const float eff_blink = std::clamp(std::max(controls_.blink, auto_blink), 0.0f, 1.0f);
+
     const int fidx = std::clamp(playback_.frame_index, 0, static_cast<int>(mesh_clip_.frameCount()) - 1);
-    if (fidx != last_uploaded_mesh_frame_ || controls_.treadmill_mode != last_uploaded_mesh_treadmill_) {
+    const bool frame_changed = (fidx != last_uploaded_mesh_frame_ || controls_.treadmill_mode != last_uploaded_mesh_treadmill_);
+    const bool expr_changed = !head_expr_.empty() && (
+        std::abs(controls_.jaw_open - last_expr_jaw_) > 1e-3f ||
+        std::abs(controls_.smile - last_expr_smile_) > 1e-3f ||
+        std::abs(controls_.brow_raise - last_expr_brow_) > 1e-3f ||
+        std::abs(eff_blink - last_expr_blink_) > 1e-3f
+    );
+
+    if (frame_changed || expr_changed) {
         float body_cx = 0.0f, body_cz = 0.0f;
         if (controls_.treadmill_mode) {
             mesh_clip_.frameCenterXZ(fidx, body_cx, body_cz);
         }
-        mesh_clip_.copyFramePositionsWithOffset(fidx, body_cx, body_cz, mesh_frame_buf_);
-        (void)viewport_3d_->updatePositions(body_mesh_layer_, mesh_frame_buf_.data(), mesh_clip_.vertexCount());
-        for (auto& aux : aux_layers_) {
-            if (aux.layer_id != 0 && !aux.clip.empty()) {
-                aux.clip.copyFramePositionsWithOffset(fidx, body_cx, body_cz, aux.frame_buf);
-                (void)viewport_3d_->updatePositions(aux.layer_id, aux.frame_buf.data(), aux.clip.vertexCount());
+        if (frame_changed) {
+            mesh_clip_.copyFramePositionsWithOffset(fidx, body_cx, body_cz, mesh_frame_buf_);
+            (void)viewport_3d_->updatePositions(body_mesh_layer_, mesh_frame_buf_.data(), mesh_clip_.vertexCount());
+            for (size_t li = 1; li < aux_layers_.size(); ++li) {
+                auto& aux = aux_layers_[li];
+                if (aux.layer_id != 0 && !aux.clip.empty()) {
+                    aux.clip.copyFramePositionsWithOffset(fidx, body_cx, body_cz, aux.frame_buf);
+                    (void)viewport_3d_->updatePositions(aux.layer_id, aux.frame_buf.data(), aux.clip.vertexCount());
+                }
             }
+            last_uploaded_mesh_frame_ = fidx;
+            last_uploaded_mesh_treadmill_ = controls_.treadmill_mode;
         }
-        last_uploaded_mesh_frame_ = fidx;
-        last_uploaded_mesh_treadmill_ = controls_.treadmill_mode;
+        // Detail head layer (0) always receives live 60fps C2 facial expression blendshapes!
+        auto& head_aux = aux_layers_[0];
+        if (head_aux.layer_id != 0 && !head_aux.clip.empty()) {
+            head_aux.clip.copyFramePositionsWithOffset(fidx, body_cx, body_cz, head_aux.frame_buf);
+            head_expr_.apply(fidx, controls_.jaw_open, controls_.smile, controls_.brow_raise, eff_blink, head_aux.frame_buf);
+            (void)viewport_3d_->updatePositions(head_aux.layer_id, head_aux.frame_buf.data(), head_aux.clip.vertexCount());
+            last_expr_jaw_ = controls_.jaw_open;
+            last_expr_smile_ = controls_.smile;
+            last_expr_brow_ = controls_.brow_raise;
+            last_expr_blink_ = eff_blink;
+        }
     }
 
     // Build 3D studio floor grid (scrolls smoothly in Treadmill mode)

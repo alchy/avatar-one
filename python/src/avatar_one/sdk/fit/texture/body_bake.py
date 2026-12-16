@@ -720,6 +720,8 @@ def export_preview_mesh_bin(
                 build_hair_shell,
                 generate_eye_iris_textures,
                 generate_hair_textures,
+                match_head_skin_to_body,
+                write_head_expression_bin,
                 write_ithm_v1,
             )
 
@@ -789,20 +791,32 @@ def export_preview_mesh_bin(
                 v_v[:, :, 1] -= min_y
                 return v_v
 
-            if head_tex_p.is_file() and not head_bump_p.is_file():
-                hb_bgr = cv2.imread(str(head_tex_p), cv2.IMREAD_COLOR)
+            head_tex_use = head_tex_p
+            if head_tex_p.is_file() and texture_path and pathlib.Path(texture_path).is_file():
+                head_tex_use = match_head_skin_to_body(
+                    head_tex_p, pathlib.Path(texture_path), ed_dir / "head_texture_matched.png", blend=0.65
+                )
+            if head_tex_use.is_file() and not head_bump_p.is_file():
+                hb_bgr = cv2.imread(str(head_tex_use), cv2.IMREAD_COLOR)
                 if hb_bgr is not None:
                     cv2.imwrite(str(head_bump_p), generate_body_bump_map(hb_bgr))
 
-            # 1) Detailní 3D hlava (s plynulým skinningem krku neck->head)
+            # 1) Detailní 3D hlava (s plynulým skinningem krku neck->head + sjednoceným tónem pleti)
             head_bin = ed_dir / "preview_head.bin"
             V_head_seq = _anim_head_layer(gr.head_positions, blend_neck=True)
             uv_h_out = gr.head_uv if gr.head_uv is not None else np.zeros((len(gr.head_triangles), 3, 2), dtype=np.float32)
             write_ithm_v1(
                 V_head_seq, gr.head_triangles, uv_h_out, head_bin,
-                fps=float(clip.fps), texture_path=head_tex_p, bump_path=head_bump_p,
+                fps=float(clip.fps), texture_path=head_tex_use, bump_path=head_bump_p,
             )
             extra_layer_meta["head_mesh_bin"] = str(head_bin.resolve())
+
+            # 1b) C2 Wendland mimické blendshapy (jaw, smile, brow, blink) pro živý 60fps OpenGL!
+            # R_head_view[t] převádí delta vektor z rest prostoru hlavy přímo do pohledového OpenGL prostoru
+            R_hv_seq = np.einsum("ij,tjk,kl->til", M_view, R_ht, R_h0.T).astype(np.float32)
+            expr_bin = ed_dir / "preview_head_expr.bin"
+            write_head_expression_bin(gr.head_positions, gr.head_triangles, uv_h_out, R_hv_seq, expr_bin)
+            extra_layer_meta["head_expr_bin"] = str(expr_bin.resolve())
 
             # 2) 3D oční bulvy + 3) Mokrá rohovka (`Shading::Cornea`)
             (ev, et, euv), (cv_m, ct_m, cuv_m) = build_eye_and_cornea_meshes(gr.head_positions)

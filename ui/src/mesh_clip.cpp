@@ -21,6 +21,7 @@ void MeshClip::clear() {
     texture_path_.clear();
     bump_texture_path_.clear();
     head_mesh_bin_.clear();
+    head_expr_bin_.clear();
     eyes_mesh_bin_.clear();
     cornea_mesh_bin_.clear();
     hair_mesh_bin_.clear();
@@ -87,6 +88,7 @@ bool MeshClip::load(const std::string& bin_path, const std::string& json_path) {
     std::string tex_path;
     std::string bump_path;
     std::string head_bin;
+    std::string head_expr;
     std::string eyes_bin;
     std::string cornea_bin;
     std::string hair_bin;
@@ -114,6 +116,9 @@ bool MeshClip::load(const std::string& bin_path, const std::string& json_path) {
                 if (j.contains("head_mesh_bin") && j["head_mesh_bin"].is_string()) {
                     head_bin = j["head_mesh_bin"].get<std::string>();
                 }
+                if (j.contains("head_expr_bin") && j["head_expr_bin"].is_string()) {
+                    head_expr = j["head_expr_bin"].get<std::string>();
+                }
                 if (j.contains("eyes_mesh_bin") && j["eyes_mesh_bin"].is_string()) {
                     eyes_bin = j["eyes_mesh_bin"].get<std::string>();
                 }
@@ -138,6 +143,7 @@ bool MeshClip::load(const std::string& bin_path, const std::string& json_path) {
     texture_path_ = std::move(tex_path);
     bump_texture_path_ = std::move(bump_path);
     head_mesh_bin_ = std::move(head_bin);
+    head_expr_bin_ = std::move(head_expr);
     eyes_mesh_bin_ = std::move(eyes_bin);
     cornea_mesh_bin_ = std::move(cornea_bin);
     hair_mesh_bin_ = std::move(hair_bin);
@@ -191,6 +197,70 @@ void MeshClip::copyFramePositionsWithOffset(int frame_idx, float offset_x, float
         out_xyz[k + 0] = src[k + 0] - offset_x;
         out_xyz[k + 1] = src[k + 1];
         out_xyz[k + 2] = src[k + 2] - offset_z;
+    }
+}
+
+void HeadExprBlendshapes::clear() {
+    n_shapes_ = 0;
+    n_verts_ = 0;
+    n_frames_ = 0;
+    rot_seq_.clear();
+    deltas_.clear();
+}
+
+bool HeadExprBlendshapes::load(const std::string& bin_path) {
+    std::ifstream ifs(bin_path, std::ios::binary);
+    if (!ifs) return false;
+    char magic[4] = {};
+    uint32_t hdr[4] = {};  // version, n_shapes, n_verts, n_frames
+    ifs.read(magic, 4);
+    ifs.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (!ifs || std::memcmp(magic, "ITHB", 4) != 0 || hdr[0] != 1) return false;
+    const uint32_t S = hdr[1];
+    const uint32_t Nv = hdr[2];
+    const uint32_t T = hdr[3];
+    if (S == 0 || S > 32 || Nv == 0 || Nv > 200000 || T == 0 || T > 20000) return false;
+
+    std::vector<float> R(static_cast<size_t>(T) * 9);
+    std::vector<float> D(static_cast<size_t>(S) * static_cast<size_t>(Nv) * 3);
+    ifs.read(reinterpret_cast<char*>(R.data()), static_cast<std::streamsize>(R.size() * sizeof(float)));
+    ifs.read(reinterpret_cast<char*>(D.data()), static_cast<std::streamsize>(D.size() * sizeof(float)));
+    if (!ifs) return false;
+
+    n_shapes_ = S;
+    n_verts_ = Nv;
+    n_frames_ = T;
+    rot_seq_ = std::move(R);
+    deltas_ = std::move(D);
+    return true;
+}
+
+void HeadExprBlendshapes::apply(int frame_idx, float w_jaw, float w_smile, float w_brow, float w_blink,
+                                std::vector<float>& in_out_xyz) const {
+    if (empty() || in_out_xyz.size() != static_cast<size_t>(n_verts_) * 3) return;
+    if (std::abs(w_jaw) < 1e-4f && std::abs(w_smile) < 1e-4f &&
+        std::abs(w_brow) < 1e-4f && std::abs(w_blink) < 1e-4f) {
+        return;
+    }
+    const uint32_t tidx = static_cast<uint32_t>(std::clamp(frame_idx, 0, static_cast<int>(n_frames_) - 1));
+    const float* R = rot_seq_.data() + static_cast<size_t>(tidx) * 9;
+    const float w[4] = {w_jaw, w_smile, w_brow, w_blink};
+    const size_t stride = static_cast<size_t>(n_verts_) * 3;
+    const uint32_t use_s = std::min<uint32_t>(n_shapes_, 4);
+    for (uint32_t v = 0; v < n_verts_; ++v) {
+        const size_t k = static_cast<size_t>(v) * 3;
+        float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+        for (uint32_t s = 0; s < use_s; ++s) {
+            if (std::abs(w[s]) > 1e-4f) {
+                const float* d = deltas_.data() + static_cast<size_t>(s) * stride + k;
+                dx += w[s] * d[0];
+                dy += w[s] * d[1];
+                dz += w[s] * d[2];
+            }
+        }
+        in_out_xyz[k + 0] += R[0] * dx + R[1] * dy + R[2] * dz;
+        in_out_xyz[k + 1] += R[3] * dx + R[4] * dy + R[5] * dz;
+        in_out_xyz[k + 2] += R[6] * dx + R[7] * dy + R[8] * dz;
     }
 }
 
