@@ -18,6 +18,10 @@ from avatar_one.sdk.nn.model import (
     BODY, BONES, CONTACT_MODEL, CONTACT_TO_CANONICAL, DEFAULT, K_HYP, N_DOF, N_KP, VITERBI_WR,
     build_model, fuse_shape, load_checkpoint, unpack, viterbi,
 )
+from avatar_one.sdk.nn.motion_gen import (
+    MotionControlNet, extract_controls_from_clip, find_default_motion_gen_checkpoint,
+    generate_controlled_clip, load_motion_control_net, train_motion_control_net,
+)
 from avatar_one.sdk.nn.refine import clean_detections, refine_segment, solve_root_ls
 from avatar_one.sdk.nn.train import prepare_clip_inputs, train_on_clips, train_step_teacher
 
