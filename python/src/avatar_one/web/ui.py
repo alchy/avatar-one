@@ -144,6 +144,30 @@ def render_studio_html() -> str:
     background: var(--bg); border: 1px solid var(--border); color: var(--text);
     padding: 6px 10px; border-radius: 6px; font-size: 12px; min-width: 240px;
   }
+  select.search { min-width: 280px; }
+
+  .dropzone {
+    border: 2px dashed var(--border-strong); border-radius: 10px; padding: 22px 16px;
+    text-align: center; background: rgba(255,255,255,0.015); cursor: pointer;
+    transition: all 0.15s ease; margin-bottom: 12px;
+  }
+  .dropzone:hover, .dropzone.drag { border-color: var(--accent); background: var(--accent-dim); }
+  .step-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 8px; margin: 10px 0 12px; }
+  .step-card {
+    display: flex; align-items: center; gap: 8px; padding: 8px 10px;
+    border-radius: 8px; background: var(--bg); border: 1px solid var(--border);
+    font-size: 12px; cursor: pointer;
+  }
+  .step-card.running { border-color: var(--amber); background: var(--amber-dim); }
+  .step-card.done { border-color: rgba(56,211,159,0.55); background: var(--accent-dim); }
+  .step-card.error { border-color: var(--red); background: rgba(255,107,107,0.12); }
+  .pbar-wrap { height: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 999px; overflow: hidden; margin: 8px 0; }
+  .pbar-fill { height: 100%; background: linear-gradient(90deg, var(--blue), var(--accent)); width: 0%; transition: width 0.25s ease; }
+  .logbox {
+    background: #080a0e; border: 1px solid var(--border); border-radius: 7px;
+    padding: 10px 12px; font-family: var(--mono); font-size: 11px; color: #b9c6d8;
+    max-height: 240px; overflow-y: auto; white-space: pre-wrap; word-break: break-word;
+  }
 
   .statusbar {
     display: flex; align-items: center; justify-content: space-between;
@@ -165,10 +189,11 @@ def render_studio_html() -> str:
 
     <nav class="stepper" id="stepper">
       <button class="step-btn active" data-tab="overview"><span class="step-num">1</span>Přehled</button>
-      <button class="step-btn" data-tab="motion"><span class="step-num">2</span>Tělo &amp; Pohyb</button>
-      <button class="step-btn" data-tab="head"><span class="step-num">3</span>Hlava &amp; Mimika</button>
-      <button class="step-btn" data-tab="avatars"><span class="step-num">4</span>Avataři &amp; GLB</button>
-      <button class="step-btn" data-tab="clips"><span class="step-num">5</span>Klipy &amp; Data</button>
+      <button class="step-btn" data-tab="workflow"><span class="step-num">2</span>Workflow (Video → GLB)</button>
+      <button class="step-btn" data-tab="motion"><span class="step-num">3</span>Tělo &amp; Pohyb</button>
+      <button class="step-btn" data-tab="head"><span class="step-num">4</span>Hlava &amp; Mimika</button>
+      <button class="step-btn" data-tab="avatars"><span class="step-num">5</span>Avataři &amp; GLB</button>
+      <button class="step-btn" data-tab="clips"><span class="step-num">6</span>Klipy &amp; Data</button>
     </nav>
 
     <div class="top-right">
@@ -191,6 +216,56 @@ def render_studio_html() -> str:
         </div>
       </div>
       <div class="grid-2" id="overview-gallery"></div>
+    </section>
+
+    <section class="view" id="view-workflow">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">1. Vložit nové video (.mp4 / .mov / .webm) <span id="upload-status" style="color:var(--accent);text-transform:none"></span></div>
+          <div class="dropzone" id="dropzone" onclick="document.getElementById('video-file').click()">
+            <div style="font-weight:700;font-size:14px;margin-bottom:4px">Přetáhni video sem nebo klikni pro výběr souboru</div>
+            <div class="kpi-sub">Uloží se do <code>data/raw/video/</code> a ihned je připraveno pro celý workflow fitu</div>
+            <input type="file" id="video-file" accept=".mp4,.mov,.m4v,.webm,.mkv,.avi" style="display:none" onchange="uploadSelectedFile(this.files[0])">
+          </div>
+          <div class="card-title">Vybrat zdroj pro workflow</div>
+          <div class="filter-bar">
+            <select class="search" id="wf-source" onchange="onWorkflowSourceChange()" style="flex:1"></select>
+            <select class="search" id="wf-max-frames" style="min-width:120px">
+              <option value="60">60 snímků</option>
+              <option value="90" selected>90 snímků</option>
+              <option value="150">150 snímků</option>
+            </select>
+          </div>
+          <div class="kpi-sub" id="wf-source-info" style="font-family:var(--mono)">—</div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">2. Kroky workflow (Video → Fit → UV → Hlava → GLB)</div>
+          <div class="step-grid" id="wf-steps">
+            <label class="step-card" id="sc-extract"><input type="checkbox" value="extract" checked> <span>1. Extrakce 2D+kamera</span></label>
+            <label class="step-card" id="sc-fit-motion"><input type="checkbox" value="fit-motion" checked> <span>2. Fit pohybu (spacetime)</span></label>
+            <label class="step-card" id="sc-fit-body"><input type="checkbox" value="fit-body" checked> <span>3. Fit 3D tvaru těla</span></label>
+            <label class="step-card" id="sc-bake-body"><input type="checkbox" value="bake-body" checked> <span>4. Bake 3D UV těla</span></label>
+            <label class="step-card" id="sc-fit-head"><input type="checkbox" value="fit-head" checked> <span>5. Fit 3D hlavy + UV</span></label>
+            <label class="step-card" id="sc-export-glb"><input type="checkbox" value="export-glb" checked> <span>6. Export .glb (hlava+tělo)</span></label>
+          </div>
+          <div class="actions">
+            <button class="btn primary" id="btn-run-wf" onclick="startWorkflow()">Spustit vybraný workflow</button>
+            <button class="btn" onclick="startSingleStep('extract')">Jen extrakce</button>
+            <button class="btn" onclick="startSingleStep('fit-motion')">Jen fit pohybu</button>
+            <button class="btn" onclick="startSingleStep('fit-head')">Jen fit hlavy</button>
+            <button class="btn" onclick="startSingleStep('export-glb')">Jen GLB</button>
+            <button class="btn" style="border-color:rgba(255,107,107,0.5);color:var(--red)" onclick="cancelWorkflow()">Zrušit</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Průběh workflow <span id="wf-job-badge" style="color:var(--accent);text-transform:none">připraveno</span></div>
+        <div class="pbar-wrap"><div class="pbar-fill" id="wf-pbar"></div></div>
+        <div class="kpi-sub" id="wf-detail" style="margin-bottom:8px">Nahraj video nebo vyber klip výše a spusť celý pipeline jedním klikem.</div>
+        <div class="logbox" id="wf-logs">Žádný aktivní běh.</div>
+      </div>
     </section>
 
     <section class="view" id="view-motion">
@@ -235,7 +310,10 @@ def render_studio_html() -> str:
 <script>
 let STATE = null;
 let CLIPS = [];
+let UPLOADED = [];
 let CLIP_CAT = 'all';
+let WF_SOURCES = [];
+let POLL_TIMER = null;
 
 document.querySelectorAll('.step-btn').forEach(btn => {
   btn.addEventListener('click', () => {
@@ -345,13 +423,145 @@ async function runAction(action, params={}) {
 }
 
 async function refreshAll() {
-  const [st, cl] = await Promise.all([
+  const [st, cl, jb] = await Promise.all([
     fetch('/api/status').then(r => r.json()),
     fetch('/api/clips').then(r => r.json()),
+    fetch('/api/jobs').then(r => r.json()),
   ]);
   CLIPS = cl.clips || [];
+  UPLOADED = jb.uploaded_videos || [];
   renderStatus(st);
   renderClipsTable();
+  populateWorkflowSources();
+  renderJobsState(jb);
+}
+
+function populateWorkflowSources(selectPath='') {
+  const sel = document.getElementById('wf-source');
+  if (!sel) return;
+  const prev = selectPath || sel.value;
+  WF_SOURCES = [];
+  UPLOADED.forEach(v => WF_SOURCES.push({
+    key: 'up:' + v.path,
+    label: `[Nahrané] ${v.name} (${v.size_mb} MB)`,
+    video_path: v.path, arrays_path: '', meta_dir: '',
+  }));
+  CLIPS.slice(0, 80).forEach(c => WF_SOURCES.push({
+    key: 'cl:' + (c.arrays_path || c.video_path || c.id),
+    label: `[Klip] ${c.id || c.video} (${c.frames || '?'} fr · ${c.category || ''})`,
+    video_path: c.video_path || '', arrays_path: c.arrays_path || '', meta_dir: c.meta_dir || '',
+  }));
+  sel.innerHTML = WF_SOURCES.map(s => `<option value="${s.key}">${s.label}</option>`).join('');
+  if (prev && WF_SOURCES.some(s => s.key === prev)) sel.value = prev;
+  onWorkflowSourceChange();
+}
+
+function getSelectedWorkflowSource() {
+  const sel = document.getElementById('wf-source');
+  return WF_SOURCES.find(s => s.key === (sel ? sel.value : '')) || {video_path:'', arrays_path:'', meta_dir:''};
+}
+
+function onWorkflowSourceChange() {
+  const s = getSelectedWorkflowSource();
+  const info = document.getElementById('wf-source-info');
+  if (info) info.textContent = `video=${s.video_path || '—'} | arrays=${s.arrays_path ? 'ano' : 'extrahuje se'}`;
+  const exCb = document.querySelector('#sc-extract input');
+  if (exCb) exCb.checked = !s.arrays_path;
+}
+
+const dz = document.getElementById('dropzone');
+if (dz) {
+  ['dragenter','dragover'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.add('drag'); }));
+  ['dragleave','drop'].forEach(ev => dz.addEventListener(ev, e => { e.preventDefault(); dz.classList.remove('drag'); }));
+  dz.addEventListener('drop', e => { if (e.dataTransfer.files && e.dataTransfer.files[0]) uploadSelectedFile(e.dataTransfer.files[0]); });
+}
+
+async function uploadSelectedFile(file) {
+  if (!file) return;
+  const st = document.getElementById('upload-status');
+  st.textContent = `nahrávám ${file.name} (${(file.size/1048576).toFixed(1)} MB)…`;
+  try {
+    const r = await fetch('/api/upload', {
+      method: 'POST',
+      headers: {'X-Filename': encodeURIComponent(file.name)},
+      body: file,
+    });
+    const d = await r.json();
+    if (!d.ok) { st.textContent = 'chyba: ' + d.detail; return; }
+    st.textContent = `nahráno: ${d.name} (${d.size_mb} MB)`;
+    const jb = await fetch('/api/jobs').then(x => x.json());
+    UPLOADED = jb.uploaded_videos || [];
+    populateWorkflowSources('up:' + d.path);
+  } catch (err) {
+    st.textContent = 'chyba nahrávání: ' + err;
+  }
+}
+
+async function startWorkflow(overrideSteps=null) {
+  const src = getSelectedWorkflowSource();
+  const steps = overrideSteps || Array.from(document.querySelectorAll('#wf-steps input:checked')).map(i => i.value);
+  const maxFrames = Number(document.getElementById('wf-max-frames').value || 90);
+  const badge = document.getElementById('wf-job-badge');
+  badge.textContent = 'spouštím…';
+  try {
+    const r = await fetch('/api/workflow/run', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        steps, video_path: src.video_path, arrays_path: src.arrays_path,
+        meta_dir: src.meta_dir, max_frames: maxFrames, avatar: '101',
+      }),
+    });
+    const d = await r.json();
+    if (!d.ok) { badge.textContent = 'chyba: ' + d.detail; return; }
+    startJobPolling();
+  } catch (err) {
+    badge.textContent = 'chyba: ' + err;
+  }
+}
+
+function startSingleStep(step) { startWorkflow([step]); }
+
+async function cancelWorkflow() {
+  await fetch('/api/jobs/cancel', {method: 'POST'});
+  await pollJobsOnce();
+}
+
+function startJobPolling() {
+  if (POLL_TIMER) clearInterval(POLL_TIMER);
+  pollJobsOnce();
+  POLL_TIMER = setInterval(pollJobsOnce, 1000);
+}
+
+async function pollJobsOnce() {
+  const jb = await fetch('/api/jobs').then(r => r.json());
+  renderJobsState(jb);
+  if (!jb.active && POLL_TIMER) {
+    clearInterval(POLL_TIMER);
+    POLL_TIMER = null;
+    await refreshAll();
+  }
+}
+
+function renderJobsState(jb) {
+  const job = jb.active || (jb.jobs && jb.jobs[0]) || null;
+  const badge = document.getElementById('wf-job-badge');
+  const pbar = document.getElementById('wf-pbar');
+  const det = document.getElementById('wf-detail');
+  const logs = document.getElementById('wf-logs');
+  const btn = document.getElementById('btn-run-wf');
+  if (!job) return;
+  if (btn) btn.disabled = (job.status === 'running');
+  badge.textContent = `${job.status.toUpperCase()} · ${Math.round((job.progress || 0) * 100)} %`;
+  pbar.style.width = `${Math.round((job.progress || 0) * 100)}%`;
+  det.textContent = job.detail || '—';
+  logs.textContent = (job.logs && job.logs.length) ? job.logs.join('\\n') : 'Čekám na výstup…';
+  logs.scrollTop = logs.scrollHeight;
+  Object.entries(job.step_states || {}).forEach(([k, st]) => {
+    const el = document.getElementById('sc-' + k);
+    if (el) { el.classList.remove('running','done','error'); if (st !== 'pending') el.classList.add(st); }
+  });
+  if (jb.active && !POLL_TIMER) startJobPolling();
 }
 
 refreshAll();
