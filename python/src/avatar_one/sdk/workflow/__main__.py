@@ -1012,9 +1012,25 @@ def _cmd_bake_body(args) -> int:
         emit_event("bake.error", "error", 1.0, "nenalezeno zdrojové video pro UV bake")
         return 1
 
-    emit_event("bake.init", "running", 0.15, f"zapékám UV texturu celého 3D těla z {pathlib.Path(v_found).name}")
-    clip = _load_clip_from_arrays_npz(npz_path)
-    cams, _, _, _ = _build_cameras_and_kp2d(tpl, clip, npz_path)
+    emit_event("bake.init", "running", 0.15, f"zapékám 360° UV texturu celého 3D těla z {pathlib.Path(v_found).name}")
+    # Sloučíme všechny segmenty téhož videa (např. 0-105 + 105-210) pro plné 360° pokrytí předku, boků i zad!
+    seg_files = sorted(npz_path.parent.glob("*.arrays.npz")) if npz_path.parent.name == "segments" else [npz_path]
+    all_clips = [_load_clip_from_arrays_npz(sf) for sf in seg_files]
+    all_cams: list = []
+    for sf, cl in zip(seg_files, all_clips):
+        c_s, _, _, _ = _build_cameras_and_kp2d(tpl, cl, sf)
+        all_cams.extend(c_s)
+    from avatar_one.sdk.core import MotionClip
+    clip = MotionClip(
+        frames=np.concatenate([c.frames for c in all_clips]),
+        fps=all_clips[0].fps,
+        q=np.concatenate([c.q for c in all_clips], axis=0),
+        root_pos=np.concatenate([c.root_pos for c in all_clips], axis=0),
+        root_rot=np.concatenate([c.root_rot for c in all_clips], axis=0),
+        height=all_clips[0].height,
+        solver=all_clips[0].solver,
+    )
+    cams = all_cams
 
     bone, girth = None, None
     bs_p = REPO / "data" / "derived" / "editor" / "body" / "body_shape.json"
