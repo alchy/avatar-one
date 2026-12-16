@@ -802,6 +802,7 @@ def _cmd_scan_clips(args) -> int:
 
 
 def _cmd_export_preview(args) -> int:
+    import shutil
     from avatar_one.sdk.runtime.behavior import extract_gestures_from_clip
     from avatar_one.sdk.runtime.preview import export_clip_preview
 
@@ -810,6 +811,19 @@ def _cmd_export_preview(args) -> int:
     clip = _load_clip_from_arrays_npz(npz_path) if (npz_path and npz_path.is_file()) else _make_demo_clip(tpl, n_frames=24)
     gestures = extract_gestures_from_clip(tpl, clip)["gestures"]
     out_p = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "preview_frames.json")
+
+    av = getattr(args, "avatar", "")
+    if av:
+        av_p = pathlib.Path(av)
+        if not av_p.is_file():
+            cand = REPO / "data" / "derived" / "editor" / "avatars" / (av if av.endswith(".png") else f"{av}.png")
+            if cand.is_file():
+                av_p = cand
+        if av_p.is_file():
+            dst_tex = out_p.parent / "body_texture_uv.png"
+            if av_p.resolve() != dst_tex.resolve():
+                shutil.copy2(av_p, dst_tex)
+
     payload = export_clip_preview(
         tpl, clip, out_p, gestures=gestures,
         label=npz_path.stem if npz_path else "demo",
@@ -1083,6 +1097,7 @@ def main() -> None:
     p_ep = sub.add_parser("export-preview", help="Vyexportuje 3D trajektorii 25 kloubů, kapslí těla a video overlay do preview_frames.json")
     p_ep.add_argument("--arrays", type=str, default="", help="Cesta k .arrays.npz")
     p_ep.add_argument("--video", type=str, default="", help="Volitelná cesta k reálnému videu pro overlay s konturou")
+    p_ep.add_argument("--avatar", type=str, default="", help="Volitelný název (avatar_100/101/102) nebo cesta k zapečené UV textuře těla")
     p_ep.add_argument("--program", type=str, default="", help="Volitelný scénář chování JSON")
     p_ep.add_argument("--out", type=str, default="", help="Výstupní JSON (výchozí preview_frames.json)")
 
