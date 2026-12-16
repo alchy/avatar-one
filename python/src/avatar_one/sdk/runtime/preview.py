@@ -584,6 +584,7 @@ def export_clip_preview(
         "fps": float(clip.fps),
         "n_frames": int(T),
         "iou": render_stats.get("iou", 0.0),
+        "iou_pct": round(100.0 * float(render_stats.get("iou", 0.0)), 1),
         "kp_err_px": render_stats.get("kp_err_px", 0.0),
         "has_video_overlay": bool(any(overlay_paths)),
         "has_textured_preview": bool(any(textured_paths)),
