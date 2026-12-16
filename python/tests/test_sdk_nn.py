@@ -286,3 +286,116 @@ def test_load_body_shape_and_infer_nn_uses_shape(tmp_path):
     )
     assert out_p.is_file()
     assert '"shape_source": "body_shape.json"' in cp.stdout
+
+
+def test_fit_body_shape_to_silhouette_mask_and_spline():
+    from avatar_one.sdk.core.motion import MotionClip
+    from avatar_one.sdk.nn import BODY, BONES, Kin, Mesh, fit_body_shape_to_silhouette
+
+    kin = Kin()
+    S = len(kin.seg_names)
+    # Syntetický 3D mesh válce trupu + nohou kolem klidové kostry
+    eye = torch.eye(3)[None]
+    zero = torch.zeros(1, 3)
+    q0 = torch.zeros(1, 40)
+    H = torch.tensor([1.70])
+    _, P0, _ = kin.fk(eye, zero, q0, H)
+    P0_np = P0[0].numpy()
+
+    verts, weights, faces = [], [], []
+    ang = np.linspace(0, 2 * np.pi, 12, endpoint=False)
+    for si in range(S):
+        base_idx = len(verts)
+        c = P0_np[si]
+        r = 0.08 if "spine" in kin.seg_names[si] or "pelvis" in kin.seg_names[si] else 0.045
+        for dy in (-0.05, 0.05):
+            for a in ang:
+                verts.append([c[0] + r * np.cos(a), c[1] + dy, c[2] + r * np.sin(a)])
+                w = np.zeros(S, dtype=np.float32)
+                w[si] = 1.0
+                weights.append(w)
+        n_ring = len(ang)
+        for k in range(n_ring):
+            k2 = (k + 1) % n_ring
+            i0, i1 = base_idx + k, base_idx + k2
+            j0, j1 = base_idx + n_ring + k, base_idx + n_ring + k2
+            faces.append([i0, i1, j1])
+            faces.append([i0, j1, j0])
+
+    mesh = Mesh.from_arrays(
+        np.asarray(verts, np.float32),
+        np.asarray(weights, np.float32),
+        np.asarray(faces, np.int64),
+        np.zeros(40, np.float32),
+        1.70,
+        kin,
+    )
+
+    T = 4
+    clip = MotionClip(
+        frames=np.arange(T, dtype=int),
+        fps=30.0,
+        q=np.zeros((T, 40), dtype=np.float32),
+        root_pos=np.tile(np.array([0.0, 0.95, 3.0], np.float32), (T, 1)),
+        root_rot=np.zeros((T, 3), dtype=np.float32),
+        height=1.70,
+    )
+
+    fx, fy, cx, cy = 400.0, 400.0, 128.0, 128.0
+    W_im, H_im = 256, 256
+    # Cílová maska z reálného širšího těla (girth = 1.22 na trupu/nohách)
+    g_true = np.ones(len(BODY), dtype=np.float32)
+    for i, nm in enumerate(BODY):
+        if nm in ("pánev", "trup", "ramena", "stehno", "lýtko"):
+            g_true[i] = 1.24
+    b_true = np.ones(len(BONES), dtype=np.float32)
+    b_true[0] = 1.06
+
+    with torch.no_grad():
+        V_tgt = mesh.vertices(
+            torch.eye(3)[None].expand(T, 3, 3),
+            torch.tensor(clip.root_pos),
+            torch.zeros(T, 40),
+            torch.full((T,), 1.70),
+            torch.tensor(b_true)[None].expand(T, -1),
+            torch.tensor(g_true)[None].expand(T, -1),
+        ).numpy()
+
+    R_cw = np.diag([-1.0, -1.0, 1.0]).astype(np.float32)
+    t_cw = np.zeros(3, dtype=np.float32)
+    masks = {}
+    splines = {}
+    from scipy.spatial import ConvexHull
+    for t in range(T):
+        pc = V_tgt[t] @ R_cw.T + t_cw
+        u = fx * pc[:, 0] / pc[:, 2] + cx
+        v = fy * pc[:, 1] / pc[:, 2] + cy
+        m = np.zeros((H_im, W_im), dtype=bool)
+        for ui, vi in zip(u, v):
+            ix, iy = int(round(ui)), int(round(vi))
+            if 2 <= ix < W_im - 2 and 2 <= iy < H_im - 2:
+                m[iy - 2:iy + 3, ix - 2:ix + 3] = True
+        masks[t] = m
+        uv_pts = np.stack([u, v], axis=-1)
+        hull = ConvexHull(uv_pts)
+        splines[t] = uv_pts[hull.vertices].astype(np.float32)
+
+    fit = fit_body_shape_to_silhouette(
+        mesh=mesh,
+        clip=clip,
+        cam_fx=fx,
+        cam_fy=fy,
+        cam_cx=cx,
+        cam_cy=cy,
+        masks=masks,
+        splines=splines,
+        steps=20,
+        n_frames=2,
+    )
+    assert fit.n_frames_used == 2
+    assert fit.bone.shape == (len(BONES),)
+    assert fit.girth.shape == (len(BODY),)
+    assert fit.loss_after < fit.loss_before
+    assert "body_shape" in clip.meta
+    assert np.all((fit.bone >= 0.879) & (fit.bone <= 1.121))
+    assert np.all((fit.girth >= 0.719) & (fit.girth <= 1.321))
