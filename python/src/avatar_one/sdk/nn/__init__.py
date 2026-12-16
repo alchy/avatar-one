@@ -6,6 +6,10 @@ from avatar_one.sdk.nn.head_helper import (
 from avatar_one.sdk.nn.infer import find_default_checkpoint, infer_on_arrays, load_body_shape, predict_clip
 from avatar_one.sdk.nn.kin import Kin, rot6d_to_R, rotvec_to_R
 from avatar_one.sdk.nn.losses import gauss_nll, huber, pose_kp, synth_loss, teacher_loss
+from avatar_one.sdk.nn.masks import (
+    ForegroundMasks, compute_mask_iou, extract_foreground_masks, extract_mask_spline,
+    find_mask_cache, find_u2net_onnx, segment_person_onnx, segment_person_opencv,
+)
 from avatar_one.sdk.nn.mesh import (
     BodyShapeFit, Mesh, SECTIONS, dqs, fit_body_shape_to_silhouette, prepare_silhouette, rim_weight,
     silhouette_frame_loss,
