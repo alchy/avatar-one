@@ -195,14 +195,14 @@ def bake_body_texture(
 
         ui = np.round(u_tex).astype(np.int32)
         vi = np.round(v_tex).astype(np.int32)
-        in_bounds = (ui >= 1) & (ui < W_im - 1) & (vi >= 1) & (vi < H_im - 1) & (z_tex > 0.25) & (facing > 0.22)
+        in_bounds = (ui >= 2) & (ui < W_im - 2) & (vi >= 2) & (vi < H_im - 2) & (z_tex > 0.25) & (facing > 0.34)
 
         idx_ok = np.where(in_bounds)[0]
         if len(idx_ok) == 0:
             continue
         ui_ok, vi_ok = ui[idx_ok], vi[idx_ok]
-        # Z-buffer viditelnost + ochrana masky popředí
-        vis = (z_tex[idx_ok] <= zbuf[vi_ok, ui_ok] + 0.045) & (fg_dist[vi_ok, ui_ok] >= 2.0)
+        # Přísná Z-buffer viditelnost + ochrana >= 6 px od okraje masky popředí (žádné bílé šmouhy na stehnech!)
+        vis = (z_tex[idx_ok] <= zbuf[vi_ok, ui_ok] + 0.035) & (fg_dist[vi_ok, ui_ok] >= 6.0)
         idx_vis = idx_ok[vis]
         if len(idx_vis) == 0:
             continue
@@ -220,9 +220,17 @@ def bake_body_texture(
         c11 = bgr[y0 + 1, x0 + 1].astype(np.float32)
         col = (c00 * (1.0 - fx_b) + c10 * fx_b) * (1.0 - fy_b) + (c01 * (1.0 - fx_b) + c11 * fx_b) * fy_b
 
-        # Váha = ostrost pohledu (facing^3) * jistota uvnitř siluety
-        edge_w = np.clip(fg_dist[vi[idx_vis], ui[idx_vis]] / 10.0, 0.2, 1.0)
-        w = (facing[idx_vis] ** 3) * edge_w
+        # Potlačení bílého pozadí (pokud by se přes z-buffer/siluetu dostal téměř čistě bílý pixel pozadí)
+        is_bg_white = (col[:, 0] > 235.0) & (col[:, 1] > 235.0) & (col[:, 2] > 235.0)
+        keep = ~is_bg_white
+        if not keep.any():
+            continue
+        idx_vis = idx_vis[keep]
+        col = col[keep]
+
+        # Váha = ostrost pohledu (facing^4) * jistota uvnitř siluety
+        edge_w = np.clip((fg_dist[vi[idx_vis], ui[idx_vis]] - 4.0) / 14.0, 0.15, 1.0)
+        w = (facing[idx_vis] ** 4) * edge_w
         acc_col[idx_vis] += col.astype(np.float64) * w[:, None]
         acc_w[idx_vis] += w
 
