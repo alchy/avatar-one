@@ -269,8 +269,8 @@ def render_textured_dqs_sequence(
     out_dir: pathlib.Path | str,
     bone: np.ndarray | None = None,
     girth: np.ndarray | None = None,
-    width: int = 440,
-    height: int = 620,
+    width: int = 620,
+    height: int = 580,
     cam_yaw_deg: float = 0.0,
     M_view: np.ndarray | None = None,
     label: str = "",
@@ -310,39 +310,62 @@ def render_textured_dqs_sequence(
     V_v[:, :, 2] -= center_xz[1]
     V_v[:, :, 1] -= min_y
 
-    # Studiová kamera (3.7 m před postavou, výška 0.88 m — celá hlava i chodidla v záběru s rezervou)
-    cam_dist = 3.7
-    cam_y = 0.88
-    f = float(height) * 1.40
+    # Studiová kamera s automatickou rezervou pro šířku chůze (celá hlava, chodidla i celý krok v záběru)
+    f = float(height) * 1.38
     cx, cy = width * 0.5, height * 0.52
+    max_abs_x = float(np.nanmax(np.abs(V_v[:, :, 0]))) if V_v.size else 0.5
+    max_z = float(np.nanmax(V_v[:, :, 2])) if V_v.size else 0.0
+    cam_dist = max(3.75, max_z + max_abs_x * f / max(width * 0.43, 1.0))
+    cam_y = 0.88
 
-    light = np.array([-0.22, 0.42, 0.88], dtype=np.float32)
-    light /= np.linalg.norm(light)
+    # 3-bodové studiové osvětlení (klíčové + měkké výplňové + jemný konturový rim)
+    key_light = np.array([-0.24, 0.44, 0.86], dtype=np.float32)
+    key_light /= np.linalg.norm(key_light)
+    fill_light = np.array([0.62, 0.22, 0.75], dtype=np.float32)
+    fill_light /= np.linalg.norm(fill_light)
 
     out_p = pathlib.Path(out_dir)
     out_p.mkdir(parents=True, exist_ok=True)
     for old in out_p.glob("t_*.jpg"):
         old.unlink(missing_ok=True)
 
-    # Předpřipravené studiové pozadí s perspektivní podlahovou mřížkou Y = 0
-    bg_studio = np.full((height, width, 3), (22, 26, 34), dtype=np.uint8)
+    # Předpřipravené studiové pozadí s jemným vertikálním přechodem + perspektivní podlahová mřížka Y = 0
+    y_grad = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None, None]
+    top_col = np.array([28, 33, 44], dtype=np.float32)
+    bot_col = np.array([15, 18, 24], dtype=np.float32)
+    bg_studio = np.broadcast_to(top_col * (1.0 - y_grad) + bot_col * y_grad, (height, width, 3)).astype(np.uint8).copy()
+    grid_x = max(2.4, float(np.ceil(max_abs_x + 0.8)))
     for gz in np.linspace(-2.0, 2.0, 11):
-        p1, p2 = np.array([-2.2, 0.0, gz]), np.array([2.2, 0.0, gz])
+        p1, p2 = np.array([-grid_x, 0.0, gz]), np.array([grid_x, 0.0, gz])
         z1, z2 = cam_dist - p1[2], cam_dist - p2[2]
         if z1 > 0.3 and z2 > 0.3:
             cv2.line(bg_studio, (int(cx + f * p1[0] / z1), int(cy - f * (p1[1] - cam_y) / z1)),
-                     (int(cx + f * p2[0] / z2), int(cy - f * (p2[1] - cam_y) / z2)), (42, 50, 64), 1, cv2.LINE_AA)
-    for gx in np.linspace(-2.2, 2.2, 13):
+                     (int(cx + f * p2[0] / z2), int(cy - f * (p2[1] - cam_y) / z2)), (44, 52, 68), 1, cv2.LINE_AA)
+    for gx in np.linspace(-grid_x, grid_x, 15):
         p1, p2 = np.array([gx, 0.0, -2.0]), np.array([gx, 0.0, 2.0])
         z1, z2 = cam_dist - p1[2], cam_dist - p2[2]
         if z1 > 0.3 and z2 > 0.3:
             cv2.line(bg_studio, (int(cx + f * p1[0] / z1), int(cy - f * (p1[1] - cam_y) / z1)),
-                     (int(cx + f * p2[0] / z2), int(cy - f * (p2[1] - cam_y) / z2)), (42, 50, 64), 1, cv2.LINE_AA)
+                     (int(cx + f * p2[0] / z2), int(cy - f * (p2[1] - cam_y) / z2)), (44, 52, 68), 1, cv2.LINE_AA)
 
     paths: list[str] = []
     for t in range(T):
         Vt = V_v[t]
         studio = bg_studio.copy()
+
+        # Měkký kontaktní stín na podlaze Y = 0 přímo pod těžištěm / chodidly avatara
+        sx_w = float(np.mean(Vt[:, 0]))
+        sz_w = float(np.mean(Vt[:, 2]))
+        z_sh = max(cam_dist - sz_w, 0.4)
+        su = int(cx + f * sx_w / z_sh)
+        sv = int(cy - f * (0.0 - cam_y) / z_sh)
+        rx = max(14, int(0.28 * f / z_sh))
+        ry = max(5, int(0.075 * f / z_sh))
+        if 0 <= su < width and 0 <= sv < height:
+            sh_layer = studio.copy()
+            cv2.ellipse(sh_layer, (su, sv), (rx, ry), 0, 0, 360, (6, 8, 12), -1, cv2.LINE_AA)
+            cv2.ellipse(sh_layer, (su, sv), (int(rx * 0.62), int(ry * 0.62)), 0, 0, 360, (3, 4, 7), -1, cv2.LINE_AA)
+            cv2.addWeighted(sh_layer, 0.58, studio, 0.42, 0.0, studio)
 
         # Projekce vrcholů
         zc = np.maximum(cam_dist - Vt[:, 2], 0.25)
@@ -355,13 +378,16 @@ def render_textured_dqs_sequence(
         n = np.cross(v1 - v0, v2 - v0)
         n_u = n / np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-8)
 
-        # Hladké vrcholové normály pro Gouraud stínování (nulové fazetky!)
+        # Hladké vrcholové normály pro 3-bodové Gouraud stínování (nulové fazetky!)
         v_norm = np.zeros_like(Vt, dtype=np.float32)
         np.add.at(v_norm, T_v[:, 0], n_u)
         np.add.at(v_norm, T_v[:, 1], n_u)
         np.add.at(v_norm, T_v[:, 2], n_u)
         v_norm /= np.maximum(np.linalg.norm(v_norm, axis=-1, keepdims=True), 1e-8)
-        v_shade = (0.52 + 0.52 * np.clip(v_norm @ light, 0.0, 1.0)).astype(np.float32)
+        diff_key = np.clip(v_norm @ key_light, 0.0, 1.0)
+        diff_fill = np.clip(v_norm @ fill_light, 0.0, 1.0)
+        rim = np.power(np.clip(1.0 - np.abs(v_norm[:, 2]), 0.0, 1.0), 2.6)
+        v_shade = (0.38 + 0.54 * diff_key + 0.16 * diff_fill + 0.12 * rim).astype(np.float32)
 
         z_tri = (zc[T_v[:, 0]] + zc[T_v[:, 1]] + zc[T_v[:, 2]]) / 3.0
         front = (n_u[:, 2] > 0.0) & (z_tri > 0.3)
