@@ -215,3 +215,11 @@ def test_cli_import_video_and_fit_motion_in_place(tmp_path: pathlib.Path):
     with np.load(out_npz, allow_pickle=True) as d:
         assert "q_fit" in d and "root_pos_fit" in d
         assert str(d["solver"]) == "spacetime/1"
+
+    # 3. export-video (MP4) na izolovaném demo klipu
+    mp4_out = tmp_path / "demo_3d.mp4"
+    p_ev = _run_cli(["export-video", "--mode", "studio", "--out", str(mp4_out)])
+    assert p_ev.returncode == 0, p_ev.stderr
+    assert mp4_out.is_file() and mp4_out.stat().st_size > 1000
+    evs_ev = _parse_ndjson_lines(p_ev.stdout)
+    assert any(e.get("stage") == "video.done" and e.get("status") == "ok" for e in evs_ev)

@@ -1073,6 +1073,119 @@ def _cmd_bake_body(args) -> int:
     return 0
 
 
+def _cmd_export_video(args) -> int:
+    import cv2
+    import numpy as np
+    import shutil
+    from avatar_one.sdk.fit.texture.body_bake import render_textured_dqs_sequence
+    from avatar_one.sdk.runtime.preview import _find_base_rig, export_clip_preview
+
+    tpl = _default_template()
+    ed_dir = REPO / "data" / "derived" / "editor"
+    npz_path = pathlib.Path(args.arrays) if args.arrays else None
+    mode = str(getattr(args, "mode", "studio") or "studio")
+    yaw = float(getattr(args, "yaw", 0.0) or 0.0)
+    av = str(getattr(args, "avatar", "") or "")
+
+    # Výběr textury avatara (pokud je zadána)
+    tex_path = ed_dir / "body_texture_uv.png"
+    if av:
+        av_p = pathlib.Path(av)
+        if not av_p.is_file():
+            cand = ed_dir / "avatars" / (av if av.endswith(".png") else f"{av}.png")
+            if cand.is_file():
+                av_p = cand
+        if av_p.is_file():
+            tex_path = av_p
+
+    emit_event("video.init", "running", 0.1, f"exportuji MP4 ({mode}, avatar={tex_path.stem}, yaw={yaw:.0f}°)")
+
+    # Pokud je zadán arrays nebo yaw != 0, vyrenderujeme čerstvou sekvenci
+    clip = _load_clip_from_arrays_npz(npz_path) if (npz_path and npz_path.is_file()) else _make_demo_clip(tpl, n_frames=24)
+    rig_p = _find_base_rig()
+    tmp_dir = ed_dir / "_export_tmp"
+    if tmp_dir.exists():
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    tex_bgr = cv2.imread(str(tex_path), cv2.IMREAD_COLOR) if tex_path.is_file() else None
+    if tex_bgr is None:
+        tex_bgr = np.full((256, 256, 3), (125, 160, 205), dtype=np.uint8)
+
+    studio_paths: list[str] = []
+    if rig_p is not None:
+        from scipy.spatial.transform import Rotation as _Rot
+        M_view = np.diag([-1.0, 1.0, -1.0])
+        if npz_path and npz_path.is_file():
+            with np.load(npz_path, allow_pickle=True) as d:
+                if {"head_rot_world", "head_rot_cam"} <= set(d.files):
+                    R_hw = _Rot.from_rotvec(np.asarray(d["head_rot_world"], float)[0]).as_matrix()
+                    R_hc = _Rot.from_rotvec(np.asarray(d["head_rot_cam"], float)[0]).as_matrix()
+                    M_view = np.diag([1.0, -1.0, -1.0]) @ (R_hc @ R_hw.T)
+        studio_paths = render_textured_dqs_sequence(
+            rig_p, tex_bgr, clip, out_dir=tmp_dir / "studio",
+            cam_yaw_deg=yaw, M_view=M_view,
+            label=f"{npz_path.stem if npz_path else 'demo'} | {tex_path.stem}",
+        )
+
+    overlay_paths: list[str] = []
+    if mode == "split" and npz_path and npz_path.is_file():
+        prev_tmp = tmp_dir / "prev.json"
+        pl = export_clip_preview(tpl, clip, prev_tmp, label=npz_path.stem, arrays_npz=npz_path)
+        overlay_paths = [f.get("overlay_image", "") for f in pl.get("frames", [])]
+
+    if not studio_paths:
+        emit_event("video.error", "error", 1.0, "nelze vyrenderovat 3D UV snímky (chybí base_rig.npz)")
+        return 1
+
+    # Sestavení výstupního MP4
+    first_st = cv2.imread(studio_paths[0])
+    H_s, W_s = first_st.shape[:2]
+    use_split = mode == "split" and len(overlay_paths) == len(studio_paths) and bool(overlay_paths[0]) and pathlib.Path(overlay_paths[0]).is_file()
+    out_W = W_s * 2 if use_split else W_s
+    out_H = H_s
+
+    stem = (npz_path.parent.parent.name + "_" + npz_path.stem) if (npz_path and npz_path.parent.name == "segments") else (npz_path.stem if npz_path else "demo")
+    out_p = pathlib.Path(args.out) if args.out else (ed_dir / "exports" / f"{stem}_{tex_path.stem}_{mode}.mp4")
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    fps = float(clip.fps) if clip.fps > 1.0 else 30.0
+    vw = cv2.VideoWriter(str(out_p), cv2.VideoWriter_fourcc(*"mp4v"), fps, (out_W, out_H))
+    written = 0
+    for i, sp in enumerate(studio_paths):
+        im_s = cv2.imread(sp)
+        if im_s is None:
+            continue
+        if im_s.shape[:2] != (H_s, W_s):
+            im_s = cv2.resize(im_s, (W_s, H_s), interpolation=cv2.INTER_AREA)
+        if use_split:
+            im_o = cv2.imread(overlay_paths[i])
+            if im_o is not None:
+                # Letterbox originálního videa do levé poloviny (W_s x H_s)
+                ho, wo = im_o.shape[:2]
+                sc = min(W_s / max(wo, 1), H_s / max(ho, 1))
+                nw, nh = max(1, int(round(wo * sc))), max(1, int(round(ho * sc)))
+                left = np.full((H_s, W_s, 3), (26, 20, 16), dtype=np.uint8)
+                ox, oy = (W_s - nw) // 2, (H_s - nh) // 2
+                left[oy:oy + nh, ox:ox + nw] = cv2.resize(im_o, (nw, nh), interpolation=cv2.INTER_AREA)
+                frame = np.hstack([left, im_s])
+            else:
+                frame = np.hstack([im_s, im_s])
+        else:
+            frame = im_s
+        vw.write(frame)
+        written += 1
+    vw.release()
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    size_kb = round(out_p.stat().st_size / 1024.0, 1) if out_p.is_file() else 0.0
+    emit_event("video.done", "ok", 1.0,
+               f"uloženo MP4 ({written} snímků, {out_W}x{out_H}, {size_kb:.0f} KB) -> {out_p.name}",
+               {"video_file": str(out_p.resolve()), "frames": written, "fps": fps,
+                "width": out_W, "height": out_H, "size_kb": size_kb, "mode": mode})
+    return 0
+
+
 def _cmd_demo_tour(args) -> int:
     from avatar_one.sdk.workflow.editor_api import EditorController
 
@@ -1160,6 +1273,13 @@ def main() -> None:
     p_bb.add_argument("--views", type=int, default=14)
     p_bb.add_argument("--out", type=str, default="")
 
+    p_ev = sub.add_parser("export-video", help="Vyrenderuje a uloží MP4 video 3D UV avatara (studio nebo 1:1 split s předlohou)")
+    p_ev.add_argument("--arrays", type=str, default="", help="Cesta k .arrays.npz")
+    p_ev.add_argument("--avatar", type=str, default="", help="Název (avatar_100/101/102) nebo cesta k UV textuře")
+    p_ev.add_argument("--mode", type=str, default="studio", choices=["studio", "split"], help="studio | split (vlevo video, vpravo 3D UV avatar)")
+    p_ev.add_argument("--yaw", type=float, default=0.0, help="Rotace kamery kolem avatara ve stupních")
+    p_ev.add_argument("--out", type=str, default="", help="Výstupní .mp4 soubor")
+
     p_dt = sub.add_parser("demo-tour", help="Živá automatická demonstrace běžícího avatar-one-gui přes Control API")
     p_dt.add_argument("--pause", type=float, default=1.8, help="Pauza mezi kroky demonstrace (s)")
 
@@ -1180,6 +1300,7 @@ def main() -> None:
         "runtime-demo": _cmd_runtime_demo,
         "import-video": _cmd_import_video,
         "bake-body": _cmd_bake_body,
+        "export-video": _cmd_export_video,
         "demo-tour": _cmd_demo_tour,
     }
     if args.cmd in dispatch:
