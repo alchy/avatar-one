@@ -1,0 +1,46 @@
+// @component avatar-one-ui-core
+// @purpose   Binary ITHM v1 animated 3D UV mesh loader (preview_mesh.bin + preview_mesh.json) for real-time OpenGL viewport.
+// @depends   io, core
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace avatar_one::ui {
+
+class MeshClip {
+public:
+    bool load(const std::string& bin_path, const std::string& json_path = {});
+    void clear();
+
+    bool empty() const { return n_frames_ == 0 || n_verts_ == 0 || n_tris_ == 0; }
+    uint32_t frameCount() const { return n_frames_; }
+    uint32_t vertexCount() const { return n_verts_; }
+    uint32_t triangleCount() const { return n_tris_; }
+
+    const std::vector<uint32_t>& triangles() const { return triangles_; }
+    const std::vector<float>& uvPerCorner() const { return uv_per_corner_; }
+    const std::string& texturePath() const { return texture_path_; }
+    float fps() const { return fps_; }
+
+    // Pointer to Nv * 3 floats for frame `frame_idx` (clamped).
+    const float* framePositions(int frame_idx) const;
+
+    // Copy frame `frame_idx` positions into `out_xyz`, optionally recentered horizontally on frame mean (treadmill mode).
+    void copyFramePositions(int frame_idx, bool treadmill_center, std::vector<float>& out_xyz) const;
+
+private:
+    uint32_t n_frames_ = 0;
+    uint32_t n_verts_ = 0;
+    uint32_t n_tris_ = 0;
+    float fps_ = 30.0f;
+    std::string texture_path_;
+
+    std::vector<uint32_t> triangles_;      // Nt * 3
+    std::vector<float> uv_per_corner_;     // Nt * 3 * 2 (u, v with BottomLeft origin)
+    std::vector<float> positions_;         // T * Nv * 3
+    std::vector<float> frame_center_xz_;   // T * 2 (mean x, z per frame for smooth treadmill centering)
+};
+
+}  // namespace avatar_one::ui

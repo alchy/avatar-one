@@ -7,6 +7,7 @@
 #include "avatar_one/editor_controls.h"
 #include "avatar_one/editor_ctl.h"
 #include "avatar_one/job_event.h"
+#include "avatar_one/mesh_clip.h"
 #include "avatar_one/preview_data.h"
 #include "avatar_one/workflow_runner.h"
 
@@ -372,4 +373,57 @@ TEST_CASE("Milestone 3.5: EditorCtl NDJSON file-tail commands, ViewMode parsing,
 
     std::filesystem::remove(ctl_path, ec);
     std::filesystem::remove(st_path, ec);
+}
+
+TEST_CASE("MeshClip loads ITHM v1 binary mesh + preview_mesh.json and supports treadmill centering") {
+    const auto tmp_dir = std::filesystem::temp_directory_path();
+    const auto bin_path = tmp_dir / "avatar_one_test_mesh.bin";
+    const auto json_path = tmp_dir / "avatar_one_test_mesh.json";
+
+    // Write minimal 2-frame, 3-vertex, 1-triangle ITHM v1 file
+    {
+        std::ofstream ofs(bin_path, std::ios::binary);
+        REQUIRE(ofs.good());
+        const char magic[4] = {'I', 'T', 'H', 'M'};
+        const uint32_t hdr[4] = {1u, 2u, 3u, 1u};  // ver=1, T=2, Nv=3, Nt=1
+        const uint32_t F[3] = {0u, 1u, 2u};
+        const float UV[6] = {0.0f, 0.0f, 1.0f, 0.0f, 0.5f, 1.0f};
+        const float V[18] = {
+            // frame 0: centered around x=0
+            -0.5f, 0.0f, 0.0f,   0.5f, 0.0f, 0.0f,   0.0f, 1.0f, 0.0f,
+            // frame 1: shifted +2.0m in x
+             1.5f, 0.0f, 0.0f,   2.5f, 0.0f, 0.0f,   2.0f, 1.0f, 0.0f,
+        };
+        ofs.write(magic, 4);
+        ofs.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        ofs.write(reinterpret_cast<const char*>(F), sizeof(F));
+        ofs.write(reinterpret_cast<const char*>(UV), sizeof(UV));
+        ofs.write(reinterpret_cast<const char*>(V), sizeof(V));
+    }
+    {
+        std::ofstream jfs(json_path);
+        jfs << R"({"format":"ithaca-mesh/1","fps":24.0,"texture_path":"data/derived/editor/body_texture_uv.png"})";
+    }
+
+    MeshClip mc;
+    REQUIRE(mc.load(bin_path.string(), json_path.string()));
+    CHECK(mc.frameCount() == 2);
+    CHECK(mc.vertexCount() == 3);
+    CHECK(mc.triangleCount() == 1);
+    CHECK(mc.fps() == doctest::Approx(24.0f));
+    CHECK(mc.texturePath() == "data/derived/editor/body_texture_uv.png");
+    REQUIRE(mc.uvPerCorner().size() == 6);
+    CHECK(mc.uvPerCorner()[5] == doctest::Approx(1.0f));
+
+    std::vector<float> buf;
+    mc.copyFramePositions(1, false, buf);
+    REQUIRE(buf.size() == 9);
+    CHECK(buf[6] == doctest::Approx(2.0f));
+
+    mc.copyFramePositions(1, true, buf);
+    CHECK(buf[6] == doctest::Approx(0.0f));  // recentered horizontally on treadmill!
+
+    std::error_code ec;
+    std::filesystem::remove(bin_path, ec);
+    std::filesystem::remove(json_path, ec);
 }

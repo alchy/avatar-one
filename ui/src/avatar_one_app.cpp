@@ -60,11 +60,25 @@ AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig co
     head_summary_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/head_fit_summary.json");
     head_texture_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/head_texture.png");
     head_render_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/head_render.png");
+    preview_mesh_bin_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/preview_mesh.bin");
+    preview_mesh_json_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/preview_mesh.json");
+
+    viewport_3d_ = std::make_unique<ithaca::view3d::Viewport>(services_);
+    viewport_3d_->setBackground({0.10f, 0.12f, 0.16f, 1.0f});
+    camera_3d_.target = {0.0f, 0.90f, 0.0f};
+    camera_3d_.distance = 2.85f;
+    camera_3d_.fov_y_deg = 36.0f;
+    camera_3d_.yaw = 0.0f;
+    camera_3d_.pitch = 0.0f;
+
     reloadOutputsFromDisk();
+    reloadMesh3DFromDisk();
     // Default UX: start with 1:1 camera alignment when Video Compare is active
     controls_.cam_yaw_deg = 0.0f;
     controls_.cam_pitch_deg = 0.0f;
     controls_.treadmill_mode = false;
+    last_slider_cam_yaw_ = controls_.cam_yaw_deg;
+    last_slider_cam_pitch_ = controls_.cam_pitch_deg;
     writeControlState();
 }
 
@@ -92,6 +106,131 @@ void AvatarOneApp::releaseImages() {
         services_.images().release(head_render_id_);
         head_render_id_ = {};
         loaded_head_render_path_.clear();
+    }
+    if (body_uv_tex_id_.valid()) {
+        services_.images().release(body_uv_tex_id_);
+        body_uv_tex_id_ = {};
+    }
+}
+
+void AvatarOneApp::reloadMesh3DFromDisk() {
+    if (!viewport_3d_) return;
+    std::error_code ec;
+    if (!std::filesystem::exists(preview_mesh_bin_path_, ec)) return;
+    const auto mt = std::filesystem::last_write_time(preview_mesh_bin_path_, ec);
+    if (!ec) {
+        mesh_bin_mtime_ = mt;
+        has_mesh_bin_mtime_ = true;
+    }
+
+    MeshClip loaded;
+    if (!loaded.load(preview_mesh_bin_path_, preview_mesh_json_path_)) return;
+    mesh_clip_ = std::move(loaded);
+
+    if (body_mesh_layer_ != 0) {
+        viewport_3d_->removeMesh(body_mesh_layer_);
+        body_mesh_layer_ = 0;
+    }
+    if (body_uv_tex_id_.valid()) {
+        services_.images().release(body_uv_tex_id_);
+        body_uv_tex_id_ = {};
+    }
+
+    std::string tex_path = mesh_clip_.texturePath();
+    if (tex_path.empty()) {
+        tex_path = resolveOutPath(config_.repo_root, "data/derived/editor/body_texture_uv.png");
+    } else if (!std::filesystem::path(tex_path).is_absolute()) {
+        tex_path = resolveOutPath(config_.repo_root, tex_path);
+    }
+    if (std::filesystem::exists(tex_path, ec)) {
+        auto res = services_.images().load(tex_path);
+        if (res.ok()) {
+            body_uv_tex_id_ = res.value();
+        }
+    }
+
+    mesh_clip_.copyFramePositions(playback_.frame_index, controls_.treadmill_mode, mesh_frame_buf_);
+    ithaca::view3d::MeshView mv;
+    mv.positions = mesh_frame_buf_.data();
+    mv.vertex_count = mesh_clip_.vertexCount();
+    mv.triangles = mesh_clip_.triangles().data();
+    mv.triangle_count = mesh_clip_.triangleCount();
+    mv.uv_per_corner = mesh_clip_.uvPerCorner().data();
+    mv.uv_origin = ithaca::render::UvOrigin::BottomLeft;
+
+    ithaca::view3d::MeshStyle st;
+    st.shading = body_uv_tex_id_.valid() ? ithaca::view3d::Shading::TexturedLit : ithaca::view3d::Shading::Lit;
+    st.color = body_uv_tex_id_.valid() ? ithaca::view::Rgba{1.0f, 1.0f, 1.0f, 1.0f} : ithaca::view::Rgba{0.78f, 0.72f, 0.66f, 1.0f};
+    st.texture = body_uv_tex_id_;
+    st.specular = 0.06f;
+    st.shininess = 28.0f;
+
+    auto added = viewport_3d_->addMesh(mv, st);
+    if (added.ok()) {
+        body_mesh_layer_ = added.value();
+        last_uploaded_mesh_frame_ = playback_.frame_index;
+        last_uploaded_mesh_treadmill_ = controls_.treadmill_mode;
+    }
+}
+
+void AvatarOneApp::drawViewport3D(Ui& ui, Box box) {
+    if (!viewport_3d_ || body_mesh_layer_ == 0 || mesh_clip_.empty()) return;
+
+    // Sync sliders -> camera if sliders were moved
+    if (std::abs(controls_.cam_yaw_deg - last_slider_cam_yaw_) > 1e-3f ||
+        std::abs(controls_.cam_pitch_deg - last_slider_cam_pitch_) > 1e-3f) {
+        camera_3d_.yaw = controls_.cam_yaw_deg * 3.14159265f / 180.0f;
+        camera_3d_.pitch = -controls_.cam_pitch_deg * 3.14159265f / 180.0f;
+        last_slider_cam_yaw_ = controls_.cam_yaw_deg;
+        last_slider_cam_pitch_ = controls_.cam_pitch_deg;
+    }
+
+    const int fidx = std::clamp(playback_.frame_index, 0, static_cast<int>(mesh_clip_.frameCount()) - 1);
+    if (fidx != last_uploaded_mesh_frame_ || controls_.treadmill_mode != last_uploaded_mesh_treadmill_) {
+        mesh_clip_.copyFramePositions(fidx, controls_.treadmill_mode, mesh_frame_buf_);
+        (void)viewport_3d_->updatePositions(body_mesh_layer_, mesh_frame_buf_.data(), mesh_clip_.vertexCount());
+        last_uploaded_mesh_frame_ = fidx;
+        last_uploaded_mesh_treadmill_ = controls_.treadmill_mode;
+    }
+
+    // Build 3D studio floor grid (scrolls smoothly in Treadmill mode)
+    constexpr int kHalf = 4;
+    constexpr float kStep = 0.45f;
+    const float ext = static_cast<float>(kHalf) * kStep;
+    const float ox = controls_.treadmill_mode ? std::fmod(playback_.treadmill_x, kStep) : 0.0f;
+    const float oz = controls_.treadmill_mode ? std::fmod(playback_.treadmill_z, kStep) : 0.0f;
+    std::vector<ithaca::view3d::Vec3> pts;
+    std::vector<ithaca::view3d::Polyline3> lines;
+    pts.reserve(static_cast<size_t>((2 * kHalf + 1) * 4));
+    lines.reserve(static_cast<size_t>((2 * kHalf + 1) * 2));
+    uint32_t lid = 1;
+    for (int i = -kHalf; i <= kHalf; ++i) {
+        const float ux = static_cast<float>(i) * kStep - ox;
+        if (ux >= -ext && ux <= ext) {
+            const size_t base = pts.size();
+            pts.push_back({ux, 0.0f, -ext});
+            pts.push_back({ux, 0.0f, ext});
+            lines.push_back({lid++, nullptr, 2, {0.26f, 0.34f, 0.44f, 0.55f}, 1.0f, false, false});
+            (void)base;
+        }
+        const float uz = static_cast<float>(i) * kStep - oz;
+        if (uz >= -ext && uz <= ext) {
+            pts.push_back({-ext, 0.0f, uz});
+            pts.push_back({ext, 0.0f, uz});
+            lines.push_back({lid++, nullptr, 2, {0.26f, 0.34f, 0.44f, 0.55f}, 1.0f, false, false});
+        }
+    }
+    for (size_t i = 0; i < lines.size(); ++i) {
+        lines[i].points = pts.data() + i * 2;
+    }
+    viewport_3d_->setPolylines(lines.data(), lines.size());
+
+    const auto ev = viewport_3d_->draw(ui, "avatar_gl_vp", box, camera_3d_);
+    if (ev.camera_changed) {
+        controls_.cam_yaw_deg = std::clamp(camera_3d_.yaw * 180.0f / 3.14159265f, -180.0f, 180.0f);
+        controls_.cam_pitch_deg = std::clamp(-camera_3d_.pitch * 180.0f / 3.14159265f, -45.0f, 45.0f);
+        last_slider_cam_yaw_ = controls_.cam_yaw_deg;
+        last_slider_cam_pitch_ = controls_.cam_pitch_deg;
     }
 }
 
@@ -254,6 +393,12 @@ void AvatarOneApp::checkDiskAutoReload() {
         loaded_head_render_path_.clear();
         reloadOutputsFromDisk();
     }
+    if (std::filesystem::exists(preview_mesh_bin_path_, ec)) {
+        const auto mt = std::filesystem::last_write_time(preview_mesh_bin_path_, ec);
+        if (!ec && (!has_mesh_bin_mtime_ || mt != mesh_bin_mtime_)) {
+            reloadMesh3DFromDisk();
+        }
+    }
 }
 
 void AvatarOneApp::applyTabViewDefaults(int tab) {
@@ -299,8 +444,12 @@ void AvatarOneApp::onJobFinished() {
                active_action_tag_ == "bake-body" ||
                active_action_tag_ == "run-behavior" ||
                active_action_tag_ == "infer-nn" ||
-               active_action_tag_ == "fit-head") {
+               active_action_tag_ == "fit-head" ||
+               active_action_tag_ == "render-head") {
+        loaded_head_tex_path_.clear();
+        loaded_head_render_path_.clear();
         reloadOutputsFromDisk();
+        reloadMesh3DFromDisk();
     }
     active_action_tag_.clear();
 }
@@ -459,6 +608,7 @@ void AvatarOneApp::onFrameBegin(const FrameInfo& frame) {
 
 void AvatarOneApp::onShutdown() {
     runner_.cancel();
+    viewport_3d_.reset();
     releaseImages();
 }
 
@@ -677,8 +827,9 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
             startAction("bake-body", args);
         }
     } else if (selected_tab_ == 2) {
-        ui.place({box.x, box.y, 200.f, 30.f});
-        if (ui.button("btn_fit_head", "Fit Head + 4K Texture").clicked) {
+        const float b3 = std::min(170.f, (box.w - 12.f) / 3.f);
+        ui.place({box.x, box.y, b3, 30.f});
+        if (ui.button("btn_fit_head", "Fit Head + 4K UV").clicked) {
             std::vector<std::string> args = {
                 "fit-head",
                 "--out-dir", resolveOutPath(config_.repo_root, "data/derived/editor"),
@@ -696,7 +847,26 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
             }
             startAction("fit-head", args);
         }
-        ui.place({box.x + 208.f, box.y, 165.f, 30.f});
+        ui.place({box.x + (b3 + 6.f), box.y, b3, 30.f});
+        if (ui.button("btn_apply_mimic", "Apply Mimic -> 3D").clicked) {
+            char j_s[16], sm_s[16], br_s[16], bl_s[16], gy_s[16], gp_s[16];
+            std::snprintf(j_s, sizeof(j_s), "%.3f", controls_.jaw_open);
+            std::snprintf(sm_s, sizeof(sm_s), "%.3f", controls_.smile);
+            std::snprintf(br_s, sizeof(br_s), "%.3f", controls_.brow_raise);
+            std::snprintf(bl_s, sizeof(bl_s), "%.3f", controls_.blink);
+            std::snprintf(gy_s, sizeof(gy_s), "%.3f", controls_.gaze_yaw);
+            std::snprintf(gp_s, sizeof(gp_s), "%.3f", controls_.gaze_pitch);
+            startAction("render-head", {
+                "render-head",
+                "--jaw-open", j_s,
+                "--smile", sm_s,
+                "--brow-raise", br_s,
+                "--blink", bl_s,
+                "--gaze-yaw", gy_s,
+                "--gaze-pitch", gp_s,
+            });
+        }
+        ui.place({box.x + 2.f * (b3 + 6.f), box.y, b3, 30.f});
         const char* hv_lbl = head_view_mode_ == 0 ? "View: 3D Render" : (head_view_mode_ == 1 ? "View: 4K UV" : "View: 3D Points");
         if (ui.button("btn_head_view", hv_lbl).clicked) {
             head_view_mode_ = (head_view_mode_ + 1) % 3;
@@ -735,7 +905,8 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
             });
         }
     } else if (selected_tab_ == 4) {
-        ui.place({box.x, box.y, 195.f, 30.f});
+        const float b3 = std::min(170.f, (box.w - 12.f) / 3.f);
+        ui.place({box.x, box.y, b3, 30.f});
         if (ui.button("btn_run_beh", "Run studio_welcome").clicked) {
             std::vector<std::string> args = {
                 "run-behavior",
@@ -748,9 +919,18 @@ void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
             }
             startAction("run-behavior", args);
         }
-        ui.place({box.x + 203.f, box.y, 170.f, 30.f});
+        ui.place({box.x + (b3 + 6.f), box.y, b3, 30.f});
         if (ui.button("btn_rt_demo", "Run Runtime Demo").clicked) {
             startAction("runtime-demo", {"runtime-demo", "--frames", "60"});
+        }
+        ui.place({box.x + 2.f * (b3 + 6.f), box.y, b3, 30.f});
+        if (ui.button("btn_export_mp4", "Export MP4").clicked) {
+            std::vector<std::string> args = {"export-video", "--avatar", currentAvatarId()};
+            if (sel != nullptr && !sel->arrays_path.empty()) {
+                args.push_back("--arrays");
+                args.push_back(sel->arrays_path);
+            }
+            startAction("export-video", args);
         }
     }
 }
@@ -830,8 +1010,15 @@ void AvatarOneApp::draw(Ui& ui) {
     const Box hdr = layout.row(0);
     ui.place({hdr.x, hdr.y + 4.f, 165.f, 28.f});
     ui.brand("AVATAR ONE");
-    ui.place({hdr.x + 178.f, hdr.y + 7.f, hdr.w - 184.f, 22.f});
+    ui.place({hdr.x + 178.f, hdr.y + 7.f, std::max(120.f, hdr.w - 294.f), 22.f});
     ui.textFont(Font::Title, "Unified 3D Motion, NN, Body, Head & Behavior Editor", Ink::Text);
+    ui.place({hdr.x + hdr.w - 108.f, hdr.y + 4.f, 108.f, 26.f});
+    if (ui.button("btn_save_shot", "Save Shot").clicked) {
+        const auto shot_path = resolveOutPath(config_.repo_root, "out/editor_shot.png");
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(shot_path).parent_path(), ec);
+        services_.requestScreenshot(shot_path);
+    }
 
     // 5-Step Studio Workflow Tabs
     const Box tab_row = layout.row(1);
@@ -964,29 +1151,40 @@ void AvatarOneApp::draw(Ui& ui) {
         y += 17.f;
     }
 
-    // Right column: matrix playback bar + full 3D / photoreal preview
+    // Right column: matrix playback bar + interactive HW OpenGL 3D UV viewport (or 2D/Video Compare)
     syncOverlayImage();
     const float pb_h = 112.f;
     drawPlaybackBar(ui, {right_col.x, right_col.y + 2.f, right_col.w, pb_h});
-    PreviewRenderOptions ropts;
-    ropts.view_mode = view_mode_;
-    ropts.show_capsules = show_capsules_;
-    ropts.show_video_compare = show_video_compare_;
-    const ithaca::view::ImageId active_head_img =
-        (head_view_mode_ == 0 && head_render_id_.valid()) ? head_render_id_ : head_texture_id_;
-    ropts.show_head_texture = (selected_tab_ == 2 && head_view_mode_ != 2 && active_head_img.valid());
-    ropts.show_head_3d = (selected_tab_ == 2 && head_view_mode_ == 2 && head_summary_.loaded && !head_summary_.preview_points.empty());
-    ropts.overlay_image_id = overlay_image_id_;
-    ropts.textured_image_id = textured_image_id_;
-    ropts.head_texture_id = active_head_img;
-    drawAvatarPreview3D(
-        ui,
-        {right_col.x, right_col.y + pb_h + 4.f, right_col.w, right_col.h - pb_h - 6.f},
-        controls_,
-        preview_clip_.empty() ? nullptr : &preview_clip_,
-        &playback_,
-        head_summary_.loaded ? &head_summary_ : nullptr,
-        ropts);
+    const Box preview_box{right_col.x, right_col.y + pb_h + 4.f, right_col.w, right_col.h - pb_h - 6.f};
+    const bool use_hw_gl_3d =
+        (selected_tab_ != 2) &&
+        (view_mode_ == ViewMode::Textured) &&
+        (body_mesh_layer_ != 0) &&
+        !mesh_clip_.empty();
+
+    if (use_hw_gl_3d) {
+        drawViewport3D(ui, preview_box);
+    } else {
+        PreviewRenderOptions ropts;
+        ropts.view_mode = view_mode_;
+        ropts.show_capsules = show_capsules_;
+        ropts.show_video_compare = show_video_compare_;
+        const ithaca::view::ImageId active_head_img =
+            (head_view_mode_ == 0 && head_render_id_.valid()) ? head_render_id_ : head_texture_id_;
+        ropts.show_head_texture = (selected_tab_ == 2 && head_view_mode_ != 2 && active_head_img.valid());
+        ropts.show_head_3d = (selected_tab_ == 2 && head_view_mode_ == 2 && head_summary_.loaded && !head_summary_.preview_points.empty());
+        ropts.overlay_image_id = overlay_image_id_;
+        ropts.textured_image_id = textured_image_id_;
+        ropts.head_texture_id = active_head_img;
+        drawAvatarPreview3D(
+            ui,
+            preview_box,
+            controls_,
+            preview_clip_.empty() ? nullptr : &preview_clip_,
+            &playback_,
+            head_summary_.loaded ? &head_summary_ : nullptr,
+            ropts);
+    }
 
     // Status bar (includes real IoU / kp_err metrics when available)
     const Box sb = layout.row(3);
