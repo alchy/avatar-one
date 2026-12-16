@@ -5,13 +5,16 @@
 
 #include "avatar_one/editor_controls.h"
 #include "avatar_one/editor_ctl.h"
+#include "avatar_one/mesh_clip.h"
 #include "avatar_one/preview_data.h"
 #include "avatar_one/workflow_runner.h"
 
 #include <ithaca/gui/app.h>
 #include <ithaca/view/app.h>
+#include <ithaca/view3d/viewport.h>
 
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -32,9 +35,11 @@ private:
     void cycleAvatar(bool busy);
     void onJobFinished();
     void reloadOutputsFromDisk();
+    void reloadMesh3DFromDisk();
     void checkDiskAutoReload();
     void applyTabViewDefaults(int tab);
     void syncOverlayImage();
+    void drawViewport3D(ithaca::view::Ui& ui, ithaca::view::Box box);
     void releaseImages();
     void pollControlApi();
     void writeControlState();
@@ -63,6 +68,8 @@ private:
     bool has_preview_mtime_ = false;
     std::filesystem::file_time_type head_summary_mtime_{};
     bool has_head_summary_mtime_ = false;
+    std::filesystem::file_time_type mesh_bin_mtime_{};
+    bool has_mesh_bin_mtime_ = false;
     int ctl_commands_processed_ = 0;
     bool initial_scan_done_ = false;
     bool was_running_ = false;
@@ -73,6 +80,20 @@ private:
     std::string head_summary_path_ = "data/derived/editor/head_fit_summary.json";
     std::string head_texture_path_ = "data/derived/editor/head_texture.png";
     std::string head_render_path_ = "data/derived/editor/head_render.png";
+    std::string preview_mesh_bin_path_ = "data/derived/editor/preview_mesh.bin";
+    std::string preview_mesh_json_path_ = "data/derived/editor/preview_mesh.json";
+
+    // Hardware-accelerated interactive 3D UV avatar viewport (ithaca::view3d)
+    std::unique_ptr<ithaca::view3d::Viewport> viewport_3d_;
+    ithaca::view3d::OrbitCamera camera_3d_;
+    ithaca::view3d::LayerId body_mesh_layer_ = 0;
+    MeshClip mesh_clip_;
+    ithaca::view::ImageId body_uv_tex_id_{};
+    std::vector<float> mesh_frame_buf_;
+    int last_uploaded_mesh_frame_ = -1;
+    bool last_uploaded_mesh_treadmill_ = false;
+    float last_slider_cam_yaw_ = 0.0f;
+    float last_slider_cam_pitch_ = 0.0f;
 
     ViewMode view_mode_ = ViewMode::VideoCompare;
     bool show_capsules_ = true;

@@ -29,6 +29,7 @@ add_library(avatar_one_ui_core STATIC
     src/job_event.cpp
     src/editor_controls.cpp
     src/editor_ctl.cpp
+    src/mesh_clip.cpp
     src/preview_data.cpp
     src/workflow_runner.cpp)
 ithaca_target_defaults(avatar_one_ui_core)
@@ -47,6 +48,7 @@ ithaca_add_executable(avatar-one-gui
         avatar_one_ui_core
         ithaca::gui
         ithaca::view
+        ithaca::view3d
     OUTPUT_DIR "${CMAKE_BINARY_DIR}")
 
 if(AVATAR_ONE_UI_BUILD_TESTS)
