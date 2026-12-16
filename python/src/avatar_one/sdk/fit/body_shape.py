@@ -224,14 +224,18 @@ def fit_dqs_body_shape(
         err_b_list.append(err_0)
 
     # Optimalizované parametry v log-prostoru (1.0 = výchozí šablona)
+    # Anatomické meze: hlava/krk těsně (±8 %, aby vlasy nenafukovaly krk/čelist), tělo a končetiny (-22 % .. +20 %)
+    g_lo = torch.tensor([-0.22, -0.22, -0.22, -0.08, -0.08, -0.22, -0.22, -0.22, -0.22], dtype=torch.float32)
+    g_hi = torch.tensor([0.20, 0.20, 0.20, 0.08, 0.08, 0.18, 0.18, 0.20, 0.20], dtype=torch.float32)
+    g_reg_w = torch.tensor([1.0, 1.0, 1.0, 4.0, 4.0, 1.5, 1.5, 1.0, 1.0], dtype=torch.float32)
     log_girth = torch.zeros(len(BODY), dtype=torch.float32, requires_grad=True)
     log_bone = torch.zeros(len(BONES), dtype=torch.float32, requires_grad=True)
     opt = torch.optim.Adam([log_girth, log_bone], lr=lr)
 
     for _ in range(steps):
         opt.zero_grad()
-        girth = torch.exp(log_girth.clamp(-0.42, 0.30))[None].expand(K, -1)
-        bone = torch.exp(log_bone.clamp(-0.18, 0.18))[None].expand(K, -1)
+        girth = torch.exp(torch.clamp(log_girth, min=g_lo, max=g_hi))[None].expand(K, -1)
+        bone = torch.exp(log_bone.clamp(-0.14, 0.14))[None].expand(K, -1)
         V = mesh.vertices(rr_s, rp_s, q_s, H_s, bone=bone, girth=girth)
         N = mesh.normals(V)  # (K, N_v, 3)
 
@@ -256,14 +260,14 @@ def fit_dqs_body_shape(
             loss_out = (F.relu(sdf_val) ** 2).mean()
             loss = loss + loss_rim + 0.25 * loss_out
 
-        # Jemná regularizace k anatomickým proporcím
-        loss = loss / K + 12.0 * (log_girth ** 2).mean() + 35.0 * (log_bone ** 2).mean()
+        # Regularizace k anatomickým proporcím (silnější na krk/hlavu proti vlivu vlasů)
+        loss = loss / K + 25.0 * (g_reg_w * (log_girth ** 2)).mean() + 50.0 * (log_bone ** 2).mean()
         loss.backward()
         opt.step()
 
     with torch.no_grad():
-        girth_opt = torch.exp(log_girth.clamp(-0.42, 0.30))
-        bone_opt = torch.exp(log_bone.clamp(-0.18, 0.18))
+        girth_opt = torch.exp(torch.clamp(log_girth, min=g_lo, max=g_hi))
+        bone_opt = torch.exp(log_bone.clamp(-0.14, 0.14))
         V_after = mesh.vertices(
             rr_s, rp_s, q_s, H_s,
             bone=bone_opt[None].expand(K, -1),

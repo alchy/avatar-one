@@ -245,26 +245,30 @@ def run_turnaround_head_fit_and_bake(
     basis = build_default_head_basis(template_positions, template_triangles, template_landmarks)
     sel_indices = select_multiview_indices(clip, max_views=max_views)
 
-    # Map ragdoll 2D head keypoints to template head mesh vertices
+    # Map ragdoll 2D head keypoints to canonical 3D points on template head mesh
+    from avatar_one.sdk.fit.head.head_render import _estimate_eye_centers
+
     pos = np.asarray(template_positions, dtype=np.float64)
-    lm_map: list[tuple[int, int]] = []
-    v_nose = template_landmarks.get("pronasale")
-    v_ear_l = template_landmarks.get("ear_l") or template_landmarks.get("preauricular_l")
-    v_ear_r = template_landmarks.get("ear_r") or template_landmarks.get("preauricular_r")
-    v_top = template_landmarks.get("vertex", int(np.argmax(pos[:, 1])))
-    v_eye_l = template_landmarks.get("endocanthion_l")
-    v_eye_r = template_landmarks.get("endocanthion_r")
-    if v_nose is not None:
-        lm_map.append((RAGDOLL_HEAD_KP_INDICES["nose"], int(v_nose)))
-    if v_eye_l is not None:
-        lm_map.append((RAGDOLL_HEAD_KP_INDICES["eye_l"], int(v_eye_l)))
-    if v_eye_r is not None:
-        lm_map.append((RAGDOLL_HEAD_KP_INDICES["eye_r"], int(v_eye_r)))
-    if v_ear_l is not None:
-        lm_map.append((RAGDOLL_HEAD_KP_INDICES["ear_l"], int(v_ear_l)))
-    if v_ear_r is not None:
-        lm_map.append((RAGDOLL_HEAD_KP_INDICES["ear_r"], int(v_ear_r)))
-    lm_map.append((RAGDOLL_HEAD_KP_INDICES["head_top"], int(v_top)))
+    eye_l_3d, eye_r_3d, _ = _estimate_eye_centers(pos)
+    v_nose = int(template_landmarks.get("pronasale", int(np.argmax(pos[:, 2] - 1.2 * np.abs(pos[:, 0])))))
+    v_top = int(template_landmarks.get("vertex", int(np.argmax(pos[:, 1]))))
+    # Mid-ear at vertical midpoint between nose and eye center (matches RTMPose ear keypoint)
+    ear_y_ref = 0.5 * (float(pos[v_nose, 1]) + float(eye_l_3d[1]))
+    v_ear_l = int(np.argmax(pos[:, 0] - 0.8 * np.abs(pos[:, 1] - ear_y_ref)))
+    v_ear_r = int(np.argmin(pos[:, 0] + 0.8 * np.abs(pos[:, 1] - ear_y_ref)))
+    v_eye_l = int(np.argmin(np.sum((pos - eye_l_3d[None, :]) ** 2, axis=1)))
+    v_eye_r = int(np.argmin(np.sum((pos - eye_r_3d[None, :]) ** 2, axis=1)))
+
+    lm_spec: list[tuple[str, int, int, np.ndarray]] = [
+        ("nose", RAGDOLL_HEAD_KP_INDICES["nose"], v_nose, pos[v_nose]),
+        ("eye_l", RAGDOLL_HEAD_KP_INDICES["eye_l"], v_eye_l, eye_l_3d),
+        ("eye_r", RAGDOLL_HEAD_KP_INDICES["eye_r"], v_eye_r, eye_r_3d),
+        ("ear_l", RAGDOLL_HEAD_KP_INDICES["ear_l"], v_ear_l, pos[v_ear_l]),
+        ("ear_r", RAGDOLL_HEAD_KP_INDICES["ear_r"], v_ear_r, pos[v_ear_r]),
+        ("head_top", RAGDOLL_HEAD_KP_INDICES["head_top"], v_top, pos[v_top]),
+    ]
+    v_ids = np.array([v_id for _, _, v_id, _ in lm_spec], dtype=np.int32)
+    pts_local_6 = np.stack([p3 for _, _, _, p3 in lm_spec], axis=0).astype(np.float64)
 
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
@@ -280,12 +284,25 @@ def run_turnaround_head_fit_and_bake(
             ok, bgr = cap.read()
             if not ok or bgr is None:
                 continue
-            uv_init, _ = _project_head_points(pos, clip.track, t_idx, z0, z0)
-            sil_mask = extract_head_silhouette_mask(bgr, uv_init)
+            kp_px = np.array([clip.kp2d_det[t_idx, kp_i] for _, kp_i, _, _ in lm_spec], dtype=np.float64)
+            kp_w = np.array([clip.kp2d_score[t_idx, kp_i] for _, kp_i, _, _ in lm_spec], dtype=np.float64)
+            # Extract head silhouette ROI centered on detected 2D head keypoints (not unrefined track)
+            valid_kp = kp_px[kp_w > 0.2]
+            if len(valid_kp) >= 3:
+                sil_mask = extract_head_silhouette_mask(bgr, valid_kp)
+            else:
+                uv_init, _ = _project_head_points(pos, clip.track, t_idx, z0, z0)
+                sil_mask = extract_head_silhouette_mask(bgr, uv_init)
+            # Gate self-occluded far-side landmarks on oblique/profile views
+            yaw_v = float(clip.yaw_deg[t_idx])
+            for j, (name, _, _, _) in enumerate(lm_spec):
+                if yaw_v > 32.0 and name in ("eye_l", "ear_l"):
+                    kp_w[j] = 0.0
+                elif yaw_v < -32.0 and name in ("eye_r", "ear_r"):
+                    kp_w[j] = 0.0
+                elif abs(yaw_v) > 65.0 and name in ("eye_l", "eye_r"):
+                    kp_w[j] *= 0.35
 
-            v_ids = np.array([v_id for _, v_id in lm_map], dtype=np.int32)
-            kp_px = np.array([clip.kp2d_det[t_idx, kp_i] for kp_i, _ in lm_map], dtype=np.float64)
-            kp_w = np.array([clip.kp2d_score[t_idx, kp_i] for kp_i, _ in lm_map], dtype=np.float64)
             # Hold out every 4th view (when >= 6 views) for deterministic holdout verification
             role = "holdout" if (len(sel_indices) >= 6 and (k_i % 4 == 2)) else "fit"
             observations.append(
@@ -296,22 +313,31 @@ def run_turnaround_head_fit_and_bake(
                     landmark_weight=kp_w,
                     silhouette_mask=sil_mask,
                     role=role,
+                    landmark_pts_local=pts_local_6,
                 )
             )
-            if bake_resolution > 0 and template_uv is not None and abs(float(clip.yaw_deg[t_idx])) <= 95.0:
+            if bake_resolution > 0 and template_uv is not None and abs(yaw_v) <= 95.0:
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                tex_views.append(TextureViewFrame(track_index=t_idx, rgb=rgb, valid_mask=sil_mask))
+                # Do not clip sunlit cheeks with coarse Lab ROI threshold; z-buffer + facing angle guard visibility
+                tex_views.append(TextureViewFrame(track_index=t_idx, rgb=rgb, valid_mask=None))
     finally:
         cap.release()
 
-    fit_res = fit_head_multiview(basis, clip.track, observations, solve_rigid_offset=True, max_nfev=60)
+    fit_res = fit_head_multiview(
+        basis, clip.track, observations, solve_rigid_offset=True, reg_scale=10.0, max_nfev=60, refine_per_view=True
+    )
+    bake_track = fit_res.refined_track if fit_res.refined_track is not None else clip.track
+    if fit_res.view_errors_px and tex_views:
+        for tv in tex_views:
+            err_px = fit_res.view_errors_px.get(int(tv.track_index), 15.0)
+            tv.weight = float(np.exp(-((err_px / 12.0) ** 2)))
     bake_res = None
     if bake_resolution > 0 and template_uv is not None and tex_views:
         bake_res = bake_head_texture_direct(
             fit_res.positions,
             template_triangles,
             template_uv,
-            clip.track,
+            bake_track,
             tex_views,
             resolution=int(bake_resolution),
             offset_pos=fit_res.head_to_neck_pos,

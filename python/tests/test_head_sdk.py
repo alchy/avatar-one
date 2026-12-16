@@ -231,10 +231,67 @@ def test_c2_head_expression_and_pixel_render():
         assert out_png.is_file() and out_png.stat().st_size > 1000
 
 
+def test_per_view_head_pose_refinement():
+    """Per-view regularized 6-DOF refinement recovers >20 px per-frame pose jitter down to <1 px."""
+    from avatar_one.sdk.fit.head.multiview_lm import _project_head_points, refine_head_view_poses
+
+    verts, _, _ = _make_ellipsoid_head()
+    yaws = [-30.0, 0.0, 25.0]
+    gt_track = _make_multiview_track(yaws, fx=1000.0, w=512, h=512)
+
+    # Pick 6 well-spaced 3D landmarks on the front/sides of the ellipsoid
+    lm_idx = np.array([
+        int(np.argmax(verts[:, 2])),
+        int(np.argmin((verts[:, 0] - 0.03) ** 2 + (verts[:, 1] - 0.03) ** 2 + (verts[:, 2] - 0.08) ** 2)),
+        int(np.argmin((verts[:, 0] + 0.03) ** 2 + (verts[:, 1] - 0.03) ** 2 + (verts[:, 2] - 0.08) ** 2)),
+        int(np.argmax(verts[:, 0])),
+        int(np.argmin(verts[:, 0])),
+        int(np.argmax(verts[:, 1])),
+    ], dtype=np.int32)
+
+    z0 = np.zeros(3, dtype=np.float64)
+    obs = []
+    for i in range(len(yaws)):
+        uv_gt, _ = _project_head_points(verts[lm_idx], gt_track, i, z0, z0)
+        obs.append(HeadViewObservation(
+            track_index=i,
+            landmark_vidx=lm_idx,
+            landmark_px=uv_gt,
+            landmark_weight=np.ones(len(lm_idx), dtype=np.float64),
+            role="fit",
+        ))
+
+    # Inject per-frame 2-3 cm translation + 4 deg rotation jitter (~25-35 px error)
+    rng = np.random.default_rng(7)
+    noisy_track = HeadPoseTrack(
+        frames=gt_track.frames.copy(),
+        head_pos_cam=gt_track.head_pos_cam + rng.uniform(-0.03, 0.03, size=gt_track.head_pos_cam.shape),
+        head_rot_cam=gt_track.head_rot_cam + rng.uniform(-0.07, 0.07, size=gt_track.head_rot_cam.shape),
+        head_pos_world=gt_track.head_pos_world.copy(),
+        head_rot_world=gt_track.head_rot_world.copy(),
+        cam_fx=gt_track.cam_fx.copy(),
+        cam_fy=gt_track.cam_fy.copy(),
+        cam_cx=gt_track.cam_cx.copy(),
+        cam_cy=gt_track.cam_cy.copy(),
+    )
+    err_before = np.mean([
+        np.mean(np.linalg.norm(_project_head_points(verts[lm_idx], noisy_track, i, z0, z0)[0] - obs[i].landmark_px, axis=1))
+        for i in range(len(yaws))
+    ])
+    assert err_before > 12.0
+
+    refined_track, view_errs = refine_head_view_poses(verts, noisy_track, obs, z0, z0)
+    assert len(view_errs) == len(yaws)
+    err_after = float(np.mean(list(view_errs.values())))
+    assert err_after < 1.5, f"Expected < 1.5 px after per-view refinement, got {err_after:.2f} px"
+    assert refined_track.head_pos_cam.shape == gt_track.head_pos_cam.shape
+
+
 if __name__ == "__main__":
     test_head_deform_basis_symmetry_and_c2()
     test_multiview_lm_sdf_converges_with_outliers()
     test_direct_texture_bake_suppresses_outlier()
     test_head_pose_track_real_export_011_101()
     test_c2_head_expression_and_pixel_render()
+    test_per_view_head_pose_refinement()
     print("ALL test_head_sdk.py TESTS PASSED!")

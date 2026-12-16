@@ -162,9 +162,11 @@ def bake_head_texture_direct(
     resolution: int = 512,
     offset_pos: np.ndarray | None = None,
     offset_rot: np.ndarray | None = None,
-    min_facing_cos: float = 0.25,
-    tukey_c: float = 0.14,
+    min_facing_cos: float = 0.22,
+    tukey_c: float = 0.26,
     padding_steps: int = 4,
+    facing_power: float = 3.0,
+    normalize_exposure: bool = True,
 ) -> DirectBakeResult:
     """Directly bake a multi-view UV texture from calibrated video frames using Tukey IRLS."""
     pos = np.asarray(positions, dtype=np.float64)
@@ -234,27 +236,62 @@ def bake_head_texture_direct(
 
         uv_sample = np.stack([u[ib_idx], v[ib_idx]], axis=1)
         samples_rgb[v_i, ib_idx] = _bilinear_sample_rgb(img_f, uv_sample)
-        samples_w[v_i, ib_idx] = (float(view.weight) * (facing[ib_idx] ** 3)).astype(np.float32)
+        # Smooth ramp from 0 at min_facing_cos to 1 at facing=1 to eliminate hard view-boundary seams
+        f_norm = np.clip((facing[ib_idx] - float(min_facing_cos)) / max(1.0 - float(min_facing_cos), 1e-4), 0.0, 1.0)
+        samples_w[v_i, ib_idx] = (float(view.weight) * (f_norm ** float(facing_power))).astype(np.float32)
         used += 1
 
-    # Robust multi-view fusion: per-channel median init (50% breakdown point) + 2 Tukey IRLS passes
+    # Per-view exposure / color gain matching against the highest-weight reference view
+    if normalize_exposure and used >= 2:
+        view_totals = np.sum(samples_w, axis=1)
+        ref_i = int(np.argmax(view_totals))
+        ref_valid = samples_w[ref_i] > 1e-4
+        if np.any(ref_valid):
+            for v_i in range(n_views):
+                if v_i == ref_i or view_totals[v_i] <= 1e-6:
+                    continue
+                overlap = ref_valid & (samples_w[v_i] > 1e-4)
+                if int(np.sum(overlap)) < 64:
+                    continue
+                src_c = samples_rgb[v_i, overlap]
+                ref_c = samples_rgb[ref_i, overlap]
+                # Only match well-lit skin/hair texels (avoid dark/saturated extremes)
+                mid = (np.mean(src_c, axis=1) > 0.08) & (np.mean(ref_c, axis=1) > 0.08)
+                if int(np.sum(mid)) < 32:
+                    continue
+                gain = np.median(ref_c[mid], axis=0) / np.maximum(np.median(src_c[mid], axis=0), 1e-3)
+                gain = np.clip(gain, 0.78, 1.28).astype(np.float32)
+                vis_v = samples_w[v_i] > 1e-6
+                samples_rgb[v_i, vis_v] = np.clip(samples_rgb[v_i, vis_v] * gain[None, :], 0.0, 1.0)
+
+    # Robust smooth multi-view fusion: unweighted median flags extreme occlusions/outliers (> tukey_c),
+    # then smooth weighted average blends all consistent views with zero hard Voronoi seams.
     w_sum = np.sum(samples_w, axis=0)
     seen = w_sum > 1e-6
     fused = np.zeros((n_tex, 3), dtype=np.float32)
     if np.any(seen):
-        s_rgb = samples_rgb[:, seen, :]
-        s_w = samples_w[:, seen]
-        masked_rgb = np.where(s_w[:, :, None] > 1e-6, s_rgb, np.nan)
-        cur = np.nanmedian(masked_rgb, axis=0).astype(np.float32)
+        s_rgb = samples_rgb[:, seen, :]  # (V, K, 3)
+        s_w = samples_w[:, seen]         # (V, K)
+        # Smooth weighted mean baseline
+        cur = (np.sum(s_rgb * s_w[:, :, None], axis=0) / np.maximum(w_sum[seen, None], 1e-6)).astype(np.float32)
+        # Robust outlier reference (unweighted median across visible views) for Tukey rejection
+        vis_m = s_w > 1e-6
+        n_vis = np.sum(vis_m, axis=0)
+        ref = cur.copy()
+        multi = n_vis >= 3
+        if np.any(multi):
+            masked_rgb = np.where(vis_m[:, multi, None], s_rgb[:, multi, :], np.nan)
+            ref[multi] = np.nanmedian(masked_rgb, axis=0).astype(np.float32)
         c_val = max(float(tukey_c), 1e-3)
         for _ in range(2):
-            diff = np.linalg.norm(s_rgb - cur[None, :, :], axis=2)
+            diff = np.linalg.norm(s_rgb - ref[None, :, :], axis=2)
             u_r = np.clip(diff / c_val, 0.0, 1.0)
             w_tukey = ((1.0 - u_r * u_r) ** 2) * s_w
             ws = np.sum(w_tukey, axis=0)
             ok = ws > 1e-6
             if np.any(ok):
                 cur[ok] = np.sum(s_rgb[:, ok, :] * w_tukey[:, ok, None], axis=0) / ws[ok, None]
+                ref[ok] = cur[ok]
         fused[seen] = np.clip(cur, 0.0, 1.0)
 
     color_img = np.zeros((res, res, 3), dtype=np.float32)

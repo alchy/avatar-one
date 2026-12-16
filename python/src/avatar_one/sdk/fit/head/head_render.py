@@ -60,9 +60,9 @@ def _estimate_eye_centers(positions: np.ndarray) -> tuple[np.ndarray, np.ndarray
     # Nose tip landmark: max z near x=0
     nose_idx = int(np.argmax(p[:, 2] - 1.5 * np.abs(p[:, 0])))
     nose = p[nose_idx]
-    # Standard anatomical proportions relative to head span
+    # Standard anatomical proportions relative to head span (eye center sits ~10.5% of head+neck height above nose tip)
     eye_dx = 0.140 * rx
-    eye_y = float(nose[1]) + 0.130 * ry
+    eye_y = float(nose[1]) + 0.105 * ry
     # Seat eyeball center inside the eye socket so upper/lower eyelids naturally occlude the globe via z-buffer
     r_eye = 0.056 * rx
     centers = []
