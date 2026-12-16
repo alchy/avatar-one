@@ -57,15 +57,17 @@ cd /Users/j/Projects/avatar-one
 | `101-shortclip-pose-mode` | `75.0 %` → **`80.4 %`** (+5.4 pp) | `10.1` → **`7.7 px`** |
 | `102-shorclip-pose-model` | `71.6 %` → **`79.2 %`** (+7.6 pp) | `9.9` → **`7.2 px`** |
 | `011-model-intro` | `76.7 %` → **`76.7 %`** | **`3.8 px`** |
+| `010-pose` | `68.6 %` → **`76.0 %`** (+7.4 pp) | `4.0` → **`3.0 px`** |
+| `c43L11` (catwalk) | **`83.1 %`** | **`7.9 px`** |
 | `001-walk` | `31.0 %` → **`46.1 %`** (+15.1 pp) | `19.7` → **`14.3 px`** |
 
 ### 3D UV texturování & 3D hlava
-- **3D tělo (`sdk/fit/texture/body_bake.py`)**: 24-pohledový 360° multi-segment 2K UV bake přes všechny segmenty turnaround videí — **`102-shorclip-pose-model`: `95.9 %` pokrytí** (`avatars/avatar_102.png`, 17 s), **`100-shortclip-pose-model`: `95.4 %` pokrytí** (`avatars/avatar_100.png`, 26 s) a **`101-shortclip-pose-mode`: `91.7 %` pokrytí** (`avatars/avatar_101.png`, 31 s). Přepínatelné přes `export-preview --avatar avatar_100|101|102`; 100 % námi generovaný 3D UV render libovolného pohybu s **3-bodovým studiovým osvětlením, měkkým kontaktním stínem na 3D podlaze a auto-framingem dráhy chůze** (`001-walk` na zapečeném 3D avataru, 60 snímků za **~2 s** = 30 fps CPU).
+- **3D tělo (`sdk/fit/texture/body_bake.py`)**: 24-pohledový 360° multi-segment 2K UV bake přes všechny segmenty turnaround videí — **`102-shorclip-pose-model`: `95.9 %` pokrytí** (`avatars/avatar_102.png`, 17 s), **`100-shortclip-pose-model`: `95.4 %` pokrytí** (`avatars/avatar_100.png`, 26 s) a **`101-shortclip-pose-mode`: `91.7 %` pokrytí** (`avatars/avatar_101.png`, 31 s). Přepínatelné 1 klikem přímo v UI (`Av: 100 / 101 / 102` v horní liště i `5. 3D Studio`) i přes CLI `export-preview --avatar`; 100 % námi generovaný 3D UV render libovolného pohybu s **3-bodovým studiovým osvětlením, měkkým kontaktním stínem na 3D podlaze a auto-framingem dráhy chůze** (`001-walk` na zapečeném 3D avataru, 60 snímků za **~2 s** = 30 fps CPU).
 - **3D hlava (`sdk/fit/head/turnaround_fit.py`, `avatar-head`)**: multi-view C2 fit na `102` za **6.5 s**, **0 flipů**, holdout SDF `30.3 → 11.5 px` (−62 %), UV pokrytí **`93.2 %`**, 2-pohledový 3D stínovaný + otexturovaný render (`head_render.png`).
 - **FitNet (`avatar4`)**: `m2s.pt` potvrzen jako nejsilnější produkční checkpoint po vyhodnocení noční destilace `m2s2` na 3 holdout videích (**`0` otoček**, **`0` předozad**, **`0` míhání opory** na 8/8 stáních, IoU `0.725 / 0.641 / 0.730`). Zároveň `avatar4` nezávisle potvrdil zlepšení našeho batch refitu `spacetime/1` na svých metrikách (`101` IoU **`0.748`**, `001-walk` IoU **`0.705`** / 0 otoček, `c43L11` IoU **`0.734`**). Živé srovnání v editoru (`480-540`): `FitNet m2s` (`IoU 66.6 %, kp 5.7 px`) vs `spacetime/1` (`IoU 74.6 %, kp 2.3 px`).
 
 ## 4. Testy a ověření
-- **Python `pytest`**: **35/35 PASSED** (vč. `test_body_shape.py`, `test_body_bake.py`, `test_behavior_workflow.py` vč. `import-video` a `fit-motion --in-place`, `test_sdk_nn.py`, `test_head_sdk.py`, `test_runtime.py`, `test_sdk.py`).
+- **Python `pytest`**: **36/36 PASSED** (vč. `test_body_shape.py`, `test_body_bake.py`, `test_behavior_workflow.py`, `test_sdk_nn.py` vč. `fit_body_shape_to_silhouette`, `test_head_sdk.py`, `test_runtime.py`, `test_sdk.py`).
 - **C++ build (`cmake --build build/ui -j 4`)**: **0 varování**.
 - **C++ `ctest`**: **1/1 PASSED (11/11 doctest)**.
-- **Vizuální kontrola screenshoty přes Control API**: `shot_v4_studio.png`, `shot_480_fixed.png`, `shot_360_walk.png`, `shot_360_texture.png`, `shot_avatar100_walk.png`, `shot_infer_nn_compare.png` (všechny v `data/derived/editor/`).
+- **Vizuální kontrola screenshoty přes Control API**: `shot_v7_body_av.png`, `shot_v7_studio_av.png`, `shot_studio_3pt_walk.png`, `shot_avatar100_walk.png`, `shot_avatar102_walk.png`, `shot_infer_nn_compare.png` (všechny v `data/derived/editor/`).
