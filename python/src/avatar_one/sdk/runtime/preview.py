@@ -434,17 +434,22 @@ def export_clip_preview(
                     t_hw = np.asarray(d["head_pos_world"], float)
                     t_hc = np.asarray(d["head_pos_cam"], float)
                     t_cw_seq = t_hc - np.einsum("tij,tj->ti", R_cw_seq, t_hw)
-                # Načtení uloženého tvaru těla (`body_shape.json`), pokud nebyl předán přímo
+                # Načtení uloženého tvaru těla (per-video `body/shapes/<video>.json` nebo `body/body_shape.json`)
                 if bone_shape is None and girth_shape is None:
-                    bs_p = pathlib.Path(out_path).parent / "body" / "body_shape.json"
-                    if bs_p.is_file():
-                        try:
-                            bs = json.loads(bs_p.read_text(encoding="utf-8"))
-                            if bs.get("video") == vp_resolved.stem:
-                                bone_shape = np.asarray(bs["bone_vec"], dtype=np.float32)
-                                girth_shape = np.asarray(bs["girth_vec"], dtype=np.float32)
-                        except Exception:
-                            pass
+                    v_stem = vp_resolved.stem
+                    for bs_p in [
+                        pathlib.Path(out_path).parent / "body" / "shapes" / f"{v_stem}.json",
+                        pathlib.Path(out_path).parent / "body" / "body_shape.json",
+                    ]:
+                        if bs_p.is_file():
+                            try:
+                                bs = json.loads(bs_p.read_text(encoding="utf-8"))
+                                if bs.get("video") == v_stem or bs_p.parent.name == "shapes":
+                                    bone_shape = np.asarray(bs["bone_vec"], dtype=np.float32)
+                                    girth_shape = np.asarray(bs["girth_vec"], dtype=np.float32)
+                                    break
+                            except Exception:
+                                pass
                 dqs_V, dqs_F = _compute_dqs_mesh(clip, bone=bone_shape, girth=girth_shape)
                 overlay_dir = pathlib.Path(out_path).parent / "overlay_frames"
                 textured_dir = pathlib.Path(out_path).parent / "textured_frames"
