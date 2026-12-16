@@ -168,6 +168,7 @@ def fit_dqs_body_shape(
     n_views: int = 6,
     steps: int = 35,
     lr: float = 0.035,
+    masks: list[np.ndarray] | None = None,
 ) -> BodyShapeResult:
     """Diferencovatelná optimalizace 9 obvodů (`girth`) + 12 délek kostí (`bone`) DQS meshe proti Přesnému obrysu."""
     torch.set_num_threads(4)
@@ -207,7 +208,14 @@ def fit_dqs_body_shape(
         z_tr = (z0[faces_np[:, 0]] + z0[faces_np[:, 1]] + z0[faces_np[:, 2]]) / 3.0
         for tri in np.round(pts0[faces_np[z_tr > 0.2]]).astype(np.int32):
             cv2.fillConvexPoly(hint, tri, 255)
-        gt_m, _ = extract_clean_silhouette(bgr, hint_mask=hint)
+        if masks is not None and t_idx < len(masks) and masks[t_idx] is not None:
+            m_in = masks[t_idx]
+            if m_in.shape[:2] != (H_im, W_im):
+                m_in = cv2.resize(m_in.astype(np.uint8), (W_im, H_im), interpolation=cv2.INTER_NEAREST)
+            m_max = float(m_in.max()) if m_in.size else 0.0
+            gt_m = ((m_in > (127.0 if m_max > 1.5 else 0.5))).astype(np.uint8) * 255
+        else:
+            gt_m, _ = extract_clean_silhouette(bgr, hint_mask=hint)
         gt_masks.append(gt_m)
         sdf_px = _signed_distance_px(gt_m)
         sdf_tensors.append(torch.tensor(sdf_px[None, None], dtype=torch.float32))

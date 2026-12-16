@@ -426,8 +426,16 @@ def _cmd_fit_body(args) -> int:
                     frames_bgr.append(np.zeros((480, 270, 3), dtype=np.uint8))
             cap.release()
         if len(frames_bgr) == clip.T:
+            fg_masks = None
+            try:
+                from avatar_one.sdk.nn.masks import extract_foreground_masks
+                fg_res = extract_foreground_masks(v_found, [int(f) for f in clip.frames], max_width=480, threads=2)
+                if fg_res.source != "opencv_fallback":
+                    fg_masks = [fg_res.masks.get(int(f)) for f in clip.frames]
+            except Exception:
+                pass
             mesh = Mesh.from_rig(rig_p, coarse=True, device="cpu")
-            bs_res = fit_dqs_body_shape(mesh, clip, cams, frames_bgr, n_views=6, steps=35)
+            bs_res = fit_dqs_body_shape(mesh, clip, cams, frames_bgr, n_views=6, steps=35, masks=fg_masks)
             bone_opt, girth_opt = bs_res.bone, bs_res.girth
             bs_dict = {"video": pathlib.Path(v_found).stem, **bs_res.to_dict()}
             (out_dir / "body_shape.json").write_text(json.dumps(bs_dict, ensure_ascii=False, indent=2), encoding="utf-8")
