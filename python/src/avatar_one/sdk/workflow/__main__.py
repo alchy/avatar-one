@@ -309,12 +309,22 @@ def _cmd_fit_motion(args) -> int:
     )
 
     from avatar_one.sdk.core import MotionClip
+    from avatar_one.sdk.fit.physics_losses import refine_clip_physics
     from avatar_one.sdk.runtime.preview import export_clip_preview
     fitted_clip = MotionClip(
         frames=clip.frames, fps=clip.fps, q=res["q"],
         root_pos=res["root_pos"], root_rot=res["root_rot"],
         height=clip.height, solver="spacetime/1",
     )
+    c_pts_init, c_feet_init = fitted_clip.compute_contacts(tpl)
+    fitted_clip.contact_feet = c_feet_init
+    phys_stats: dict = {}
+    if not getattr(args, "no_physics", False):
+        try:
+            fitted_clip, phys_stats = refine_clip_physics(fitted_clip, steps=35, w_coll=80.0, w_foot=12.0, w_smooth=1.2, w_anchor=0.25)
+            res["q"] = fitted_clip.q
+        except Exception:
+            pass
 
     # Atomický zápis zpět do zdrojového .arrays.npz při --in-place (jen pokud zlepšil nebo udržel přesnost!)
     updated_in_place = False
@@ -342,9 +352,11 @@ def _cmd_fit_motion(args) -> int:
                             label=npz_path.stem if npz_path else "spacetime_demo",
                             arrays_npz=npz_path)
 
+    phys_txt = (f", coll={phys_stats['coll_after_mm']:.1f}mm, slip={phys_stats['foot_slip_after_mm']:.1f}mm"
+                if phys_stats else "")
     emit_event(
         "fit.done", "ok", 1.0,
-        f"spacetime/1 hotov: kp {kp_orig:.1f} -> {kp_after:.1f} px (iters={res['iters']}, in_place={updated_in_place})",
+        f"spacetime/1 hotov: kp {kp_orig:.1f} -> {kp_after:.1f} px{phys_txt} (iters={res['iters']}, in_place={updated_in_place})",
         {
             "out": str(out_path),
             "preview_file": str(prev_path),
@@ -356,6 +368,7 @@ def _cmd_fit_motion(args) -> int:
             "cost_init": round(float(res["cost_init"]), 4),
             "cost_final": round(float(res["cost_final"]), 4),
             "proportions": {k: round(float(v), 4) for k, v in res.get("proportions", {}).items()},
+            **phys_stats,
         },
     )
     return 0
@@ -1292,6 +1305,7 @@ def main() -> None:
     p_fm.add_argument("--fit-proportions", action="store_true", help="Optimalizovat sdílené proporce postavy")
     p_fm.add_argument("--max-iters", type=int, default=15)
     p_fm.add_argument("--in-place", action="store_true", help="Atomicky aktualizuje zdrojový .arrays.npz")
+    p_fm.add_argument("--no-physics", action="store_true", help="Přeskočí fyzikální post-refiner (self-collision + footprint)")
     p_fm.add_argument("--no-preview", action="store_true", help="Přeskočí generování preview_frames.json")
     p_fm.add_argument("--out", type=str, default="")
 
