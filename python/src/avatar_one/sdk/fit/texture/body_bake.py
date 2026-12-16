@@ -275,26 +275,15 @@ def render_textured_dqs_sequence(
     M_view: np.ndarray | None = None,
     label: str = "",
 ) -> list[str]:
-    """100 % NÁMI GENEROVANÝ 3D UV-texturovaný render libovolného pohybu `clip` s naší zapečenou UV texturou!
+    """100 % NÁMI GENEROVANÝ 3D UV-texturovaný render libovolného pohybu `clip` s PER-PIXEL UV texturováním!
 
     Nepoužívá jediný pixel ze zdrojového videa – deformuje 20k DQS síť kostrou z `clip`,
-    vzorkuje zapečenou `texture_bgr` po UV trojúhelnících s Lambertovým 3D stínováním a perspektivní mřížkou.
+    rasterizuje ID trojúhelníků, pro každý pixel vypočte exaktní barycentrické UV souřadnice
+    a bilineárně vzorkuje naši zapečenou `texture_bgr` s hladkým Phong/Gouraud 3D stínováním!
     """
     torch.set_num_threads(4)
     mesh, T_v, T_uv = _load_full_rig_and_uv(rig_path)
     res_h, res_w = texture_bgr.shape[:2]
-
-    # Předpočítáme barvu každého trojúhelníku ze zapečené UV textury (průměr 4 vzorků uvnitř trojúhelníku -> čistá, bez šumu)
-    uv_c = T_uv.mean(axis=1)  # (M, 2)
-    uv_p0 = 0.5 * T_uv[:, 0, :] + 0.5 * uv_c
-    uv_p1 = 0.5 * T_uv[:, 1, :] + 0.5 * uv_c
-    uv_p2 = 0.5 * T_uv[:, 2, :] + 0.5 * uv_c
-    col_acc = np.zeros((len(T_uv), 3), dtype=np.float32)
-    for uv_s in (uv_c, uv_p0, uv_p1, uv_p2):
-        ux = np.clip(np.round(uv_s[:, 0] * (res_w - 1)).astype(np.int32), 0, res_w - 1)
-        vy = np.clip(np.round((1.0 - uv_s[:, 1]) * (res_h - 1)).astype(np.int32), 0, res_h - 1)
-        col_acc += texture_bgr[vy, ux].astype(np.float32)
-    tri_base_bgr = col_acc / 4.0  # (M, 3)
 
     T = clip.T
     q_t = torch.tensor(clip.q, dtype=torch.float32)
@@ -321,13 +310,13 @@ def render_textured_dqs_sequence(
     V_v[:, :, 2] -= center_xz[1]
     V_v[:, :, 1] -= min_y
 
-    # Studiová kamera (3.4 m před postavou, výška 0.92 m)
-    cam_dist = 3.4
-    cam_y = 0.90
-    f = float(height) * 1.45
-    cx, cy = width * 0.5, height * 0.50
+    # Studiová kamera (3.7 m před postavou, výška 0.88 m — celá hlava i chodidla v záběru s rezervou)
+    cam_dist = 3.7
+    cam_y = 0.88
+    f = float(height) * 1.40
+    cx, cy = width * 0.5, height * 0.52
 
-    light = np.array([-0.25, 0.45, 0.85], dtype=np.float32)
+    light = np.array([-0.22, 0.42, 0.88], dtype=np.float32)
     light /= np.linalg.norm(light)
 
     out_p = pathlib.Path(out_dir)
@@ -335,32 +324,30 @@ def render_textured_dqs_sequence(
     for old in out_p.glob("t_*.jpg"):
         old.unlink(missing_ok=True)
 
+    # Předpřipravené studiové pozadí s perspektivní podlahovou mřížkou Y = 0
+    bg_studio = np.full((height, width, 3), (22, 26, 34), dtype=np.uint8)
+    for gz in np.linspace(-2.0, 2.0, 11):
+        p1, p2 = np.array([-2.2, 0.0, gz]), np.array([2.2, 0.0, gz])
+        z1, z2 = cam_dist - p1[2], cam_dist - p2[2]
+        if z1 > 0.3 and z2 > 0.3:
+            cv2.line(bg_studio, (int(cx + f * p1[0] / z1), int(cy - f * (p1[1] - cam_y) / z1)),
+                     (int(cx + f * p2[0] / z2), int(cy - f * (p2[1] - cam_y) / z2)), (42, 50, 64), 1, cv2.LINE_AA)
+    for gx in np.linspace(-2.2, 2.2, 13):
+        p1, p2 = np.array([gx, 0.0, -2.0]), np.array([gx, 0.0, 2.0])
+        z1, z2 = cam_dist - p1[2], cam_dist - p2[2]
+        if z1 > 0.3 and z2 > 0.3:
+            cv2.line(bg_studio, (int(cx + f * p1[0] / z1), int(cy - f * (p1[1] - cam_y) / z1)),
+                     (int(cx + f * p2[0] / z2), int(cy - f * (p2[1] - cam_y) / z2)), (42, 50, 64), 1, cv2.LINE_AA)
+
     paths: list[str] = []
     for t in range(T):
         Vt = V_v[t]
-        studio = np.full((height, width, 3), (22, 26, 34), dtype=np.uint8)
-        # Perspektivní studiová podlaha Y = 0
-        for gz in np.linspace(-2.0, 2.0, 11):
-            p1 = np.array([-2.2, 0.0, gz])
-            p2 = np.array([2.2, 0.0, gz])
-            z1, z2 = cam_dist - p1[2], cam_dist - p2[2]
-            if z1 > 0.3 and z2 > 0.3:
-                u1, v1 = int(cx + f * p1[0] / z1), int(cy - f * (p1[1] - cam_y) / z1)
-                u2, v2 = int(cx + f * p2[0] / z2), int(cy - f * (p2[1] - cam_y) / z2)
-                cv2.line(studio, (u1, v1), (u2, v2), (42, 50, 64), 1, cv2.LINE_AA)
-        for gx in np.linspace(-2.2, 2.2, 13):
-            p1 = np.array([gx, 0.0, -2.0])
-            p2 = np.array([gx, 0.0, 2.0])
-            z1, z2 = cam_dist - p1[2], cam_dist - p2[2]
-            if z1 > 0.3 and z2 > 0.3:
-                u1, v1 = int(cx + f * p1[0] / z1), int(cy - f * (p1[1] - cam_y) / z1)
-                u2, v2 = int(cx + f * p2[0] / z2), int(cy - f * (p2[1] - cam_y) / z2)
-                cv2.line(studio, (u1, v1), (u2, v2), (42, 50, 64), 1, cv2.LINE_AA)
+        studio = bg_studio.copy()
 
         # Projekce vrcholů
         zc = np.maximum(cam_dist - Vt[:, 2], 0.25)
-        u = cx + f * Vt[:, 0] / zc
-        v = cy - f * (Vt[:, 1] - cam_y) / zc
+        u = (cx + f * Vt[:, 0] / zc).astype(np.float32)
+        v = (cy - f * (Vt[:, 1] - cam_y) / zc).astype(np.float32)
 
         v0 = Vt[T_v[:, 0]]
         v1 = Vt[T_v[:, 1]]
@@ -368,25 +355,69 @@ def render_textured_dqs_sequence(
         n = np.cross(v1 - v0, v2 - v0)
         n_u = n / np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-8)
 
+        # Hladké vrcholové normály pro Gouraud stínování (nulové fazetky!)
+        v_norm = np.zeros_like(Vt, dtype=np.float32)
+        np.add.at(v_norm, T_v[:, 0], n_u)
+        np.add.at(v_norm, T_v[:, 1], n_u)
+        np.add.at(v_norm, T_v[:, 2], n_u)
+        v_norm /= np.maximum(np.linalg.norm(v_norm, axis=-1, keepdims=True), 1e-8)
+        v_shade = (0.52 + 0.52 * np.clip(v_norm @ light, 0.0, 1.0)).astype(np.float32)
+
         z_tri = (zc[T_v[:, 0]] + zc[T_v[:, 1]] + zc[T_v[:, 2]]) / 3.0
         front = (n_u[:, 2] > 0.0) & (z_tri > 0.3)
         f_idx = np.where(front)[0]
         order = f_idx[np.argsort(-z_tri[f_idx])]
 
-        ndotl = np.clip(np.einsum("fi,i->f", n_u[order], light), 0.0, 1.0)
-        shade = (0.48 + 0.56 * ndotl).astype(np.float32)
-        cols = np.clip(tri_base_bgr[order] * shade[:, None], 0, 255).astype(np.uint8)
-
         pts2d = np.stack([u, v], axis=-1)
-        tri_pts = np.round(pts2d[T_v[order]]).astype(np.int32)
+        tri_pts_i = np.round(pts2d[T_v[order]]).astype(np.int32)
+        tri_id = np.full((height, width), -1, dtype=np.int32)
         for k in range(len(order)):
-            c = cols[k]
-            cv2.fillConvexPoly(studio, tri_pts[k], (int(c[0]), int(c[1]), int(c[2])))
+            cv2.fillConvexPoly(tri_id, tri_pts_i[k], int(order[k]))
+
+        ys, xs = np.where(tri_id >= 0)
+        if len(ys) > 0:
+            tids = tri_id[ys, xs]
+            tv_p = T_v[tids]
+            x0, y0 = u[tv_p[:, 0]], v[tv_p[:, 0]]
+            x1, y1 = u[tv_p[:, 1]], v[tv_p[:, 1]]
+            x2, y2 = u[tv_p[:, 2]], v[tv_p[:, 2]]
+            xf, yf = xs.astype(np.float32), ys.astype(np.float32)
+
+            denom = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+            denom = np.where(np.abs(denom) < 1e-6, 1e-6, denom)
+            w0 = ((y1 - y2) * (xf - x2) + (x2 - x1) * (yf - y2)) / denom
+            w1 = ((y2 - y0) * (xf - x2) + (x0 - x2) * (yf - y2)) / denom
+            w2 = 1.0 - w0 - w1
+            w0 = np.clip(w0, 0.0, 1.0)
+            w1 = np.clip(w1, 0.0, 1.0)
+            w2 = np.clip(w2, 0.0, 1.0)
+            ws = np.maximum(w0 + w1 + w2, 1e-6)
+            w0, w1, w2 = w0 / ws, w1 / ws, w2 / ws
+
+            # Per-pixel interpolace UV souřadnic + bilineární vzorkování z naší zapečené UV textury
+            uv_p = (
+                w0[:, None] * T_uv[tids, 0, :]
+                + w1[:, None] * T_uv[tids, 1, :]
+                + w2[:, None] * T_uv[tids, 2, :]
+            )
+            tx = np.clip(uv_p[:, 0] * (res_w - 1), 0.0, res_w - 1.001)
+            ty = np.clip((1.0 - uv_p[:, 1]) * (res_h - 1), 0.0, res_h - 1.001)
+            tx0, ty0 = np.floor(tx).astype(np.int32), np.floor(ty).astype(np.int32)
+            fx_t, fy_t = (tx - tx0)[:, None], (ty - ty0)[:, None]
+            c00 = texture_bgr[ty0, tx0].astype(np.float32)
+            c10 = texture_bgr[ty0, tx0 + 1].astype(np.float32)
+            c01 = texture_bgr[ty0 + 1, tx0].astype(np.float32)
+            c11 = texture_bgr[ty0 + 1, tx0 + 1].astype(np.float32)
+            col = (c00 * (1.0 - fx_t) + c10 * fx_t) * (1.0 - fy_t) + (c01 * (1.0 - fx_t) + c11 * fx_t) * fy_t
+
+            # Hladké Gouraud 3D stínování
+            sh_p = (w0 * v_shade[tv_p[:, 0]] + w1 * v_shade[tv_p[:, 1]] + w2 * v_shade[tv_p[:, 2]])[:, None]
+            studio[ys, xs] = np.clip(col * sh_p, 0, 255).astype(np.uint8)
 
         cv2.rectangle(studio, (0, 0), (width, 28), (16, 20, 28), -1)
         cv2.putText(studio, f"3D UV Avatar (generated) | {label or clip.solver} | fr {int(clip.frames[t])}", (10, 19),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.45, (235, 246, 255), 1, cv2.LINE_AA)
         out_f = out_p / f"t_{t:04d}.jpg"
-        cv2.imwrite(str(out_f), studio, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+        cv2.imwrite(str(out_f), studio, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
         paths.append(str(out_f.resolve()))
     return paths
