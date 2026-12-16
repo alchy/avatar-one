@@ -259,6 +259,12 @@ def bake_body_texture(
         else:
             tex = tex_fill
 
+    # Jemné doostření (unsharp mask) jen na pokrytých texelech pro ostřejší rysy obličeje, vlasů a látky
+    if cov.any():
+        blur = cv2.GaussianBlur(tex, (0, 0), 1.1)
+        sharp = cv2.addWeighted(tex, 1.26, blur, -0.26, 0)
+        tex = np.where(cov[:, :, None], sharp, tex)
+
     return BodyBakeResult(texture_bgr=tex, coverage=cov, coverage_pct=round(cov_pct, 2), views_used=K)
 
 
