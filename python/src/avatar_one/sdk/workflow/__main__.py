@@ -771,6 +771,7 @@ def _cmd_export_preview(args) -> int:
         video_path=args.video or None,
         bone_shape=bone_shape,
         girth_shape=girth_shape,
+        head_bank_dir=getattr(args, "head_bank", "") or None,
     )
     ev_payload = {
         "preview_file": str(out_p),
@@ -966,6 +967,7 @@ def main() -> None:
     p_ep.add_argument("--avatar", type=str, default="", help="Volitelný název (avatar_100/101/102) nebo cesta k zapečené UV textuře těla")
     p_ep.add_argument("--program", type=str, default="", help="Volitelný scénář chování JSON")
     p_ep.add_argument("--avatar-id", type=str, default="", help="Volitelné ID subjektu (izolovaný projekt v data/avatars/<id>)")
+    p_ep.add_argument("--head-bank", type=str, default="", help="Volitelná cesta k bance hlavy (HEAD-IMPORTER.md, výchozí assets/default_head)")
     p_ep.add_argument("--with-mirror", action="store_true", help="Spojí originální klip a jeho zrcadlovou kopii (orig + mirror) do jedné smyčky")
     p_ep.add_argument("--out", type=str, default="", help="Výstupní JSON (výchozí preview_frames.json)")
 

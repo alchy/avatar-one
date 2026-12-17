@@ -1,0 +1,2661 @@
+{
+  "artifact": 1,
+  "format": "ithaca-anchor-set",
+  "version": 1,
+  "revision": 1,
+  "status": "final",
+  "updated": "2026-12-17T06:02:16Z",
+  "fingerprint": "r1-3f642130",
+  "producer": {
+    "app": "ithaca-headfit-cli",
+    "lib": "0.1.0",
+    "module": "project",
+    "module_version": "0.1.0"
+  },
+  "inputs": [
+    {
+      "fingerprint": "r1-44ee6d7c",
+      "format": "ithaca-head-template",
+      "path": "template.artifact.json",
+      "revision": 1,
+      "role": "template",
+      "version": 1
+    },
+    {
+      "fingerprint": "r1-ea735742",
+      "format": "ithaca-skull-binding",
+      "path": "../skull/binding.artifact.json",
+      "revision": 1,
+      "role": "binding",
+      "version": 1
+    }
+  ],
+  "files": [],
+  "data": {
+    "anchors": [
+      {
+        "attach": {
+          "bary": [
+            0.222047,
+            0.090522,
+            0.687431
+          ],
+          "mesh": "skull",
+          "triangle": 1444
+        },
+        "axes": "yz",
+        "bone": "cranium",
+        "bone_landmark": "supraorbitale_l",
+        "falloff": "compact_cubic",
+        "group": "brow",
+        "id": "supraorbitale_l",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.0,
+          0.006000062703384265,
+          0.005000052252820221
+        ],
+        "node_kind": "normal",
+        "pair": "supraorbitale_r",
+        "radius": 0.03600037622030559,
+        "reach": null,
+        "rest_position": [
+          0.019004,
+          0.056431,
+          0.098187
+        ],
+        "rtmw68": 22,
+        "skin_handle": [
+          0.019536,
+          0.05604,
+          0.102555
+        ],
+        "splines": [
+          "brow_l"
+        ],
+        "tissue": {
+          "adjustable": false,
+          "limit_m": [
+            0.0,
+            0.0
+          ]
+        },
+        "weight": 0.7
+      },
+      {
+        "attach": {
+          "bary": [
+            0.543043,
+            0.456957,
+            0.0
+          ],
+          "mesh": "skull",
+          "triangle": 4304
+        },
+        "axes": "yz",
+        "bone": "cranium",
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "brow",
+        "id": "brow_arch_l",
+        "jaw_weight": null,
+        "landmark": "brow_l",
+        "layer": "bone",
+        "limit": [
+          0.0,
+          0.006000062703384265,
+          0.005000052252820221
+        ],
+        "node_kind": "normal",
+        "pair": "brow_arch_r",
+        "radius": 0.03600037622030559,
+        "reach": null,
+        "rest_position": [
+          0.031183,
+          0.058633,
+          0.094266
+        ],
+        "rtmw68": 24,
+        "skin_handle": [
+          0.032917,
+          0.060258,
+          0.098724
+        ],
+        "splines": [
+          "brow_l"
+        ],
+        "tissue": {
+          "adjustable": false,
+          "limit_m": [
+            0.0,
+            0.0
+          ]
+        },
+        "weight": 0.8
+      },
+      {
+        "attach": {
+          "bary": [
+            9.7e-05,
+            0.999817,
+            8.6e-05
+          ],
+          "mesh": "skull",
+          "triangle": 7576
+        },
+        "axes": "xz",
+        "bone": "cranium",
+        "bone_landmark": "frontotemporale_l",
+        "falloff": "compact_cubic",
+        "group": "brow",
+        "id": "brow_tail_l",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.007000073153948309,
+          0.0,
+          0.005000052252820221
+        ],
+        "node_kind": "normal",
+        "pair": "brow_tail_r",
+        "radius": 0.03600037622030559,
+        "reach": null,
+        "rest_position": [
+          0.048748,
+          0.052533,
+          0.084745
+        ],
+        "rtmw68": 26,
+        "skin_handle": [
+          0.052025,
+          0.05381,
+          0.086813
+        ],
+        "splines": [
+          "brow_l"
+        ],
+        "tissue": {
+          "adjustable": false,
+          "limit_m": [
+            0.0,
+            0.0
+          ]
+        },
+        "weight": 0.7
+      },
+      {
+        "attach": {
+          "bary": [
+            0.222047,
+            0.687431,
+            0.090522
+          ],
+          "mesh": "skull",
+          "triangle": 415
+        },
+        "axes": "yz",
+        "bone": "cranium",
+        "bone_landmark": "supraorbitale_r",
+        "falloff": "compact_cubic",
+        "group": "brow",
+        "id": "supraorbitale_r",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.0,
+          0.006000062703384265,
+          0.005000052252820221
+        ],
+        "node_kind": "normal",
+        "pair": "supraorbitale_l",
+        "radius": 0.03600037622030559,
+        "reach": null,
+        "rest_position": [
+          -0.019004,
+          0.056431,
+          0.098187
+        ],
+        "rtmw68": 21,
+        "skin_handle": [
+          -0.019537,
+          0.056039,
+          0.10256
+        ],
+        "splines": [
+          "brow_r"
+        ],
+        "tissue": {
+          "adjustable": false,
+          "limit_m": [
+            0.0,
+            0.0
+          ]
+        },
+        "weight": 0.7
+      },
+      {
+        "attach": {
+          "bary": [
+            0.543043,
+            0.0,
+            0.456957
+          ],
+          "mesh": "skull",
+          "triangle": 9069
+        },
+        "axes": "yz",
+        "bone": "cranium",
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "brow",
+        "id": "brow_arch_r",
+        "jaw_weight": null,
+        "landmark": "brow_r",
+        "layer": "bone",
+        "limit": [
+          0.0,
+          0.006000062703384265,
+          0.005000052252820221
+        ],
+        "node_kind": "normal",
+        "pair": "brow_arch_l",
+        "radius": 0.03600037622030559,
+        "reach": null,
+        "rest_position": [
+          -0.031183,
+          0.058633,
+          0.094266
+        ],
+        "rtmw68": 19,
+        "skin_handle": [
+          -0.033132,
+          0.060157,
+          0.098659
+        ],
+        "splines": [
+          "brow_r"
+        ],
+        "tissue": {
+          "adjustable": false,
+          "limit_m": [
+            0.0,
+            0.0
+          ]
+        },
+        "weight": 0.8
+      },
+      {
+        "attach": {
+          "bary": [
+            9.7e-05,
+            8.6e-05,
+            0.999817
+          ],
+          "mesh": "skull",
+          "triangle": 13169
+        },
+        "axes": "xz",
+        "bone": "cranium",
+        "bone_landmark": "frontotemporale_r",
+        "falloff": "compact_cubic",
+        "group": "brow",
+        "id": "brow_tail_r",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.007000073153948309,
+          0.0,
+          0.005000052252820221
+        ],
+        "node_kind": "normal",
+        "pair": "brow_tail_l",
+        "radius": 0.03600037622030559,
+        "reach": null,
+        "rest_position": [
+          -0.048748,
+          0.052533,
+          0.084745
+        ],
+        "rtmw68": 17,
+        "skin_handle": [
+          -0.052011,
+          0.053801,
+          0.0868
+        ],
+        "splines": [
+          "brow_r"
+        ],
+        "tissue": {
+          "adjustable": false,
+          "limit_m": [
+            0.0,
+            0.0
+          ]
+        },
+        "weight": 0.7
+      },
+      {
+        "attach": {
+          "bary": [
+            7.2e-05,
+            0.000206,
+            0.999723
+          ],
+          "mesh": "skull",
+          "triangle": 17808
+        },
+        "axes": "xyz",
+        "bone": "cranium",
+        "bone_landmark": "zygion_l",
+        "falloff": "compact_cubic",
+        "group": "cheek",
+        "id": "zygion_l",
+        "jaw_weight": null,
+        "landmark": "zygion_l",
+        "layer": "bone",
+        "limit": [
+          0.014000146307896618,
+          0.008000083604512353,
+          0.010000104505640442
+        ],
+        "node_kind": "normal",
+        "pair": "zygion_r",
+        "radius": 0.04400045982481794,
+        "reach": null,
+        "rest_position": [
+          0.067732,
+          0.028106,
+          0.037148
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          0.072261,
+          0.02771,
+          0.038174
+        ],
+        "splines": [
+          "face_side_l"
+        ],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 1.0
+      },
+      {
+        "attach": {
+          "bary": [
+            0.556342,
+            0.002709,
+            0.440948
+          ],
+          "mesh": "skull",
+          "triangle": 17825
+        },
+        "axes": "xyz",
+        "bone": "cranium",
+        "bone_landmark": "porion_l",
+        "falloff": "compact_cubic",
+        "group": "cheek",
+        "id": "preauricular_l",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.01200012540676853,
+          0.008000083604512353,
+          0.008000083604512353
+        ],
+        "node_kind": "normal",
+        "pair": "preauricular_r",
+        "radius": 0.04000041802256177,
+        "reach": null,
+        "rest_position": [
+          0.066075,
+          0.028265,
+          0.023437
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          0.074444,
+          0.026731,
+          0.024679
+        ],
+        "splines": [
+          "face_side_l"
+        ],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.85
+      },
+      {
+        "attach": {
+          "bary": [
+            0.070874,
+            0.092348,
+            0.836778
+          ],
+          "mesh": "skull",
+          "triangle": 12284
+        },
+        "axes": "xyz",
+        "bone": "mandible",
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "jaw",
+        "id": "ear_base_l",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.01200012540676853,
+          0.008000083604512353,
+          0.010000104505640442
+        ],
+        "node_kind": "normal",
+        "pair": "ear_base_r",
+        "radius": 0.04400045982481794,
+        "reach": null,
+        "rest_position": [
+          0.054074,
+          -0.003392,
+          0.027351
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          0.064335,
+          -0.008159,
+          0.027161
+        ],
+        "splines": [
+          "face_side_l"
+        ],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.85
+      },
+      {
+        "attach": {
+          "bary": [
+            0.999792,
+            3.2e-05,
+            0.000176
+          ],
+          "mesh": "skull",
+          "triangle": 17186
+        },
+        "axes": "xyz",
+        "bone": "mandible",
+        "bone_landmark": "gonion_l",
+        "falloff": "compact_cubic",
+        "group": "jaw",
+        "id": "gonion_l",
+        "jaw_weight": null,
+        "landmark": "gonion_l",
+        "layer": "bone",
+        "limit": [
+          0.014000146307896618,
+          0.011000114956204485,
+          0.01200012540676853
+        ],
+        "node_kind": "crossing",
+        "pair": "gonion_r",
+        "radius": 0.04800050162707412,
+        "reach": null,
+        "rest_position": [
+          0.048411,
+          -0.025623,
+          0.031608
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          0.056299,
+          -0.028995,
+          0.030205
+        ],
+        "splines": [
+          "face_side_l",
+          "jaw_chin_line"
+        ],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 1.0
+      },
+      {
+        "attach": {
+          "bary": [
+            0.999723,
+            0.000206,
+            7.2e-05
+          ],
+          "mesh": "skull",
+          "triangle": 16345
+        },
+        "axes": "xyz",
+        "bone": "cranium",
+        "bone_landmark": "zygion_r",
+        "falloff": "compact_cubic",
+        "group": "cheek",
+        "id": "zygion_r",
+        "jaw_weight": null,
+        "landmark": "zygion_r",
+        "layer": "bone",
+        "limit": [
+          0.014000146307896618,
+          0.008000083604512353,
+          0.010000104505640442
+        ],
+        "node_kind": "normal",
+        "pair": "zygion_l",
+        "radius": 0.04400045982481794,
+        "reach": null,
+        "rest_position": [
+          -0.067732,
+          0.028106,
+          0.037148
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          -0.072237,
+          0.027708,
+          0.038173
+        ],
+        "splines": [
+          "face_side_r"
+        ],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 1.0
+      },
+      {
+        "attach": {
+          "bary": [
+            0.440948,
+            0.002709,
+            0.556342
+          ],
+          "mesh": "skull",
+          "triangle": 16362
+        },
+        "axes": "xyz",
+        "bone": "cranium",
+        "bone_landmark": "porion_r",
+        "falloff": "compact_cubic",
+        "group": "cheek",
+        "id": "preauricular_r",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.01200012540676853,
+          0.008000083604512353,
+          0.008000083604512353
+        ],
+        "node_kind": "normal",
+        "pair": "preauricular_l",
+        "radius": 0.04000041802256177,
+        "reach": null,
+        "rest_position": [
+          -0.066075,
+          0.028265,
+          0.023437
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          -0.074415,
+          0.026703,
+          0.024697
+        ],
+        "splines": [
+          "face_side_r"
+        ],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.85
+      },
+      {
+        "attach": {
+          "bary": [
+            0.070874,
+            0.836778,
+            0.092348
+          ],
+          "mesh": "skull",
+          "triangle": 7346
+        },
+        "axes": "xyz",
+        "bone": "mandible",
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "jaw",
+        "id": "ear_base_r",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.01200012540676853,
+          0.008000083604512353,
+          0.010000104505640442
+        ],
+        "node_kind": "normal",
+        "pair": "ear_base_l",
+        "radius": 0.04400045982481794,
+        "reach": null,
+        "rest_position": [
+          -0.054074,
+          -0.003392,
+          0.027351
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          -0.064264,
+          -0.008148,
+          0.027101
+        ],
+        "splines": [
+          "face_side_r"
+        ],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.85
+      },
+      {
+        "attach": {
+          "bary": [
+            0.000176,
+            3.2e-05,
+            0.999792
+          ],
+          "mesh": "skull",
+          "triangle": 17171
+        },
+        "axes": "xyz",
+        "bone": "mandible",
+        "bone_landmark": "gonion_r",
+        "falloff": "compact_cubic",
+        "group": "jaw",
+        "id": "gonion_r",
+        "jaw_weight": null,
+        "landmark": "gonion_r",
+        "layer": "bone",
+        "limit": [
+          0.014000146307896618,
+          0.011000114956204485,
+          0.01200012540676853
+        ],
+        "node_kind": "crossing",
+        "pair": "gonion_l",
+        "radius": 0.04800050162707412,
+        "reach": null,
+        "rest_position": [
+          -0.048411,
+          -0.025623,
+          0.031608
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          -0.056267,
+          -0.028966,
+          0.030186
+        ],
+        "splines": [
+          "face_side_r",
+          "jaw_chin_line"
+        ],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 1.0
+      },
+      {
+        "attach": {
+          "bary": [
+            0.259719,
+            0.167617,
+            0.572665
+          ],
+          "mesh": "skull",
+          "triangle": 13418
+        },
+        "axes": "xyz",
+        "bone": "mandible",
+        "bone_landmark": "mentale_l",
+        "falloff": "compact_cubic",
+        "group": "chin",
+        "id": "chin_line_l",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.011000114956204485,
+          0.011000114956204485,
+          0.01200012540676853
+        ],
+        "node_kind": "normal",
+        "pair": "chin_line_r",
+        "radius": 0.042000438923689855,
+        "reach": null,
+        "rest_position": [
+          0.027853,
+          -0.054371,
+          0.071501
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          0.033187,
+          -0.062256,
+          0.071581
+        ],
+        "splines": [
+          "jaw_chin_line"
+        ],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.95
+      },
+      {
+        "attach": {
+          "bary": [
+            0.711813,
+            0.121794,
+            0.166393
+          ],
+          "mesh": "skull",
+          "triangle": 12269
+        },
+        "axes": "xyz",
+        "bone": "mandible",
+        "bone_landmark": "mentale_r",
+        "falloff": "compact_cubic",
+        "group": "chin",
+        "id": "chin_line_r",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.011000114956204485,
+          0.011000114956204485,
+          0.01200012540676853
+        ],
+        "node_kind": "normal",
+        "pair": "chin_line_l",
+        "radius": 0.042000438923689855,
+        "reach": null,
+        "rest_position": [
+          -0.027912,
+          -0.054379,
+          0.07152
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          -0.033212,
+          -0.062222,
+          0.071579
+        ],
+        "splines": [
+          "jaw_chin_line"
+        ],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.95
+      },
+      {
+        "attach": {
+          "bary": [
+            0.999759,
+            0.0,
+            0.00024
+          ],
+          "mesh": "skull",
+          "triangle": 3477
+        },
+        "axes": "yz",
+        "bone": "mandible",
+        "bone_landmark": "gnathion",
+        "falloff": "compact_cubic",
+        "group": "chin",
+        "id": "chin_line_c",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.0,
+          0.013000135857332572,
+          0.014000146307896618
+        ],
+        "node_kind": "normal",
+        "pair": null,
+        "radius": 0.04000041802256177,
+        "reach": null,
+        "rest_position": [
+          -0.0,
+          -0.066426,
+          0.09447
+        ],
+        "rtmw68": 8,
+        "skin_handle": [
+          0.000275,
+          -0.073195,
+          0.094846
+        ],
+        "splines": [
+          "jaw_chin_line"
+        ],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 1.0
+      },
+      {
+        "attach": {
+          "bary": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "mesh": "skull",
+          "triangle": 12218
+        },
+        "axes": "yz",
+        "bone": "mandible",
+        "bone_landmark": "pogonion",
+        "falloff": "compact_cubic",
+        "group": "chin",
+        "id": "pogonion",
+        "jaw_weight": null,
+        "landmark": "pogonion",
+        "layer": "bone",
+        "limit": [
+          0.0,
+          0.010000104505640442,
+          0.014000146307896618
+        ],
+        "node_kind": "normal",
+        "pair": null,
+        "radius": 0.03600037622030559,
+        "reach": null,
+        "rest_position": [
+          -0.0,
+          -0.05021,
+          0.098375
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          -1.9e-05,
+          -0.047319,
+          0.103513
+        ],
+        "splines": [],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.95
+      },
+      {
+        "attach": {
+          "bary": [
+            0.000172,
+            0.999828,
+            0.0
+          ],
+          "mesh": "skull",
+          "triangle": 12242
+        },
+        "axes": "yz",
+        "bone": "mandible",
+        "bone_landmark": "menton",
+        "falloff": "compact_cubic",
+        "group": "chin",
+        "id": "menton",
+        "jaw_weight": null,
+        "landmark": "menton",
+        "layer": "bone",
+        "limit": [
+          0.0,
+          0.013000135857332572,
+          0.010000104505640442
+        ],
+        "node_kind": "normal",
+        "pair": null,
+        "radius": 0.03600037622030559,
+        "reach": null,
+        "rest_position": [
+          0.0,
+          -0.066342,
+          0.089212
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          0.000326,
+          -0.073465,
+          0.089424
+        ],
+        "splines": [],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.95
+      },
+      {
+        "attach": {
+          "bary": [
+            0.999979,
+            0.0,
+            2.1e-05
+          ],
+          "mesh": "skull",
+          "triangle": 7944
+        },
+        "axes": "yz",
+        "bone": "cranium",
+        "bone_landmark": "glabella",
+        "falloff": "compact_cubic",
+        "group": "forehead",
+        "id": "glabella",
+        "jaw_weight": null,
+        "landmark": "glabella",
+        "layer": "bone",
+        "limit": [
+          0.0,
+          0.010000104505640442,
+          0.01200012540676853
+        ],
+        "node_kind": "normal",
+        "pair": null,
+        "radius": 0.03200033441804941,
+        "reach": null,
+        "rest_position": [
+          0.0,
+          0.048747,
+          0.098949
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          0.000531,
+          0.048438,
+          0.10387
+        ],
+        "splines": [],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.85
+      },
+      {
+        "attach": {
+          "bary": [
+            0.959928,
+            0.040072,
+            0.0
+          ],
+          "mesh": "skull",
+          "triangle": 852
+        },
+        "axes": "yz",
+        "bone": "cranium",
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "forehead",
+        "id": "forehead_c",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.0,
+          0.014000146307896618,
+          0.016000167209024706
+        ],
+        "node_kind": "normal",
+        "pair": null,
+        "radius": 0.04800050162707412,
+        "reach": null,
+        "rest_position": [
+          0.0,
+          0.091997,
+          0.080808
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          -0.000384,
+          0.097932,
+          0.092925
+        ],
+        "splines": [],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.85
+      },
+      {
+        "attach": {
+          "bary": [
+            0.241015,
+            0.199137,
+            0.559849
+          ],
+          "mesh": "skull",
+          "triangle": 10235
+        },
+        "axes": "xyz",
+        "bone": "cranium",
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "forehead",
+        "id": "forehead_l",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.014000146307896618,
+          0.01200012540676853,
+          0.014000146307896618
+        ],
+        "node_kind": "normal",
+        "pair": "forehead_r",
+        "radius": 0.04500047027538198,
+        "reach": null,
+        "rest_position": [
+          0.050171,
+          0.087444,
+          0.059489
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          0.05661,
+          0.090177,
+          0.063558
+        ],
+        "splines": [],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.85
+      },
+      {
+        "attach": {
+          "bary": [
+            0.999914,
+            0.0,
+            8.6e-05
+          ],
+          "mesh": "skull",
+          "triangle": 5165
+        },
+        "axes": "yz",
+        "bone": "cranium",
+        "bone_landmark": "orbitale_l",
+        "falloff": "compact_cubic",
+        "group": "orbit",
+        "id": "orbitale_l",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.0,
+          0.007000073153948309,
+          0.008000083604512353
+        ],
+        "node_kind": "normal",
+        "pair": "orbitale_r",
+        "radius": 0.02200022991240897,
+        "reach": null,
+        "rest_position": [
+          0.027918,
+          0.02115,
+          0.089025
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          0.028782,
+          0.020346,
+          0.09614
+        ],
+        "splines": [],
+        "tissue": {
+          "adjustable": false,
+          "limit_m": [
+            0.0,
+            0.0
+          ]
+        },
+        "weight": 0.65
+      },
+      {
+        "attach": {
+          "bary": [
+            2.3e-05,
+            8.7e-05,
+            0.99989
+          ],
+          "mesh": "skull",
+          "triangle": 208
+        },
+        "axes": "xy",
+        "bone": "cranium",
+        "bone_landmark": "euryon_l",
+        "falloff": "compact_cubic",
+        "group": "forehead",
+        "id": "euryon_l",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.016000167209024706,
+          0.01200012540676853,
+          0.0
+        ],
+        "node_kind": "normal",
+        "pair": "euryon_r",
+        "radius": 0.05500057478102243,
+        "reach": null,
+        "rest_position": [
+          0.073043,
+          0.069903,
+          -0.005296
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          0.078303,
+          0.070325,
+          -0.005434
+        ],
+        "splines": [],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.9
+      },
+      {
+        "attach": {
+          "bary": [
+            0.241015,
+            0.559849,
+            0.199137
+          ],
+          "mesh": "skull",
+          "triangle": 5813
+        },
+        "axes": "xyz",
+        "bone": "cranium",
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "forehead",
+        "id": "forehead_r",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.014000146307896618,
+          0.01200012540676853,
+          0.014000146307896618
+        ],
+        "node_kind": "normal",
+        "pair": "forehead_l",
+        "radius": 0.04500047027538198,
+        "reach": null,
+        "rest_position": [
+          -0.050171,
+          0.087444,
+          0.059489
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          -0.056598,
+          0.090169,
+          0.063552
+        ],
+        "splines": [],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.85
+      },
+      {
+        "attach": {
+          "bary": [
+            0.999914,
+            8.6e-05,
+            0.0
+          ],
+          "mesh": "skull",
+          "triangle": 11434
+        },
+        "axes": "yz",
+        "bone": "cranium",
+        "bone_landmark": "orbitale_r",
+        "falloff": "compact_cubic",
+        "group": "orbit",
+        "id": "orbitale_r",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.0,
+          0.007000073153948309,
+          0.008000083604512353
+        ],
+        "node_kind": "normal",
+        "pair": "orbitale_l",
+        "radius": 0.02200022991240897,
+        "reach": null,
+        "rest_position": [
+          -0.027918,
+          0.02115,
+          0.089025
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          -0.028801,
+          0.020363,
+          0.096146
+        ],
+        "splines": [],
+        "tissue": {
+          "adjustable": false,
+          "limit_m": [
+            0.0,
+            0.0
+          ]
+        },
+        "weight": 0.65
+      },
+      {
+        "attach": {
+          "bary": [
+            2.3e-05,
+            0.99989,
+            8.7e-05
+          ],
+          "mesh": "skull",
+          "triangle": 2917
+        },
+        "axes": "xy",
+        "bone": "cranium",
+        "bone_landmark": "euryon_r",
+        "falloff": "compact_cubic",
+        "group": "forehead",
+        "id": "euryon_r",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "bone",
+        "limit": [
+          0.016000167209024706,
+          0.01200012540676853,
+          0.0
+        ],
+        "node_kind": "normal",
+        "pair": "euryon_l",
+        "radius": 0.05500057478102243,
+        "reach": null,
+        "rest_position": [
+          -0.073043,
+          0.069903,
+          -0.005296
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          -0.078332,
+          0.070343,
+          -0.005425
+        ],
+        "splines": [],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.9
+      },
+      {
+        "attach": {
+          "bary": [
+            0.000115,
+            0.999885,
+            0.0
+          ],
+          "mesh": "skull",
+          "triangle": 2961
+        },
+        "axes": "yz",
+        "bone": "cranium",
+        "bone_landmark": "nasion",
+        "falloff": "compact_cubic",
+        "group": "nose",
+        "id": "nasion",
+        "jaw_weight": null,
+        "landmark": "nasion",
+        "layer": "bone",
+        "limit": [
+          0.0,
+          0.008000083604512353,
+          0.008000083604512353
+        ],
+        "node_kind": "normal",
+        "pair": null,
+        "radius": 0.020000209011280884,
+        "reach": null,
+        "rest_position": [
+          0.0,
+          0.038508,
+          0.097873
+        ],
+        "rtmw68": 27,
+        "skin_handle": [
+          -0.00141,
+          0.039171,
+          0.103748
+        ],
+        "splines": [],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.9
+      },
+      {
+        "attach": {
+          "bary": [
+            0.999898,
+            0.000101,
+            1e-06
+          ],
+          "mesh": "skull",
+          "triangle": 1554
+        },
+        "axes": "yz",
+        "bone": "cranium",
+        "bone_landmark": "vertex",
+        "falloff": "compact_cubic",
+        "group": "forehead",
+        "id": "vertex",
+        "jaw_weight": null,
+        "landmark": "crown",
+        "layer": "bone",
+        "limit": [
+          0.0,
+          0.018000188110152793,
+          0.014000146307896618
+        ],
+        "node_kind": "normal",
+        "pair": null,
+        "radius": 0.060000627033842645,
+        "reach": null,
+        "rest_position": [
+          0.0,
+          0.136704,
+          0.011417
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          -0.000363,
+          0.143711,
+          0.01155
+        ],
+        "splines": [],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.85
+      },
+      {
+        "attach": {
+          "bary": [
+            0.999991,
+            2e-06,
+            8e-06
+          ],
+          "mesh": "skull",
+          "triangle": 712
+        },
+        "axes": "yz",
+        "bone": "cranium",
+        "bone_landmark": "opisthocranion",
+        "falloff": "compact_cubic",
+        "group": "forehead",
+        "id": "opisthocranion",
+        "jaw_weight": null,
+        "landmark": "opisthocranion",
+        "layer": "bone",
+        "limit": [
+          0.0,
+          0.014000146307896618,
+          0.018000188110152793
+        ],
+        "node_kind": "normal",
+        "pair": null,
+        "radius": 0.060000627033842645,
+        "reach": null,
+        "rest_position": [
+          -0.0,
+          0.060135,
+          -0.077057
+        ],
+        "rtmw68": null,
+        "skin_handle": [
+          0.000344,
+          0.06012,
+          -0.082369
+        ],
+        "splines": [],
+        "tissue": {
+          "adjustable": true,
+          "limit_m": [
+            -0.0020000209011280883,
+            0.0030000313516921327
+          ]
+        },
+        "weight": 0.8
+      },
+      {
+        "attach": {
+          "bary": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "mesh": "head",
+          "triangle": 2095
+        },
+        "axes": "yz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "nose",
+        "id": "nasion_skin",
+        "jaw_weight": null,
+        "landmark": "nasion",
+        "layer": "skin",
+        "limit": [
+          0.0,
+          0.006000062703384265,
+          0.006000062703384265
+        ],
+        "node_kind": "normal",
+        "pair": null,
+        "radius": 0.02400025081353706,
+        "reach": null,
+        "rest_position": [
+          -3e-06,
+          0.034122,
+          0.105727
+        ],
+        "rtmw68": 27,
+        "skin_handle": null,
+        "splines": [
+          "nose_bridge"
+        ],
+        "tissue": null,
+        "weight": 0.7
+      },
+      {
+        "attach": {
+          "bary": [
+            0.0,
+            0.11893,
+            0.88107
+          ],
+          "mesh": "head",
+          "triangle": 10068
+        },
+        "axes": "yz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "nose",
+        "id": "rhinion_skin",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "skin",
+        "limit": [
+          0.0,
+          0.007000073153948309,
+          0.008000083604512353
+        ],
+        "node_kind": "normal",
+        "pair": null,
+        "radius": 0.028000292615793235,
+        "reach": null,
+        "rest_position": [
+          -6e-06,
+          0.018038,
+          0.117925
+        ],
+        "rtmw68": 28,
+        "skin_handle": null,
+        "splines": [
+          "nose_bridge"
+        ],
+        "tissue": null,
+        "weight": 0.85
+      },
+      {
+        "attach": {
+          "bary": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "mesh": "head",
+          "triangle": 9728
+        },
+        "axes": "yz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "nose",
+        "id": "nose_tip",
+        "jaw_weight": null,
+        "landmark": "pronasale",
+        "layer": "skin",
+        "limit": [
+          0.0,
+          0.010000104505640442,
+          0.01200012540676853
+        ],
+        "node_kind": "normal",
+        "pair": null,
+        "radius": 0.03200033441804941,
+        "reach": null,
+        "rest_position": [
+          -4e-06,
+          0.001894,
+          0.128722
+        ],
+        "rtmw68": 30,
+        "skin_handle": null,
+        "splines": [
+          "nose_bridge"
+        ],
+        "tissue": null,
+        "weight": 1.0
+      },
+      {
+        "attach": {
+          "bary": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "mesh": "head",
+          "triangle": 4136
+        },
+        "axes": "yz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "nose",
+        "id": "subnasale",
+        "jaw_weight": null,
+        "landmark": "subnasale",
+        "layer": "skin",
+        "limit": [
+          0.0,
+          0.008000083604512353,
+          0.009000094055076397
+        ],
+        "node_kind": "normal",
+        "pair": null,
+        "radius": 0.026000271714665145,
+        "reach": null,
+        "rest_position": [
+          2.1e-05,
+          -0.01423,
+          0.111751
+        ],
+        "rtmw68": 33,
+        "skin_handle": null,
+        "splines": [
+          "nose_bridge"
+        ],
+        "tissue": null,
+        "weight": 0.9
+      },
+      {
+        "attach": {
+          "bary": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "mesh": "head",
+          "triangle": 6526
+        },
+        "axes": "xyz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "nose",
+        "id": "alare_l",
+        "jaw_weight": null,
+        "landmark": "alare_l",
+        "layer": "skin",
+        "limit": [
+          0.008000083604512353,
+          0.006000062703384265,
+          0.007000073153948309
+        ],
+        "node_kind": "normal",
+        "pair": "alare_r",
+        "radius": 0.020000209011280884,
+        "reach": null,
+        "rest_position": [
+          0.014824,
+          -0.010362,
+          0.104225
+        ],
+        "rtmw68": 35,
+        "skin_handle": null,
+        "splines": [],
+        "tissue": null,
+        "weight": 0.9
+      },
+      {
+        "attach": {
+          "bary": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "mesh": "head",
+          "triangle": 2291
+        },
+        "axes": "xyz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "nose",
+        "id": "alare_r",
+        "jaw_weight": null,
+        "landmark": "alare_r",
+        "layer": "skin",
+        "limit": [
+          0.008000083604512353,
+          0.006000062703384265,
+          0.007000073153948309
+        ],
+        "node_kind": "normal",
+        "pair": "alare_l",
+        "radius": 0.020000209011280884,
+        "reach": null,
+        "rest_position": [
+          -0.014828,
+          -0.010366,
+          0.104231
+        ],
+        "rtmw68": 31,
+        "skin_handle": null,
+        "splines": [],
+        "tissue": null,
+        "weight": 0.9
+      },
+      {
+        "attach": {
+          "bary": [
+            0.452286,
+            0.494986,
+            0.052728
+          ],
+          "mesh": "head",
+          "triangle": 14121
+        },
+        "axes": "xyz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "ear",
+        "id": "ear_l",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "skin",
+        "limit": [
+          0.010000104505640442,
+          0.01200012540676853,
+          0.01200012540676853
+        ],
+        "node_kind": "normal",
+        "pair": "ear_r",
+        "radius": 0.020000209011280884,
+        "reach": null,
+        "rest_position": [
+          0.083925,
+          0.01629,
+          -0.001026
+        ],
+        "rtmw68": null,
+        "skin_handle": null,
+        "splines": [],
+        "tissue": null,
+        "weight": 0.75
+      },
+      {
+        "attach": {
+          "bary": [
+            0.450025,
+            0.051492,
+            0.498483
+          ],
+          "mesh": "head",
+          "triangle": 15540
+        },
+        "axes": "xyz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "ear",
+        "id": "ear_r",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "skin",
+        "limit": [
+          0.010000104505640442,
+          0.01200012540676853,
+          0.01200012540676853
+        ],
+        "node_kind": "normal",
+        "pair": "ear_l",
+        "radius": 0.020000209011280884,
+        "reach": null,
+        "rest_position": [
+          -0.083963,
+          0.016324,
+          -0.000973
+        ],
+        "rtmw68": null,
+        "skin_handle": null,
+        "splines": [],
+        "tissue": null,
+        "weight": 0.75
+      },
+      {
+        "attach": {
+          "bary": [
+            0.338321,
+            0.0,
+            0.661679
+          ],
+          "mesh": "head",
+          "triangle": 7114
+        },
+        "axes": "xyz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "eye",
+        "id": "endocanthion_l",
+        "jaw_weight": null,
+        "landmark": "endocanthion_l",
+        "layer": "skin",
+        "limit": [
+          0.006000062703384265,
+          0.005000052252820221,
+          0.005000052252820221
+        ],
+        "node_kind": "corner",
+        "pair": "endocanthion_r",
+        "radius": 0.01200012540676853,
+        "reach": null,
+        "rest_position": [
+          0.020961,
+          0.036529,
+          0.095134
+        ],
+        "rtmw68": 42,
+        "skin_handle": null,
+        "splines": [
+          "upper_lid_l",
+          "lower_lid_l"
+        ],
+        "tissue": null,
+        "weight": 1.0
+      },
+      {
+        "attach": {
+          "bary": [
+            0.37738,
+            0.62262,
+            0.0
+          ],
+          "mesh": "head",
+          "triangle": 5539
+        },
+        "axes": "xyz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "eye",
+        "id": "exocanthion_l",
+        "jaw_weight": null,
+        "landmark": "exocanthion_l",
+        "layer": "skin",
+        "limit": [
+          0.007000073153948309,
+          0.005000052252820221,
+          0.005000052252820221
+        ],
+        "node_kind": "corner",
+        "pair": "exocanthion_r",
+        "radius": 0.013000135857332572,
+        "reach": null,
+        "rest_position": [
+          0.046387,
+          0.036271,
+          0.087671
+        ],
+        "rtmw68": 45,
+        "skin_handle": null,
+        "splines": [
+          "upper_lid_l",
+          "lower_lid_l"
+        ],
+        "tissue": null,
+        "weight": 1.0
+      },
+      {
+        "attach": {
+          "bary": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "mesh": "head",
+          "triangle": 5837
+        },
+        "axes": "y",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "eye",
+        "id": "upper_lid_apex_l",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "skin",
+        "limit": [
+          0.0,
+          0.005000052252820221,
+          0.0
+        ],
+        "node_kind": "normal",
+        "pair": "upper_lid_apex_r",
+        "radius": 0.010000104505640442,
+        "reach": null,
+        "rest_position": [
+          0.03399,
+          0.043256,
+          0.095241
+        ],
+        "rtmw68": [
+          43,
+          44
+        ],
+        "skin_handle": null,
+        "splines": [
+          "upper_lid_l"
+        ],
+        "tissue": null,
+        "weight": 0.85
+      },
+      {
+        "attach": {
+          "bary": [
+            0.128541,
+            0.871459,
+            0.0
+          ],
+          "mesh": "head",
+          "triangle": 7082
+        },
+        "axes": "y",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "eye",
+        "id": "lower_lid_mid_l",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "skin",
+        "limit": [
+          0.0,
+          0.005000052252820221,
+          0.0
+        ],
+        "node_kind": "normal",
+        "pair": "lower_lid_mid_r",
+        "radius": 0.010000104505640442,
+        "reach": null,
+        "rest_position": [
+          0.033283,
+          0.03221,
+          0.096135
+        ],
+        "rtmw68": [
+          46,
+          47
+        ],
+        "skin_handle": null,
+        "splines": [
+          "lower_lid_l"
+        ],
+        "tissue": null,
+        "weight": 0.8
+      },
+      {
+        "attach": {
+          "bary": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "mesh": "head",
+          "triangle": 2878
+        },
+        "axes": "xyz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "eye",
+        "id": "endocanthion_r",
+        "jaw_weight": null,
+        "landmark": "endocanthion_r",
+        "layer": "skin",
+        "limit": [
+          0.006000062703384265,
+          0.005000052252820221,
+          0.005000052252820221
+        ],
+        "node_kind": "corner",
+        "pair": "endocanthion_l",
+        "radius": 0.01200012540676853,
+        "reach": null,
+        "rest_position": [
+          -0.020765,
+          0.035893,
+          0.09487
+        ],
+        "rtmw68": 39,
+        "skin_handle": null,
+        "splines": [
+          "upper_lid_r",
+          "lower_lid_r"
+        ],
+        "tissue": null,
+        "weight": 1.0
+      },
+      {
+        "attach": {
+          "bary": [
+            0.0,
+            0.0,
+            1.0
+          ],
+          "mesh": "head",
+          "triangle": 1303
+        },
+        "axes": "xyz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "eye",
+        "id": "exocanthion_r",
+        "jaw_weight": null,
+        "landmark": "exocanthion_r",
+        "layer": "skin",
+        "limit": [
+          0.007000073153948309,
+          0.005000052252820221,
+          0.005000052252820221
+        ],
+        "node_kind": "corner",
+        "pair": "exocanthion_l",
+        "radius": 0.013000135857332572,
+        "reach": null,
+        "rest_position": [
+          -0.045854,
+          0.035819,
+          0.087527
+        ],
+        "rtmw68": 36,
+        "skin_handle": null,
+        "splines": [
+          "upper_lid_r",
+          "lower_lid_r"
+        ],
+        "tissue": null,
+        "weight": 1.0
+      },
+      {
+        "attach": {
+          "bary": [
+            0.847451,
+            0.0,
+            0.152549
+          ],
+          "mesh": "head",
+          "triangle": 2891
+        },
+        "axes": "y",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "eye",
+        "id": "upper_lid_apex_r",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "skin",
+        "limit": [
+          0.0,
+          0.005000052252820221,
+          0.0
+        ],
+        "node_kind": "normal",
+        "pair": "upper_lid_apex_l",
+        "radius": 0.010000104505640442,
+        "reach": null,
+        "rest_position": [
+          -0.034327,
+          0.043231,
+          0.09614
+        ],
+        "rtmw68": [
+          37,
+          38
+        ],
+        "skin_handle": null,
+        "splines": [
+          "upper_lid_r"
+        ],
+        "tissue": null,
+        "weight": 0.85
+      },
+      {
+        "attach": {
+          "bary": [
+            0.128538,
+            0.0,
+            0.871462
+          ],
+          "mesh": "head",
+          "triangle": 2847
+        },
+        "axes": "y",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "eye",
+        "id": "lower_lid_mid_r",
+        "jaw_weight": null,
+        "landmark": null,
+        "layer": "skin",
+        "limit": [
+          0.0,
+          0.005000052252820221,
+          0.0
+        ],
+        "node_kind": "normal",
+        "pair": "lower_lid_mid_l",
+        "radius": 0.010000104505640442,
+        "reach": null,
+        "rest_position": [
+          -0.033326,
+          0.032262,
+          0.096099
+        ],
+        "rtmw68": [
+          40,
+          41
+        ],
+        "skin_handle": null,
+        "splines": [
+          "lower_lid_r"
+        ],
+        "tissue": null,
+        "weight": 0.8
+      },
+      {
+        "attach": {
+          "bary": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "mesh": "head",
+          "triangle": 12722
+        },
+        "axes": "xyz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "mouth",
+        "id": "cheilion_l",
+        "jaw_weight": 0.5,
+        "landmark": "cheilion_l",
+        "layer": "skin",
+        "limit": [
+          0.010000104505640442,
+          0.008000083604512353,
+          0.007000073153948309
+        ],
+        "node_kind": "corner",
+        "pair": "cheilion_r",
+        "radius": 0.018000188110152793,
+        "reach": null,
+        "rest_position": [
+          0.021296,
+          -0.035206,
+          0.099013
+        ],
+        "rtmw68": 54,
+        "skin_handle": null,
+        "splines": [
+          "mouth_upper",
+          "mouth_lower"
+        ],
+        "tissue": null,
+        "weight": 0.95
+      },
+      {
+        "attach": {
+          "bary": [
+            1.0,
+            0.0,
+            0.0
+          ],
+          "mesh": "head",
+          "triangle": 11687
+        },
+        "axes": "xyz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "mouth",
+        "id": "cheilion_r",
+        "jaw_weight": 0.5,
+        "landmark": "cheilion_r",
+        "layer": "skin",
+        "limit": [
+          0.010000104505640442,
+          0.008000083604512353,
+          0.007000073153948309
+        ],
+        "node_kind": "corner",
+        "pair": "cheilion_l",
+        "radius": 0.018000188110152793,
+        "reach": null,
+        "rest_position": [
+          -0.021325,
+          -0.035198,
+          0.098995
+        ],
+        "rtmw68": 48,
+        "skin_handle": null,
+        "splines": [
+          "mouth_upper",
+          "mouth_lower"
+        ],
+        "tissue": null,
+        "weight": 0.95
+      },
+      {
+        "attach": {
+          "bary": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "mesh": "head",
+          "triangle": 12202
+        },
+        "axes": "yz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "mouth",
+        "id": "lip_upper_c",
+        "jaw_weight": 0.0,
+        "landmark": "labrale_sup",
+        "layer": "skin",
+        "limit": [
+          0.0,
+          0.008000083604512353,
+          0.008000083604512353
+        ],
+        "node_kind": "normal",
+        "pair": null,
+        "radius": 0.016000167209024706,
+        "reach": null,
+        "rest_position": [
+          1.3e-05,
+          -0.024189,
+          0.114924
+        ],
+        "rtmw68": 51,
+        "skin_handle": null,
+        "splines": [
+          "mouth_upper"
+        ],
+        "tissue": null,
+        "weight": 0.9
+      },
+      {
+        "attach": {
+          "bary": [
+            0.0,
+            1.0,
+            0.0
+          ],
+          "mesh": "head",
+          "triangle": 11314
+        },
+        "axes": "yz",
+        "bone": null,
+        "bone_landmark": null,
+        "falloff": "compact_cubic",
+        "group": "mouth",
+        "id": "lip_lower_c",
+        "jaw_weight": 1.0,
+        "landmark": "labrale_inf_edge",
+        "layer": "skin",
+        "limit": [
+          0.0,
+          0.008000083604512353,
+          0.008000083604512353
+        ],
+        "node_kind": "normal",
+        "pair": null,
+        "radius": 0.016000167209024706,
+        "reach": null,
+        "rest_position": [
+          -0.003431,
+          -0.041353,
+          0.107434
+        ],
+        "rtmw68": 57,
+        "skin_handle": null,
+        "splines": [
+          "mouth_lower"
+        ],
+        "tissue": null,
+        "weight": 0.9
+      }
+    ],
+    "axes": "x_left_y_up_z_forward",
+    "controllers": [
+      {
+        "antagonist": null,
+        "bindings": [],
+        "group": "mouth",
+        "id": "jaw_open",
+        "joint": {
+          "component": 0,
+          "name": "jaw"
+        },
+        "kind": "joint",
+        "muscle": null,
+        "pair": null,
+        "range": [
+          0.0,
+          0.44
+        ],
+        "rest": 0.0,
+        "samples": 5,
+        "side": "c",
+        "unit": "rad"
+      }
+    ],
+    "mirror_plane_x": 0.0,
+    "skull_topology_id": "e5ed793a0461df59",
+    "splines": [
+      {
+        "closed": false,
+        "id": "brow_l",
+        "kind": "catmull_rom",
+        "nodes": [
+          "supraorbitale_l",
+          "brow_arch_l",
+          "brow_tail_l"
+        ],
+        "path": null,
+        "radius": 0.022,
+        "samples": 16
+      },
+      {
+        "closed": false,
+        "id": "brow_r",
+        "kind": "catmull_rom",
+        "nodes": [
+          "supraorbitale_r",
+          "brow_arch_r",
+          "brow_tail_r"
+        ],
+        "path": null,
+        "radius": 0.022,
+        "samples": 16
+      },
+      {
+        "closed": false,
+        "id": "face_side_l",
+        "kind": "catmull_rom",
+        "nodes": [
+          "zygion_l",
+          "preauricular_l",
+          "ear_base_l",
+          "gonion_l"
+        ],
+        "path": null,
+        "radius": 0.04400045982481794,
+        "samples": 16
+      },
+      {
+        "closed": false,
+        "id": "face_side_r",
+        "kind": "catmull_rom",
+        "nodes": [
+          "zygion_r",
+          "preauricular_r",
+          "ear_base_r",
+          "gonion_r"
+        ],
+        "path": null,
+        "radius": 0.04400045982481794,
+        "samples": 16
+      },
+      {
+        "closed": false,
+        "id": "jaw_chin_line",
+        "kind": "catmull_rom",
+        "nodes": [
+          "gonion_l",
+          "chin_line_l",
+          "chin_line_c",
+          "chin_line_r",
+          "gonion_r"
+        ],
+        "path": null,
+        "radius": 0.042000438923689855,
+        "samples": 16
+      },
+      {
+        "closed": false,
+        "id": "nose_bridge",
+        "kind": "catmull_rom",
+        "nodes": [
+          "nasion_skin",
+          "rhinion_skin",
+          "nose_tip",
+          "subnasale"
+        ],
+        "path": null,
+        "radius": 0.03200033441804941,
+        "samples": 16
+      },
+      {
+        "closed": false,
+        "id": "upper_lid_l",
+        "kind": "catmull_rom",
+        "nodes": [
+          "endocanthion_l",
+          "upper_lid_apex_l",
+          "exocanthion_l"
+        ],
+        "path": null,
+        "radius": 0.011,
+        "samples": 16,
+        "vertices": [
+          3780,
+          3781,
+          3782,
+          3783,
+          3784,
+          3785,
+          3786,
+          3787,
+          4131,
+          3788,
+          3753,
+          4161,
+          3789,
+          3790,
+          3791,
+          3792,
+          3793,
+          4132,
+          3794,
+          3795,
+          3761
+        ]
+      },
+      {
+        "closed": false,
+        "id": "upper_lid_r",
+        "kind": "catmull_rom",
+        "nodes": [
+          "endocanthion_r",
+          "upper_lid_apex_r",
+          "exocanthion_r"
+        ],
+        "path": null,
+        "radius": 0.011,
+        "samples": 16,
+        "vertices": [
+          1566,
+          1567,
+          1568,
+          1569,
+          1570,
+          1571,
+          1572,
+          1573,
+          1931,
+          1574,
+          1539,
+          1961,
+          1575,
+          1576,
+          1577,
+          1578,
+          1579,
+          1932,
+          1580,
+          1581,
+          1547
+        ]
+      },
+      {
+        "closed": false,
+        "id": "lower_lid_l",
+        "kind": "catmull_rom",
+        "nodes": [
+          "endocanthion_l",
+          "lower_lid_mid_l",
+          "exocanthion_l"
+        ],
+        "path": null,
+        "radius": 0.011,
+        "samples": 16,
+        "vertices": [
+          3780,
+          4432,
+          3779,
+          3778,
+          3777,
+          3776,
+          3775,
+          3774,
+          3773,
+          3772,
+          3771,
+          3770,
+          3769,
+          3768,
+          3767,
+          3766,
+          3765,
+          3764,
+          3763,
+          3762,
+          3831,
+          4433,
+          3761
+        ]
+      },
+      {
+        "closed": false,
+        "id": "lower_lid_r",
+        "kind": "catmull_rom",
+        "nodes": [
+          "endocanthion_r",
+          "lower_lid_mid_r",
+          "exocanthion_r"
+        ],
+        "path": null,
+        "radius": 0.011,
+        "samples": 16,
+        "vertices": [
+          1566,
+          2241,
+          1565,
+          1564,
+          1563,
+          1562,
+          1561,
+          1560,
+          1559,
+          1558,
+          1557,
+          1556,
+          1555,
+          1554,
+          1553,
+          1552,
+          1551,
+          1550,
+          1549,
+          1548,
+          1622,
+          2242,
+          1547
+        ]
+      },
+      {
+        "closed": false,
+        "id": "mouth_upper",
+        "kind": "catmull_rom",
+        "nodes": [
+          "cheilion_r",
+          "lip_upper_c",
+          "cheilion_l"
+        ],
+        "path": null,
+        "radius": 0.016,
+        "samples": 16
+      },
+      {
+        "closed": false,
+        "id": "mouth_lower",
+        "kind": "catmull_rom",
+        "nodes": [
+          "cheilion_l",
+          "lip_lower_c",
+          "cheilion_r"
+        ],
+        "path": null,
+        "radius": 0.016,
+        "samples": 16
+      }
+    ],
+    "topology_id": "a86d89714a237e47",
+    "units": "m"
+  }
+}

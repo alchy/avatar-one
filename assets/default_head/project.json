@@ -1,0 +1,26 @@
+{
+  "format": "ithaca-avatar-project",
+  "version": 2,
+  "status": "final",
+  "name": "101-shortclip-pose-mode",
+  "created": "2026-12-17T06:01:27Z",
+  "saved": "2026-12-17T06:07:11Z",
+  "sources": [
+    "101-shortclip-pose-mode"
+  ],
+  "template": "template/template.artifact.json",
+  "modules": {
+    "extractor": "0.1.0",
+    "head_fit": "0.1.0",
+    "mouth": "0.1.0",
+    "uv_canvas": "0.1.0",
+    "texture": "0.1.0",
+    "eye": "0.1.0"
+  },
+  "cloned_from": null,
+  "converted_from": null,
+  "data": {
+    "subject_id": "101-shortclip-pose-mode",
+    "title": "101-shortclip-pose-mode"
+  }
+}

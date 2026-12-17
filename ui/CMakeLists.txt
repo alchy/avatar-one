@@ -42,6 +42,7 @@ target_compile_definitions(avatar_one_ui_core PRIVATE
 ithaca_add_executable(avatar-one-gui
     SOURCES
         src/avatar_one_app.cpp
+        src/head_module.cpp
         src/preview_3d.cpp
         src/main.cpp
     DEPS
@@ -50,6 +51,19 @@ ithaca_add_executable(avatar-one-gui
         ithaca::view
         ithaca::view3d
     OUTPUT_DIR "${CMAKE_BINARY_DIR}")
+
+# Dedicated 60fps OpenGL Neck/Head Fit Editor (`./run-gui-head.sh`).
+ithaca_add_executable(avatar-fit-head-editor
+    SOURCES
+        src/head_fit_app.cpp
+    DEPS
+        avatar_one_ui_core
+        ithaca::gui
+        ithaca::view
+        ithaca::view3d
+    OUTPUT_DIR "${CMAKE_BINARY_DIR}")
+target_compile_definitions(avatar-fit-head-editor PRIVATE
+    AVATAR_ONE_REPO_ROOT="${AVATAR_ONE_REPO_ROOT}")
 
 if(AVATAR_ONE_UI_BUILD_TESTS)
     enable_testing()

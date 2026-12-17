@@ -5,6 +5,7 @@
 
 #include "avatar_one/editor_controls.h"
 #include "avatar_one/editor_ctl.h"
+#include "avatar_one/head_hook.h"
 #include "avatar_one/mesh_clip.h"
 #include "avatar_one/preview_data.h"
 #include "avatar_one/workflow_runner.h"
@@ -23,7 +24,7 @@ namespace avatar_one::ui {
 
 class AvatarOneApp final : public ithaca::view::IApp {
 public:
-    AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig config);
+    AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig config, bool enable_head = true);
     ~AvatarOneApp() override;
 
     void onFrameBegin(const ithaca::view::FrameInfo& frame) override;
@@ -64,6 +65,7 @@ private:
     ithaca::gui::AppServices& services_;
     WorkflowConfig config_;
     WorkflowRunner runner_;
+    std::unique_ptr<IHeadModule> head_mod_;
     FaceGestureState controls_;
     ClipCatalog catalog_;
     PreviewClip preview_clip_;

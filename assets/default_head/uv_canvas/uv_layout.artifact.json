@@ -1,0 +1,297 @@
+{
+  "artifact": 1,
+  "format": "ithaca-uv-layout",
+  "version": 1,
+  "revision": 1,
+  "status": "final",
+  "updated": "2026-12-17T06:06:14Z",
+  "fingerprint": "r1-77e334fa",
+  "producer": {
+    "app": "ithaca-canvas-cli",
+    "lib": "0.1.0",
+    "module": "uv_canvas",
+    "module_version": "0.1.0"
+  },
+  "inputs": [
+    {
+      "fingerprint": "r9-2221691a",
+      "format": "ithaca-head-shape",
+      "path": "../head_fit/head_shape.artifact.json",
+      "revision": 9,
+      "role": "head",
+      "version": 1
+    },
+    {
+      "fingerprint": "r3-5bb7d200",
+      "format": "ithaca-head-template",
+      "path": "../template/template.artifact.json",
+      "revision": 3,
+      "role": "template",
+      "version": 1
+    }
+  ],
+  "files": [
+    {
+      "bytes": 750220,
+      "fingerprint": "1519e742",
+      "name": "uv",
+      "path": "uv_layout.r1.uv.msgpack"
+    }
+  ],
+  "data": {
+    "detail_attachment": "detail",
+    "islands": [
+      {
+        "density": 1.5,
+        "id": 0,
+        "mirror_of": null,
+        "name": "face",
+        "paintable": true,
+        "rect_uv": [
+          0.30078,
+          0.18359,
+          0.99209,
+          0.94658
+        ],
+        "triangle_count": 12992
+      },
+      {
+        "density": 1.0,
+        "id": 1,
+        "mirror_of": "ear_r",
+        "name": "ear_l",
+        "paintable": true,
+        "rect_uv": [
+          0.92188,
+          0.89453,
+          0.98472,
+          0.99214
+        ],
+        "triangle_count": 199
+      },
+      {
+        "density": 1.0,
+        "id": 2,
+        "mirror_of": "ear_l",
+        "name": "ear_r",
+        "paintable": true,
+        "rect_uv": [
+          0.41797,
+          0.89062,
+          0.48008,
+          0.98922
+        ],
+        "triangle_count": 202
+      },
+      {
+        "density": 0.8,
+        "id": 3,
+        "mirror_of": null,
+        "name": "scalp",
+        "paintable": true,
+        "rect_uv": [
+          0.00391,
+          0.00391,
+          0.49313,
+          0.38471
+        ],
+        "triangle_count": 3700
+      },
+      {
+        "density": 0.8,
+        "id": 4,
+        "mirror_of": null,
+        "name": "neck",
+        "paintable": true,
+        "rect_uv": [
+          0.00391,
+          0.75,
+          0.41232,
+          0.99078
+        ],
+        "triangle_count": 1978
+      },
+      {
+        "density": 1.5,
+        "id": 5,
+        "mirror_of": "eye_r",
+        "name": "eye_l",
+        "paintable": true,
+        "rect_uv": [
+          0.82812,
+          0.86719,
+          0.93391,
+          0.9894
+        ],
+        "triangle_count": 808
+      },
+      {
+        "density": 1.5,
+        "id": 6,
+        "mirror_of": "eye_l",
+        "name": "eye_r",
+        "paintable": true,
+        "rect_uv": [
+          0.00391,
+          0.62891,
+          0.10912,
+          0.75009
+        ],
+        "triangle_count": 808
+      },
+      {
+        "density": 0.5,
+        "id": 7,
+        "mirror_of": null,
+        "name": "inner",
+        "paintable": false,
+        "rect_uv": [
+          0.12891,
+          0.8125,
+          0.98953,
+          0.99168
+        ],
+        "triangle_count": 7885
+      }
+    ],
+    "layout_version": 1,
+    "method": {
+      "arap_iterations": 40,
+      "holes": "filled_during_unwrap",
+      "pack": "top_left",
+      "unwrap": "lscm+arap"
+    },
+    "metrics": {
+      "angle_distortion_p95_deg": 34.48538143317594,
+      "area_distortion_p95": 1.6779077664226787,
+      "coverage": 0.5536131567361541,
+      "flipped_uv_triangles": 4,
+      "flipped_uv_triangles_paintable": 4,
+      "overlap_fraction": 0.0
+    },
+    "padding_texels": 16,
+    "reference_resolution": 4096,
+    "regions": [
+      {
+        "feather_uv": 0.01,
+        "id": 1,
+        "island": "face",
+        "mirror_of": null,
+        "name": "forehead",
+        "rect_uv": [
+          0.36699,
+          0.75071,
+          0.92663,
+          0.94658
+        ],
+        "triangle_count": 1457
+      },
+      {
+        "feather_uv": 0.01,
+        "id": 2,
+        "island": "face",
+        "mirror_of": "cheek_r",
+        "name": "cheek_l",
+        "rect_uv": [
+          0.46559,
+          0.18359,
+          0.99209,
+          0.79763
+        ],
+        "triangle_count": 2487
+      },
+      {
+        "feather_uv": 0.01,
+        "id": 3,
+        "island": "face",
+        "mirror_of": "cheek_l",
+        "name": "cheek_r",
+        "rect_uv": [
+          0.30078,
+          0.26206,
+          0.60178,
+          0.7974
+        ],
+        "triangle_count": 2393
+      },
+      {
+        "feather_uv": 0.01,
+        "id": 4,
+        "island": "face",
+        "mirror_of": null,
+        "name": "nose",
+        "rect_uv": [
+          0.59261,
+          0.64723,
+          0.70075,
+          0.80779
+        ],
+        "triangle_count": 1416
+      },
+      {
+        "feather_uv": 0.01,
+        "id": 5,
+        "island": "face",
+        "mirror_of": "eye_area_r",
+        "name": "eye_area_l",
+        "rect_uv": [
+          0.66701,
+          0.69309,
+          0.8125,
+          0.80602
+        ],
+        "triangle_count": 1465
+      },
+      {
+        "feather_uv": 0.01,
+        "id": 6,
+        "island": "face",
+        "mirror_of": "eye_area_l",
+        "name": "eye_area_r",
+        "rect_uv": [
+          0.48165,
+          0.69301,
+          0.62438,
+          0.80569
+        ],
+        "triangle_count": 1444
+      },
+      {
+        "feather_uv": 0.01,
+        "id": 7,
+        "island": "face",
+        "mirror_of": null,
+        "name": "mouth_area",
+        "rect_uv": [
+          0.56121,
+          0.58017,
+          0.73261,
+          0.65533
+        ],
+        "triangle_count": 1257
+      },
+      {
+        "feather_uv": 0.01,
+        "id": 8,
+        "island": "face",
+        "mirror_of": null,
+        "name": "chin",
+        "rect_uv": [
+          0.48737,
+          0.40104,
+          0.81892,
+          0.5846
+        ],
+        "triangle_count": 1073
+      }
+    ],
+    "regions_version": 1,
+    "seams": {
+      "edge_count": 894,
+      "on_face": 0
+    },
+    "texel_density": 8116.49224763495,
+    "topology_id": "head1919_eye_graft_v1",
+    "uv_convention": "u_right_v_up_row0_v1"
+  }
+}

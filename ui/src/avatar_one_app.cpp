@@ -104,10 +104,11 @@ std::string activeStageDetail(const WorkflowState& snap) {
 
 }  // namespace
 
-AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig config)
+AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig config, bool enable_head)
     : services_(services),
       config_(config),
       runner_(std::move(config)),
+      head_mod_(createHeadModule(config_.repo_root, enable_head)),
       ctl_(resolveOutPath(config_.repo_root, "data/derived/editor/ctl.ndjson"),
            resolveOutPath(config_.repo_root, "data/derived/editor/ctl_state.json")) {
     clips_index_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/clips_index.json");
@@ -541,6 +542,7 @@ void AvatarOneApp::selectClipEntry(int idx, bool busy, bool force_rebuild) {
             "export-preview",
             "--arrays", c.arrays_path,
             "--avatar", currentAvatarId(),
+            "--head-bank", head_mod_ ? head_mod_->activeBankDir() : "",
             "--out", preview_json_path_,
         });
     }
@@ -1754,12 +1756,61 @@ void AvatarOneApp::drawStepMotionFit(Ui& ui, Box box, bool busy) {
 
 void AvatarOneApp::drawStepHeadUV(Ui& ui, Box box, bool busy) {
     const ClipEntry* sel = catalog_.selected();
-    // Card 1: 3D Head & 4K Face UV
+
+    // Card 0 (Hook): Připojení fitované hlavy (připravené přes ./run-gui-head.sh) nebo Disabled Notice (--no-head)
+    const bool head_on = (head_mod_ && head_mod_->enabled());
+    const float bank_h = head_on ? 104.f : 56.f;
+    if (head_mod_) {
+        if (head_mod_->drawBankSelectorCard(ui, {box.x, box.y, box.w, bank_h}, busy) &&
+            !busy && sel != nullptr && !sel->arrays_path.empty()) {
+            selectClipEntry(catalog_.selected_index, busy, /*force_rebuild=*/true);
+        }
+    }
+    const float cur_y = box.y + bank_h + 6.f;
+
+    // Card 1: Full-Body UV Texture Baking (always available — belongs to body!)
+    const Box c2 = drawGroupCard(
+        ui, "card_body_uv",
+        "1. Zapečení UV textury celého těla z videa",
+        "Přenese reálný vzhled a oblečení z videa na 3D mesh (1K rychlé / 2K detailní). Přepínač mění identitu.",
+        {box.x, cur_y, box.w, 80.f});
+    const float b3 = (c2.w - 12.f) / 3.f;
+    ui.place({c2.x, c2.y, b3, 26.f});
+    if (ui.button("btn_bake_body", "Bake Body UV (1K)").clicked && !busy) {
+        std::vector<std::string> args = {"bake-body", "--resolution", "1024"};
+        if (sel != nullptr && !sel->arrays_path.empty()) {
+            args.push_back("--arrays");
+            args.push_back(sel->arrays_path);
+        }
+        startAction("bake-body", args);
+    }
+    ui.place({c2.x + (b3 + 6.f), c2.y, b3, 26.f});
+    if (ui.button("btn_bake_body_2k", "Bake Body UV (2K)").clicked && !busy) {
+        std::vector<std::string> args = {"bake-body", "--resolution", "2048"};
+        if (sel != nullptr && !sel->arrays_path.empty()) {
+            args.push_back("--arrays");
+            args.push_back(sel->arrays_path);
+        }
+        startAction("bake-body", args);
+    }
+    char av_btn[40];
+    std::snprintf(av_btn, sizeof(av_btn), "Avatar: %s", currentAvatarId());
+    ui.place({c2.x + 2.f * (b3 + 6.f), c2.y, b3, 26.f});
+    if (ui.button("btn_head_avatar", av_btn).clicked) {
+        cycleAvatar(busy);
+    }
+
+    // If head module is disabled (--no-head), hide all head-specific fit/inspector controls!
+    if (!head_on) {
+        return;
+    }
+
+    // Card 3: Legacy / Local Head Fit & Mimic Render (only when head module is enabled)
     const Box c1 = drawGroupCard(
         ui, "card_head_fit",
-        "1. Zaměření 3D hlavy a 4K textury obličeje",
-        "Multi-view fit detailní 3D hlavy z více snímků videa + zapečení 4K UV atlasu obličeje.",
-        {box.x, box.y, box.w, 82.f});
+        "3. Lokální fit hlavy a 3D náhled mimiky (fallback)",
+        "Volitelný lokální fit hlavy, pokud nechceš použít zapečenou banku z /Users/j/AvatarBanks/ výše.",
+        {box.x, cur_y + 86.f, box.w, 80.f});
     const float b2 = (c1.w - 8.f) * 0.5f;
     ui.place({c1.x, c1.y, b2, 26.f});
     if (ui.button("btn_fit_head", "Fit Head + 4K UV").clicked && !busy) {
@@ -1800,44 +1851,12 @@ void AvatarOneApp::drawStepHeadUV(Ui& ui, Box box, bool busy) {
         });
     }
 
-    // Card 2: Full-Body UV Texture Baking
-    const Box c2 = drawGroupCard(
-        ui, "card_body_uv",
-        "2. Zapečení UV textury celého těla z videa",
-        "Přenese reálný vzhled a oblečení z videa na 3D mesh (1K rychlé / 2K detailní). Přepínač mění identitu.",
-        {box.x, box.y + 88.f, box.w, 82.f});
-    const float b3 = (c2.w - 12.f) / 3.f;
-    ui.place({c2.x, c2.y, b3, 26.f});
-    if (ui.button("btn_bake_body", "Bake Body UV (1K)").clicked && !busy) {
-        std::vector<std::string> args = {"bake-body", "--resolution", "1024"};
-        if (sel != nullptr && !sel->arrays_path.empty()) {
-            args.push_back("--arrays");
-            args.push_back(sel->arrays_path);
-        }
-        startAction("bake-body", args);
-    }
-    ui.place({c2.x + (b3 + 6.f), c2.y, b3, 26.f});
-    if (ui.button("btn_bake_body_2k", "Bake Body UV (2K)").clicked && !busy) {
-        std::vector<std::string> args = {"bake-body", "--resolution", "2048"};
-        if (sel != nullptr && !sel->arrays_path.empty()) {
-            args.push_back("--arrays");
-            args.push_back(sel->arrays_path);
-        }
-        startAction("bake-body", args);
-    }
-    char av_btn[40];
-    std::snprintf(av_btn, sizeof(av_btn), "Avatar: %s", currentAvatarId());
-    ui.place({c2.x + 2.f * (b3 + 6.f), c2.y, b3, 26.f});
-    if (ui.button("btn_head_avatar", av_btn).clicked) {
-        cycleAvatar(busy);
-    }
-
-    // Card 3: Head Inspector Mode & Metrics
+    // Card 4: Head Inspector Mode & Metrics
     const Box c3 = drawGroupCard(
         ui, "card_head_insp",
-        "3. Inspekce hlavy v pravém okně a metriky kvality",
-        "Vyber, zda vpravo vidíš celého 3D avatara, detailní render hlavy, 4K UV atlas nebo 3D body.",
-        {box.x, box.y + 176.f, box.w, 108.f});
+        "4. Inspekce hlavy v pravém okně",
+        nullptr,
+        {box.x, cur_y + 172.f, box.w, 84.f});
     const float b4 = (c3.w - 18.f) / 4.f;
     const char* hv_ids[4] = {"hv_3d", "hv_ren", "hv_uv", "hv_pts"};
     const char* hv_lbls[4] = {"3D Viewport", "Head Render", "4K UV Atlas", "3D Points"};
@@ -1851,13 +1870,13 @@ void AvatarOneApp::drawStepHeadUV(Ui& ui, Box box, bool busy) {
     }
     char hbuf[220];
     if (head_summary_.loaded) {
-        std::snprintf(hbuf, sizeof(hbuf), "Hlava [%s]: holdout_lm=%.2f px | sdf=%.2f px | flips=%d | 4K pokrytí=%.1f%% (%d pohledů)",
+        std::snprintf(hbuf, sizeof(hbuf), "Hlava [%s]: holdout_lm=%.2f px | sdf=%.2f px | flips=%d | 4K pokrytí=%.1f%%",
                       head_summary_.subject.c_str(), head_summary_.holdout_lm_px, head_summary_.sdf_px,
-                      head_summary_.flips, head_summary_.bake_coverage * 100.0, head_summary_.n_views);
+                      head_summary_.flips, head_summary_.bake_coverage * 100.0);
     } else {
-        std::snprintf(hbuf, sizeof(hbuf), "Zatím není fit hlavy — klikni 'Fit Head + 4K UV' výše.");
+        std::snprintf(hbuf, sizeof(hbuf), "Aktivní banka hlavy: %s", head_mod_->activeBankLabel().c_str());
     }
-    ui.place({c3.x, c3.y + 32.f, c3.w, 20.f});
+    ui.place({c3.x, c3.y + 30.f, c3.w, 18.f});
     ui.textFont(Font::Label, hbuf, head_summary_.loaded ? Ink::Text : Ink::Hint);
 }
 

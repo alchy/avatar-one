@@ -670,6 +670,8 @@ def export_preview_mesh_bin(
     bone: np.ndarray | None = None,
     girth: np.ndarray | None = None,
     M_view: np.ndarray | None = None,
+    head_bank_dir: pathlib.Path | str | None = None,
+    target_head_to_stature: float | None = None,
 ) -> dict:
     """Vyexportuje 3D animovaný UV mesh v binárním formátu `ITHM` v1 pro přímý real-time OpenGL render v C++ editoru.
 
@@ -710,36 +712,58 @@ def export_preview_mesh_bin(
     V_v[:, :, 2] -= center_xz[1]
     V_v[:, :, 1] -= min_y
 
-    # Volitelné živé přišití detailní 3D hlavy + 3D očí + rohovky + 3D vlasů (pokud existuje head_deformed.npz)
+    # Čisté topologické přišití hlavy z `sdk/head_bridge` přes spliny (`fourier:8`) + Hermite C1 pás (`stitch_head_pack_to_body`).
+    # Procedurální vlasy, oči, rohovka a lokální RBF mimika jsou odstraněny — vše patří do editoru hlavy!
     bin_p = pathlib.Path(out_bin)
     ed_dir = bin_p.parent
     extra_layer_meta: dict = {}
+    V_body_export = V_v
     T_v_body = T_v
     T_uv_body = T_uv
-    head_npz = ed_dir / "head_deformed.npz"
-    tpl_npz = ed_dir / "head_template.npz"
-    head_tex_p = ed_dir / "head_texture.png"
-    head_bump_p = ed_dir / "head_texture_bump.png"
-    if head_npz.is_file() and tpl_npz.is_file() and "head" in mesh.seg_names:
+    if "head" in mesh.seg_names:
         try:
-            from avatar_one.sdk.fit.head.graft import graft_head_to_body
+            from avatar_one.sdk.head_bridge import NeckFitParams, load_head_pack, stitch_head_pack_to_body
             from avatar_one.sdk.fit.texture.preview_layers import (
-                build_eye_and_cornea_meshes,
-                build_hair_shell,
-                generate_eye_iris_textures,
-                generate_hair_textures,
                 match_head_skin_to_body,
-                write_head_expression_bin,
                 write_ithm_v1,
             )
 
-            hd = np.load(str(head_npz), allow_pickle=True)
-            ht = np.load(str(tpl_npz), allow_pickle=True)
-            Vh_raw = np.asarray(hd["positions"], dtype=np.float64)
-            Fh_raw = np.asarray(hd["triangles"], dtype=np.int32)
-            uv_h_raw = np.asarray(ht["uv"], dtype=np.float64) if "uv" in ht else None
+            # Pokud `head_bank_dir` ukazuje na připravenou fitovanou hlavu (`fitted_head.json` z run-gui-head.sh),
+            # načteme její bank_dir, scale_override, neck_y_offset_mm a vyladěné NeckFitParams!
+            fit_params = NeckFitParams()
+            scale_override_use = 1.0
+            neck_y_offset_use = 0.0
+            resolved_bank_dir = head_bank_dir
+            if head_bank_dir is not None:
+                fh_json = pathlib.Path(head_bank_dir) / "fitted_head.json"
+                if fh_json.is_file():
+                    try:
+                        fh_doc = json.loads(fh_json.read_text(encoding="utf-8"))
+                        if fh_doc.get("bank_dir"):
+                            resolved_bank_dir = fh_doc["bank_dir"]
+                        scale_override_use = float(fh_doc.get("scale_override", 1.0))
+                        neck_y_offset_use = float(fh_doc.get("neck_y_offset_mm", 0.0)) * 1e-3
+                        nfd = fh_doc.get("params") or {}
+                        fit_params = NeckFitParams(
+                            **{k: nfd[k] for k in NeckFitParams.__dataclass_fields__ if k in nfd}
+                        )
+                    except Exception:
+                        pass
 
-            # Rest póza těla a kostí krku/hlavy pro exaktní přišití v lokálním rámu kosti `head`
+            pack = load_head_pack(resolved_bank_dir)
+            if scale_override_use == 1.0 and neck_y_offset_use == 0.0:
+                nfp_path = ed_dir / "neck_fit_params.json"
+                if not nfp_path.is_file():
+                    nfp_path = pathlib.Path("data/derived/editor/neck_fit_params.json")
+                if nfp_path.is_file():
+                    try:
+                        nfd = json.loads(nfp_path.read_text(encoding="utf-8"))
+                        fit_params = NeckFitParams(
+                            **{k: nfd[k] for k in NeckFitParams.__dataclass_fields__ if k in nfd}
+                        )
+                    except Exception:
+                        pass
+
             h_seg = mesh.seg_names.index("head")
             n_seg = mesh.seg_names.index("neck") if "neck" in mesh.seg_names else h_seg
             eye1 = torch.eye(3, dtype=torch.float32)[None]
@@ -750,108 +774,115 @@ def export_preview_mesh_bin(
             with torch.no_grad():
                 V_rest = mesh.vertices(eye1, z1, mesh.q_rest[None], H1, bone=b1, girth=g1)[0].cpu().numpy()
                 R_h0_all, P_h0_all, _ = mesh.k.fk(eye1, z1, mesh.q_rest[None], H1, bone=b1)
-                R_h0 = R_h0_all[0, h_seg].cpu().numpy().astype(np.float64)
-                P_h0 = P_h0_all[0, h_seg].cpu().numpy().astype(np.float64)
-                R_n0 = R_h0_all[0, n_seg].cpu().numpy().astype(np.float64)
-                P_n0 = P_h0_all[0, n_seg].cpu().numpy().astype(np.float64)
+                R0_all = R_h0_all[0].cpu().numpy().astype(np.float64)   # (B, 3, 3)
+                P0_all = P_h0_all[0].cpu().numpy().astype(np.float64)   # (B, 3)
+                P_h0 = P0_all[h_seg]
+                P_n0 = P0_all[n_seg]
+            W_rig = mesh.W.cpu().numpy().astype(np.float64)            # (N_body, B)
 
-            graft_kwargs: dict = {"body_uv": T_uv, "head_uv": uv_h_raw}
-            graft_params = inspect.signature(graft_head_to_body).parameters
-            if "neck_joint_pos" in graft_params:
-                graft_kwargs["neck_joint_pos"] = P_n0
-            if "head_joint_pos" in graft_params:
-                graft_kwargs["head_joint_pos"] = P_h0
-            gr = graft_head_to_body(V_rest, T_v, Vh_raw, Fh_raw, **graft_kwargs)
-            T_v_body = gr.body_triangles
-            T_uv_body = gr.body_uv if gr.body_uv is not None else T_uv
+            st = stitch_head_pack_to_body(
+                V_rest,
+                T_v,
+                T_uv,
+                pack,
+                neck_joint_pos=P_n0,
+                head_joint_pos=P_h0,
+                body_skin_weights=W_rig,
+                head_bone_index=h_seg,
+                target_head_to_stature=target_head_to_stature,
+                scale_override=scale_override_use,
+                neck_y_offset_m=neck_y_offset_use,
+                fit_params=fit_params,
+            )
+            att = st.attached
+            na = len(att.cut_body.V)
+            nb = len(att.cut_part.V)
 
-            R_ht = Rp_np[:, h_seg, :, :].astype(np.float64)  # (T, 3, 3)
-            P_ht = Pp_np[:, h_seg, :].astype(np.float64)     # (T, 3)
-            R_nt = Rp_np[:, n_seg, :, :].astype(np.float64)
-            P_nt = Pp_np[:, n_seg, :].astype(np.float64)
-
-            # Čistý blend neck->head přes [y_cut, y_cut + 0.045] podle skutečného řezu krku
-            y_cut = float(gr.y_cut_m)
-
-            def _anim_head_layer(V_rest_layer: np.ndarray, blend_neck: bool = False) -> np.ndarray:
-                V_r = np.asarray(V_rest_layer, dtype=np.float64)
-                vh_loc = (V_r - P_h0[None, :]) @ R_h0
-                vh_w = np.einsum("tij,nj->tni", R_ht, vh_loc) + P_ht[:, None, :]
-                if blend_neck and n_seg != h_seg:
-                    vn_loc = (V_r - P_n0[None, :]) @ R_n0
-                    vn_w = np.einsum("tij,nj->tni", R_nt, vn_loc) + P_nt[:, None, :]
-                    t_b = np.clip((V_r[:, 1] - y_cut) / 0.045, 0.0, 1.0)
-                    w_h = (t_b * t_b * (3.0 - 2.0 * t_b))[None, :, None]
-                    v_w = w_h * vh_w + (1.0 - w_h) * vn_w
-                else:
-                    v_w = vh_w
+            def _to_view(v_w: np.ndarray) -> np.ndarray:
                 v_v = np.einsum("ij,tnj->tni", M_view, v_w).astype(np.float32)
                 v_v[:, :, 0] -= center_xz[0]
                 v_v[:, :, 2] -= center_xz[1]
                 v_v[:, :, 1] -= min_y
                 return v_v
 
-            head_tex_use = head_tex_p
-            if head_tex_p.is_file() and texture_path and pathlib.Path(texture_path).is_file():
-                head_tex_use = match_head_skin_to_body(
-                    head_tex_p, pathlib.Path(texture_path), ed_dir / "head_texture_matched.png", blend=0.65
-                )
-            if head_tex_use.is_file() and not head_bump_p.is_file():
-                hb_bgr = cv2.imread(str(head_tex_use), cv2.IMREAD_COLOR)
-                if hb_bgr is not None:
-                    cv2.imwrite(str(head_bump_p), generate_body_bump_map(hb_bgr))
+            # Jednotný plno-kostrový skinning přes VŠECHNY kosti (att.W) pro celou svařenou síť (tělo + pás + hlava)
+            # -> nulový schod mezi DQS krkem těla, Hermite C1 pásem a hlavou při jakémkoli záklonu/předklonu!
+            Rt_all = Rp_np.astype(np.float64)                          # (T, B, 3, 3)
+            Pt_all = Pp_np.astype(np.float64)                          # (T, B, 3)
+            M_R = np.einsum("tbij,bkj->tbik", Rt_all, R0_all)          # (T, B, 3, 3): R_t @ R_0^T
+            M_t = Pt_all - np.einsum("tbij,bj->tbi", M_R, P0_all)      # (T, B, 3)
 
-            # 1) Detailní 3D hlava (s plynulým skinningem krku neck->head + sjednoceným tónem pleti)
+            V_att = att.V.astype(np.float64)                           # (N_tot, 3)
+            W_att = att.W.astype(np.float64)                           # (N_tot, B)
+            # Optimalizace: pro každý vrchol spočteme jen aktivní kosti (max 4 nenulové váhy)
+            N_tot = len(V_att)
+            V_welded_w = np.zeros((T, N_tot, 3), dtype=np.float64)
+            for bi in range(W_att.shape[1]):
+                wb = W_att[:, bi]
+                idx_b = np.flatnonzero(wb > 1e-6)
+                if len(idx_b) == 0:
+                    continue
+                vb_t = np.einsum("tij,nj->tni", M_R[:, bi], V_att[idx_b]) + M_t[:, bi, None, :]
+                V_welded_w[:, idx_b, :] += wb[None, idx_b, None] * vb_t
+
+            # Tělo + hustý přesíťovaný pás krku (`part != 2`) a hlava (`part == 2`) sdílejí exaktně vrcholy na švu -> 0 otevřených hran!
+            V_body_export = _to_view(V_welded_w)
+            m_body = att.part != 2
+            m_head = att.part == 2
+            T_v_body = att.T[m_body].astype(np.int32)
+            T_v_head = att.T[m_head].astype(np.int32)
+            if st.all_uv is not None and len(st.all_uv) == len(att.T):
+                T_uv_body = st.all_uv[m_body]
+                T_uv_head = st.all_uv[m_head]
+            else:
+                T_uv_body = np.concatenate([st.body_uv_cut, st.band_uv], axis=0)
+                T_uv_head = st.head_uv_cut
+
+            # Spojené hladké normály přes celou svařenou topologii att.T (tělo + hustý pás + hlava) -> nulový šev stínování!
+            T_welded = att.T.astype(np.int32)
+            N_welded = np.zeros_like(V_body_export, dtype=np.float32)
+            wi0, wi1, wi2 = T_welded[:, 0], T_welded[:, 1], T_welded[:, 2]
+            for ti in range(T):
+                Vt = V_body_export[ti]
+                fn = np.cross(Vt[wi1] - Vt[wi0], Vt[wi2] - Vt[wi0])
+                fn /= np.maximum(np.linalg.norm(fn, axis=-1, keepdims=True), 1e-8)
+                nt = np.zeros_like(Vt, dtype=np.float32)
+                np.add.at(nt, wi0, fn)
+                np.add.at(nt, wi1, fn)
+                np.add.at(nt, wi2, fn)
+                nt /= np.maximum(np.linalg.norm(nt, axis=-1, keepdims=True), 1e-8)
+                N_welded[ti] = nt
+            N_body_override = N_welded
+            N_head_override = N_welded
+
+            head_tex_use = pack.color_png
+            if head_tex_use is not None and head_tex_use.is_file() and texture_path and pathlib.Path(texture_path).is_file():
+                head_tex_use = match_head_skin_to_body(
+                    head_tex_use, pathlib.Path(texture_path), ed_dir / "head_texture_matched.png", blend=0.55
+                )
+            head_bump_use = pack.bump_png
+
             head_bin = ed_dir / "preview_head.bin"
-            V_head_seq = _anim_head_layer(gr.head_positions, blend_neck=True)
-            uv_h_out = gr.head_uv if gr.head_uv is not None else np.zeros((len(gr.head_triangles), 3, 2), dtype=np.float32)
             write_ithm_v1(
-                V_head_seq, gr.head_triangles, uv_h_out, head_bin,
-                fps=float(clip.fps), texture_path=head_tex_use, bump_path=head_bump_p,
+                V_body_export, T_v_head, T_uv_head, head_bin,
+                fps=float(clip.fps), texture_path=head_tex_use, bump_path=head_bump_use,
+                N_override=N_head_override,
             )
             extra_layer_meta["head_mesh_bin"] = str(head_bin.resolve())
-
-            # 1b) C2 Wendland mimické blendshapy (jaw, smile, brow, blink) pro živý 60fps OpenGL!
-            # R_head_view[t] převádí delta vektor z rest prostoru hlavy přímo do pohledového OpenGL prostoru
-            R_hv_seq = np.einsum("ij,tjk,kl->til", M_view, R_ht, R_h0.T).astype(np.float32)
-            expr_bin = ed_dir / "preview_head_expr.bin"
-            write_head_expression_bin(gr.head_positions, gr.head_triangles, uv_h_out, R_hv_seq, expr_bin)
-            extra_layer_meta["head_expr_bin"] = str(expr_bin.resolve())
-
-            # 2) 3D oční bulvy + 3) Mokrá rohovka (`Shading::Cornea`)
-            (ev, et, euv), (cv_m, ct_m, cuv_m) = build_eye_and_cornea_meshes(gr.head_positions)
-            eye_tex_p, eye_bump_p = generate_eye_iris_textures(ed_dir)
-            eyes_bin = ed_dir / "preview_eyes.bin"
-            write_ithm_v1(
-                _anim_head_layer(ev), et, euv, eyes_bin,
-                fps=float(clip.fps), texture_path=eye_tex_p, bump_path=eye_bump_p,
-            )
-            extra_layer_meta["eyes_mesh_bin"] = str(eyes_bin.resolve())
-
-            cornea_bin = ed_dir / "preview_cornea.bin"
-            write_ithm_v1(
-                _anim_head_layer(cv_m), ct_m, cuv_m, cornea_bin,
-                fps=float(clip.fps),
-            )
-            extra_layer_meta["cornea_mesh_bin"] = str(cornea_bin.resolve())
-
-            # 4) 3D objemová skořepina vlasů
-            hair_data = build_hair_shell(gr.head_positions, gr.head_triangles)
-            if hair_data is not None:
-                hv, ht_f, huv = hair_data
-                hair_tex_p, hair_bump_p = generate_hair_textures(ed_dir, head_tex_path=head_tex_p)
-                hair_bin = ed_dir / "preview_hair.bin"
-                write_ithm_v1(
-                    _anim_head_layer(hv), ht_f, huv, hair_bin,
-                    fps=float(clip.fps), texture_path=hair_tex_p, bump_path=hair_bump_p,
-                )
-                extra_layer_meta["hair_mesh_bin"] = str(hair_bin.resolve())
+            extra_layer_meta["head_bank_id"] = pack.info.id
+            extra_layer_meta["head_scale"] = st.report.scale_applied
+            extra_layer_meta["head_height_to_stature"] = st.report.head_height_to_stature
+            extra_layer_meta["seam_open_edges"] = st.seam_open_edges
+            extra_layer_meta["seam_dihedral_mean_deg"] = st.seam_dihedral_mean_deg
+            extra_layer_meta["seam_dihedral_max_deg"] = st.seam_dihedral_max_deg
         except Exception as exc:
-            msg = f"Head grafting failed in export_preview_mesh_bin ({type(exc).__name__}: {exc}); falling back to body-only mesh."
+            msg = f"Spline HeadPack stitching failed in export_preview_mesh_bin ({type(exc).__name__}: {exc}); falling back to body-only mesh."
             _LOG.warning(msg)
             warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            V_body_export = V_v
             T_v_body = T_v
             T_uv_body = T_uv
+            N_body_override = None
             extra_layer_meta = {}
 
     tex_resolved = str(pathlib.Path(texture_path).resolve()) if texture_path else ""
@@ -868,9 +899,10 @@ def export_preview_mesh_bin(
 
     from avatar_one.sdk.fit.texture.preview_layers import write_ithm_v1 as _write_body
     return _write_body(
-        V_v, T_v_body, T_uv_body, bin_p,
+        V_body_export, T_v_body, T_uv_body, bin_p,
         fps=float(clip.fps),
         texture_path=tex_resolved,
         bump_path=bump_resolved,
         extra_meta=extra_layer_meta,
+        N_override=locals().get("N_body_override", None),
     )

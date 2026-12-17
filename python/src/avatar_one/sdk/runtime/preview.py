@@ -638,6 +638,7 @@ def export_clip_preview(
     video_path: pathlib.Path | str | None = None,
     bone_shape: np.ndarray | None = None,
     girth_shape: np.ndarray | None = None,
+    head_bank_dir: pathlib.Path | str | None = None,
 ) -> dict:
     """Vyexportuje 3D klouby, objemové kapsle těla, 2D konturu a volitelně video overlay do `ithaca-preview/1`."""
     out_path = pathlib.Path(out_path)
@@ -778,11 +779,20 @@ def export_clip_preview(
                         bone=b_sh, girth=g_sh, M_view=M_view,
                         label=label or clip.solver,
                     )
+            target_head_ratio = None
+            try:
+                from avatar_one.sdk.head_bridge import estimate_head_ratio_from_masks
+                target_head_ratio = estimate_head_ratio_from_masks(render_stats.get("gt_masks"))
+            except Exception:
+                target_head_ratio = None
+
             mesh_bin_p = out_dir_p / "preview_mesh.bin"
             export_preview_mesh_bin(
                 rig_p_uv, clip, mesh_bin_p,
                 texture_path=body_uv_path if body_uv_path.is_file() else None,
                 bone=b_sh, girth=g_sh, M_view=M_view,
+                head_bank_dir=head_bank_dir,
+                target_head_to_stature=target_head_ratio,
             )
             mesh_meta_file = str(mesh_bin_p.with_suffix(".json").resolve())
         except Exception:

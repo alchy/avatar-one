@@ -28,6 +28,7 @@ def write_ithm_v1(
     texture_path: pathlib.Path | str | None = None,
     bump_path: pathlib.Path | str | None = None,
     extra_meta: dict | None = None,
+    N_override: np.ndarray | None = None,
 ) -> dict:
     """Write `(T, N_orig, 3)` + `(Nt, 3)` + `(Nt, 3, 2)` into binary `ITHM` v1 + `.json` metadata."""
     T = int(V_seq.shape[0])
@@ -37,19 +38,22 @@ def write_ithm_v1(
     if T_uv.ndim == 2:
         T_uv = T_uv[T_v]  # (Nt, 3, 2)
 
-    # Smooth vertex normals across original topology (seamless across UV cuts)
-    N_orig = np.zeros_like(V_seq, dtype=np.float32)
-    i0, i1, i2 = T_v[:, 0], T_v[:, 1], T_v[:, 2]
-    for t in range(T):
-        Vt = V_seq[t]
-        fn = np.cross(Vt[i1] - Vt[i0], Vt[i2] - Vt[i0])
-        fn /= np.maximum(np.linalg.norm(fn, axis=-1, keepdims=True), 1e-8)
-        nt = np.zeros_like(Vt, dtype=np.float32)
-        np.add.at(nt, i0, fn)
-        np.add.at(nt, i1, fn)
-        np.add.at(nt, i2, fn)
-        nt /= np.maximum(np.linalg.norm(nt, axis=-1, keepdims=True), 1e-8)
-        N_orig[t] = nt
+    # Smooth vertex normals across original topology (seamless across UV cuts and stitched seams)
+    if N_override is not None:
+        N_orig = np.asarray(N_override, dtype=np.float32)
+    else:
+        N_orig = np.zeros_like(V_seq, dtype=np.float32)
+        i0, i1, i2 = T_v[:, 0], T_v[:, 1], T_v[:, 2]
+        for t in range(T):
+            Vt = V_seq[t]
+            fn = np.cross(Vt[i1] - Vt[i0], Vt[i2] - Vt[i0])
+            fn /= np.maximum(np.linalg.norm(fn, axis=-1, keepdims=True), 1e-8)
+            nt = np.zeros_like(Vt, dtype=np.float32)
+            np.add.at(nt, i0, fn)
+            np.add.at(nt, i1, fn)
+            np.add.at(nt, i2, fn)
+            nt /= np.maximum(np.linalg.norm(nt, axis=-1, keepdims=True), 1e-8)
+            N_orig[t] = nt
 
     flat_v = T_v.reshape(-1).astype(np.int64)
     flat_uv = np.clip(T_uv.reshape(-1, 2), 0.0, 1.0).astype(np.float32)

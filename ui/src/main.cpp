@@ -14,15 +14,24 @@ int main(int argc, char** argv) {
     if (const char* py = std::getenv("AVATAR_ONE_PYTHON"); py != nullptr && py[0] != '\0') {
         cfg.python_exe = py;
     }
+    bool enable_head = true;
+    if (const char* h = std::getenv("AVATAR_ONE_HEAD"); h != nullptr && std::string(h) == "0") {
+        enable_head = false;
+    }
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] != nullptr && std::string(argv[i]) == "--no-head") {
+            enable_head = false;
+        }
+    }
     ithaca::gui::AppSpec spec;
     spec.app_id = "avatar-one-gui";
-    spec.title = "Avatar One - Unified SDK GUI";
+    spec.title = enable_head ? "Avatar One - Unified SDK GUI" : "Avatar One - Body & Motion Editor (--no-head)";
     spec.width = 1280;
     spec.height = 800;
     return ithaca::gui::runApp(
         spec,
-        [cfg](ithaca::gui::AppServices& services) {
-            return std::make_unique<avatar_one::ui::AvatarOneApp>(services, cfg);
+        [cfg, enable_head](ithaca::gui::AppServices& services) {
+            return std::make_unique<avatar_one::ui::AvatarOneApp>(services, cfg, enable_head);
         },
         argc,
         argv);

@@ -1,0 +1,555 @@
+{
+  "artifact": 1,
+  "format": "ithaca-head-shape",
+  "version": 1,
+  "revision": 9,
+  "status": "final",
+  "updated": "2026-12-17T06:06:13Z",
+  "fingerprint": "r9-2221691a",
+  "producer": {
+    "app": "ithaca-editor-fit-runner",
+    "lib": "0.1.0",
+    "module": "eye",
+    "module_version": "0.1.0"
+  },
+  "inputs": [
+    {
+      "fingerprint": "r3-5bb7d200",
+      "format": "ithaca-head-template",
+      "path": "../template/template.artifact.json",
+      "revision": 3,
+      "role": "template",
+      "version": 1
+    }
+  ],
+  "files": [
+    {
+      "bytes": 1173223,
+      "fingerprint": "4351a88e",
+      "name": "mesh",
+      "path": "head_shape.r9.mesh.msgpack"
+    }
+  ],
+  "data": {
+    "anchors": [],
+    "axes": "x_left_y_up_z_forward",
+    "base_topology_id": "head1919_eye_graft_v1",
+    "base_vertex_count": 14062,
+    "fit": {
+      "camera_fx": 1506.9,
+      "cap_m": 0.016,
+      "fitted_anchor_ids": [
+        "alare_l",
+        "alare_r",
+        "brow_arch_l",
+        "brow_arch_r",
+        "brow_tail_l",
+        "brow_tail_r",
+        "chin_line_c",
+        "chin_line_l",
+        "chin_line_r",
+        "ear_base_l",
+        "ear_base_r",
+        "ear_l",
+        "ear_r",
+        "endocanthion_l",
+        "endocanthion_r",
+        "euryon_l",
+        "euryon_r",
+        "exocanthion_l",
+        "exocanthion_r",
+        "forehead_l",
+        "forehead_r",
+        "glabella",
+        "gonion_l",
+        "gonion_r",
+        "lower_lid_mid_l",
+        "lower_lid_mid_r",
+        "menton",
+        "nasion",
+        "nasion_skin",
+        "nose_tip",
+        "orbitale_l",
+        "orbitale_r",
+        "pogonion",
+        "preauricular_l",
+        "preauricular_r",
+        "rhinion_skin",
+        "subnasale",
+        "supraorbitale_l",
+        "supraorbitale_r",
+        "upper_lid_apex_l",
+        "upper_lid_apex_r",
+        "vertex",
+        "zygion_l",
+        "zygion_r"
+      ],
+      "iterations": 2111,
+      "outer_rounds": 3,
+      "passages_used": {
+        "approved": true,
+        "bypass_preselect": false,
+        "fit_kind": "head",
+        "frames_count": 115,
+        "min_score_threshold": 0.4,
+        "passage_ids": [
+          "101-shortclip-pose-mode_head_p001",
+          "101-shortclip-pose-mode_head_p003",
+          "101-shortclip-pose-mode_head_p005",
+          "101-shortclip-pose-mode_head_p007"
+        ],
+        "passages_count": 4,
+        "score_mean": 0.7074,
+        "score_min": 0.7782
+      },
+      "skull_scale": [
+        0.94822,
+        0.99335,
+        1.04911
+      ],
+      "sources": [
+        "101-shortclip-pose-mode"
+      ],
+      "spectrogram_correction": {
+        "accepted": false,
+        "clean_rms_iod_after": 8.2413,
+        "clean_rms_iod_before": 8.2413,
+        "clean_rms_mm_after": 5.1496,
+        "clean_rms_mm_before": 5.1496,
+        "delta_theta_by_param": {
+          "alare_l.x": 0.000105,
+          "alare_l.y": -0.000465,
+          "alare_l.z": -0.000143,
+          "brow_arch_l.y": -0.000756,
+          "brow_arch_l.z": 0.000114,
+          "brow_tail_l.x": -0.00011,
+          "brow_tail_l.z": -0.000243,
+          "chin_line_c.y": 0.006284,
+          "chin_line_c.z": -0.001504,
+          "chin_line_l.x": 0.000301,
+          "chin_line_l.y": 0.007011,
+          "chin_line_l.z": -0.001155,
+          "ear_base_l.x": -0.000324,
+          "ear_base_l.y": 0.002111,
+          "ear_base_l.z": -0.00018,
+          "ear_l.x": -0.0,
+          "ear_l.y": 0.000817,
+          "ear_l.z": 0.000814,
+          "endocanthion_l.x": -0.000134,
+          "endocanthion_l.y": 0.000144,
+          "endocanthion_l.z": -1.5e-05,
+          "euryon_l.x": 0.009614,
+          "euryon_l.y": 5.7e-05,
+          "exocanthion_l.x": 2e-06,
+          "exocanthion_l.y": 0.000157,
+          "exocanthion_l.z": 0.000122,
+          "forehead_c.y": 0.000118,
+          "forehead_c.z": -0.000366,
+          "forehead_l.x": -5.4e-05,
+          "forehead_l.y": -7.3e-05,
+          "forehead_l.z": 6.8e-05,
+          "glabella.y": 0.000211,
+          "glabella.z": 1.8e-05,
+          "gonion_l.x": 0.000417,
+          "gonion_l.y": 0.007209,
+          "gonion_l.z": 0.00103,
+          "lower_lid_mid_l.y": -0.000109,
+          "menton.y": 0.000171,
+          "menton.z": 9.7e-05,
+          "nasion.y": -0.000658,
+          "nasion.z": 0.000115,
+          "nasion_skin.y": -4e-06,
+          "nasion_skin.z": -0.000168,
+          "nose_tip.y": 6.6e-05,
+          "nose_tip.z": -0.000193,
+          "opisthocranion.y": 7.5e-05,
+          "opisthocranion.z": -4e-06,
+          "orbitale_l.y": -0.000198,
+          "orbitale_l.z": -0.000339,
+          "pogonion.y": -9.4e-05,
+          "pogonion.z": -0.000196,
+          "preauricular_l.x": 0.007436,
+          "preauricular_l.y": -0.000498,
+          "preauricular_l.z": 0.000172,
+          "rhinion_skin.y": 0.000154,
+          "rhinion_skin.z": -8.7e-05,
+          "scale_x": 0.0,
+          "scale_y": 0.0,
+          "scale_z": 0.0,
+          "subnasale.y": -0.000132,
+          "subnasale.z": -0.000169,
+          "supraorbitale_l.y": -0.000376,
+          "supraorbitale_l.z": 0.000103,
+          "upper_lid_apex_l.y": -1e-06,
+          "vertex.y": 0.000279,
+          "vertex.z": -0.000194,
+          "zygion_l.x": 0.001353,
+          "zygion_l.y": -0.000124,
+          "zygion_l.z": 0.000166
+        },
+        "delta_theta_norm": 0.017426,
+        "holdout_after": {
+          "contour_mean_mm": 5.873,
+          "contour_mean_pct_iod": 9.1578,
+          "flipped_triangles": 0,
+          "frames": 9,
+          "holdout_source": "control",
+          "landmarks_pct_iod": 7.744,
+          "max_lr_asym_mm": 0.0,
+          "max_second_diff_kink": 0.00056,
+          "max_tangent_break_deg": 13.333,
+          "penetrating_vertices": 0,
+          "spec_clean_rms_iod": 8.1232
+        },
+        "holdout_before": {
+          "contour_mean_mm": 6.1192,
+          "contour_mean_pct_iod": 9.5436,
+          "flipped_triangles": 0,
+          "frames": 9,
+          "holdout_source": "control",
+          "landmarks_pct_iod": 7.6227,
+          "max_lr_asym_mm": 0.0,
+          "max_second_diff_kink": 0.00059,
+          "max_tangent_break_deg": 12.013,
+          "penetrating_vertices": 0,
+          "spec_clean_rms_iod": 8.212
+        },
+        "outliers_flagged": 15,
+        "reason": "no_holdout_improvement (contour 6.119->5.873 mm, lm 7.623->7.744%, spec 8.21->8.12%)",
+        "status": "rejected",
+        "training": {
+          "best_val_loss": 0.05568,
+          "epochs": 240,
+          "final_train_loss": 0.05401,
+          "init_val_loss": 0.27353,
+          "n_samples": 520,
+          "seed": 42,
+          "train_seconds": 0.234
+        }
+      }
+    },
+    "fit_history": [
+      {
+        "label": "pose_init",
+        "landmarks_pct_iod": 7.09,
+        "outline_mean_mm": 7.976,
+        "step": 0
+      },
+      {
+        "label": "round_1",
+        "landmarks_pct_iod": 7.955,
+        "outline_mean_mm": 6.976,
+        "step": 1
+      },
+      {
+        "label": "round_2",
+        "landmarks_pct_iod": 7.666,
+        "outline_mean_mm": 6.247,
+        "step": 2
+      },
+      {
+        "label": "round_3",
+        "landmarks_pct_iod": 7.561,
+        "outline_mean_mm": 6.038,
+        "step": 3
+      },
+      {
+        "label": "converged",
+        "landmarks_pct_iod": 7.672,
+        "outline_mean_mm": 5.712,
+        "step": 4
+      }
+    ],
+    "fit_stage": "eye_grafted",
+    "integrity": {
+      "flipped_triangles": 0,
+      "min_area_ratio": 1.0,
+      "ok": true,
+      "penetrating_vertices": 0
+    },
+    "live_metrics": {
+      "flipped_triangles": 0,
+      "landmarks_pct_iod": 7.672,
+      "outline_mean_mm": 5.712,
+      "outline_p90_mm": 10.148,
+      "penetrating_vertices": 0,
+      "threads": 6
+    },
+    "metrics": {
+      "contour_error_mm": {
+        "after": 5.712,
+        "before": 7.976,
+        "median_after": 4.981,
+        "median_before": 8.749,
+        "p90_after": 10.148,
+        "p90_before": 11.098
+      },
+      "contour_error_pct_iod": {
+        "after": 8.906,
+        "before": 11.765,
+        "median_after": 7.763,
+        "median_before": 12.953,
+        "p90_after": 15.912,
+        "p90_before": 16.367
+      },
+      "error_pct_iod": {
+        "after": 7.672,
+        "before": 7.09,
+        "control_after": 7.688,
+        "control_before": 7.062
+      },
+      "frames_control": 9,
+      "frames_fit": 27
+    },
+    "mirror": {
+      "enabled": true,
+      "plane_x": 0.0
+    },
+    "mouth_rest_applied": true,
+    "pure_quad_topology": true,
+    "quad_count": 14286,
+    "region_names": [
+      "face",
+      "cranium",
+      "ear_l",
+      "ear_r",
+      "neck",
+      "inner",
+      "lid_l",
+      "lid_r",
+      "eyeball_l",
+      "eyeball_r",
+      "lashes_l",
+      "lashes_r"
+    ],
+    "skull": {
+      "jaw_joint": {
+        "axis": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "axis_point": [
+          0.0,
+          0.024214,
+          0.021958
+        ],
+        "glide_per_rad_m": 0.012,
+        "lateral_range_m": [
+          -0.005,
+          0.005
+        ],
+        "measured_from": "mesh",
+        "open_range_rad": [
+          0.0,
+          0.44
+        ],
+        "protrusion_range_m": [
+          -0.002,
+          0.008
+        ]
+      },
+      "landmarks": {
+        "condylion_l": [
+          0.054892,
+          0.024214,
+          0.021958
+        ],
+        "condylion_r": [
+          -0.054892,
+          0.024214,
+          0.021958
+        ],
+        "coronion_l": [
+          0.050609,
+          0.018132,
+          0.05831
+        ],
+        "coronion_r": [
+          -0.050609,
+          0.018132,
+          0.05831
+        ],
+        "ectoconchion_l": [
+          0.052456,
+          0.049851,
+          0.074053
+        ],
+        "ectoconchion_r": [
+          -0.052456,
+          0.049851,
+          0.074053
+        ],
+        "euryon_l": [
+          0.070247,
+          0.069699,
+          -0.007791
+        ],
+        "euryon_r": [
+          -0.070247,
+          0.069699,
+          -0.007791
+        ],
+        "frontotemporale_l": [
+          0.047296,
+          0.052319,
+          0.086693
+        ],
+        "frontotemporale_r": [
+          -0.047296,
+          0.052319,
+          0.086693
+        ],
+        "glabella": [
+          0.0,
+          0.048508,
+          0.101572
+        ],
+        "gnathion": [
+          0.0,
+          -0.064224,
+          0.09674
+        ],
+        "gonion_l": [
+          0.033389,
+          -0.023811,
+          0.03104
+        ],
+        "gonion_r": [
+          -0.033389,
+          -0.023811,
+          0.03104
+        ],
+        "infradentale": [
+          0.0,
+          -0.044754,
+          0.09579
+        ],
+        "mentale_l": [
+          0.021503,
+          -0.044889,
+          0.093798
+        ],
+        "mentale_r": [
+          -0.021503,
+          -0.044889,
+          0.093798
+        ],
+        "menton": [
+          0.0,
+          -0.064367,
+          0.091255
+        ],
+        "nasion": [
+          0.0,
+          0.038136,
+          0.100435
+        ],
+        "nasospinale": [
+          0.0,
+          -0.008313,
+          0.104076
+        ],
+        "opisthocranion": [
+          0.0,
+          0.05987,
+          -0.083077
+        ],
+        "orbitale_l": [
+          0.026472,
+          0.020752,
+          0.091183
+        ],
+        "orbitale_r": [
+          -0.026472,
+          0.020752,
+          0.091183
+        ],
+        "pogonion": [
+          -0.0,
+          -0.049436,
+          0.10094
+        ],
+        "porion_l": [
+          0.062678,
+          0.030391,
+          0.01517
+        ],
+        "porion_r": [
+          -0.062678,
+          0.030391,
+          0.01517
+        ],
+        "prosthion": [
+          0.0,
+          -0.016549,
+          0.106086
+        ],
+        "rhinion": [
+          0.0,
+          0.021319,
+          0.10825
+        ],
+        "supraorbitale_l": [
+          0.02441,
+          0.055917,
+          0.099133
+        ],
+        "supraorbitale_r": [
+          -0.02441,
+          0.055917,
+          0.099133
+        ],
+        "vertex": [
+          0.0,
+          0.130826,
+          0.009682
+        ],
+        "zygion_l": [
+          0.06235,
+          0.027919,
+          0.036729
+        ],
+        "zygion_r": [
+          -0.06235,
+          0.027919,
+          0.036729
+        ],
+        "zygomaxillare_l": [
+          0.04216,
+          0.014367,
+          0.086838
+        ],
+        "zygomaxillare_r": [
+          -0.04216,
+          0.014367,
+          0.086838
+        ]
+      },
+      "scale": {
+        "bigonial_width": 0.066778,
+        "bizygomatic_width": 0.1247,
+        "change_pct": {
+          "bigonial_width": -31.03,
+          "bizygomatic_width": -7.95,
+          "glabella_opisthocranion": 4.89,
+          "nasion_gnathion": -2.44
+        },
+        "glabella_opisthocranion": 0.184998,
+        "nasion_gnathion": 0.102427
+      },
+      "topology_id": "e5ed793a0461df59"
+    },
+    "tissue": {
+      "at_limit_vertices": 117,
+      "changed_vertices": 2423,
+      "max_change_m": 0.007449,
+      "mean_change_m": 0.00023,
+      "penetrating_vertices": 0
+    },
+    "topology_id": "head1919_eye_graft_v1",
+    "triangle_count": 28572,
+    "units": "m",
+    "vertex_count": 14314
+  }
+}

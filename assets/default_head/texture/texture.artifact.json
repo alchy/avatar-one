@@ -1,0 +1,246 @@
+{
+  "artifact": 1,
+  "format": "ithaca-texture",
+  "version": 1,
+  "revision": 1,
+  "status": "final",
+  "updated": "2026-12-17T06:06:14Z",
+  "fingerprint": "r1-27144d3b",
+  "producer": {
+    "app": "ithaca-editor-fit-runner",
+    "lib": "0.1.0",
+    "module": "eye",
+    "module_version": "0.1.0"
+  },
+  "inputs": [
+    {
+      "fingerprint": "r9-2221691a",
+      "format": "ithaca-head-shape",
+      "path": "../head_fit/head_shape.artifact.json",
+      "revision": 9,
+      "role": "head",
+      "version": 1
+    },
+    {
+      "fingerprint": "r1-77e334fa",
+      "format": "ithaca-uv-layout",
+      "path": "../uv_canvas/uv_layout.artifact.json",
+      "revision": 1,
+      "role": "layout",
+      "version": 1
+    }
+  ],
+  "files": [
+    {
+      "bytes": 532739,
+      "fingerprint": "f44efd94",
+      "name": "color",
+      "path": "texture.r1.color.png"
+    },
+    {
+      "bytes": 315883,
+      "fingerprint": "875eca04",
+      "name": "bump",
+      "path": "texture.r1.bump.png"
+    }
+  ],
+  "data": {
+    "bit_depth": 8,
+    "bump_strength": 0.24,
+    "color_space": "srgb",
+    "edit": {
+      "closed_lid_uv": true,
+      "mode": "prefit_7288",
+      "tool": "tools/eye/run_editor_fit_step.py"
+    },
+    "frames_used": 17,
+    "islands": [
+      {
+        "confidence_mean": 0.85,
+        "coverage": 1.0,
+        "name": "face"
+      },
+      {
+        "confidence_mean": 0.85,
+        "coverage": 1.0,
+        "name": "ear_l"
+      },
+      {
+        "confidence_mean": 0.85,
+        "coverage": 1.0,
+        "name": "ear_r"
+      },
+      {
+        "confidence_mean": 0.85,
+        "coverage": 1.0,
+        "name": "scalp"
+      },
+      {
+        "confidence_mean": 0.85,
+        "coverage": 1.0,
+        "name": "neck"
+      },
+      {
+        "confidence_mean": 0.85,
+        "coverage": 1.0,
+        "name": "eye_l"
+      },
+      {
+        "confidence_mean": 0.85,
+        "coverage": 1.0,
+        "name": "eye_r"
+      }
+    ],
+    "layout_version": 1,
+    "level": 3,
+    "lip_pose_bake": {
+      "patch_applied": true,
+      "patch_frames": [
+        77,
+        49,
+        57,
+        72,
+        53
+      ],
+      "px_per_mm": 7.568,
+      "spillover_a_star_p95_after": 3.11,
+      "spillover_a_star_p95_before": 6.73,
+      "spillover_texels_cleaned": 20731,
+      "stomion_teeth_texels_cleaned": 2386
+    },
+    "metrics": {
+      "confidence_mean": 0.414685,
+      "coverage": 0.554763
+    },
+    "mode": "prefit_7288",
+    "model": null,
+    "padding_texels": 16,
+    "passages_used": {
+      "approved": true,
+      "bypass_preselect": false,
+      "fit_kind": "texture",
+      "frames_count": 17,
+      "min_score_threshold": 0.5,
+      "passage_ids": [
+        "101-shortclip-pose-mode_texture_p001",
+        "101-shortclip-pose-mode_texture_p003",
+        "101-shortclip-pose-mode_texture_p005"
+      ],
+      "passages_count": 3,
+      "score_mean": 0.5961,
+      "score_min": 0.8771
+    },
+    "regions": [
+      {
+        "confidence_mean": 0.9,
+        "coverage": 1.0,
+        "id": 1,
+        "name": "forehead",
+        "rect_uv": [
+          0.36699,
+          0.75071,
+          0.92663,
+          0.94658
+        ],
+        "trained": false
+      },
+      {
+        "confidence_mean": 0.9,
+        "coverage": 1.0,
+        "id": 2,
+        "name": "cheek_l",
+        "rect_uv": [
+          0.46559,
+          0.18359,
+          0.99209,
+          0.79763
+        ],
+        "trained": false
+      },
+      {
+        "confidence_mean": 0.9,
+        "coverage": 1.0,
+        "id": 3,
+        "name": "cheek_r",
+        "rect_uv": [
+          0.30078,
+          0.26206,
+          0.60178,
+          0.7974
+        ],
+        "trained": false
+      },
+      {
+        "confidence_mean": 0.9,
+        "coverage": 1.0,
+        "id": 4,
+        "name": "nose",
+        "rect_uv": [
+          0.59261,
+          0.64723,
+          0.70075,
+          0.80779
+        ],
+        "trained": false
+      },
+      {
+        "confidence_mean": 0.9,
+        "coverage": 1.0,
+        "id": 5,
+        "name": "eye_area_l",
+        "rect_uv": [
+          0.66701,
+          0.69309,
+          0.8125,
+          0.80602
+        ],
+        "trained": false
+      },
+      {
+        "confidence_mean": 0.9,
+        "coverage": 1.0,
+        "id": 6,
+        "name": "eye_area_r",
+        "rect_uv": [
+          0.48165,
+          0.69301,
+          0.62438,
+          0.80569
+        ],
+        "trained": false
+      },
+      {
+        "confidence_mean": 0.9,
+        "coverage": 1.0,
+        "id": 7,
+        "name": "mouth_area",
+        "rect_uv": [
+          0.56121,
+          0.58017,
+          0.73261,
+          0.65533
+        ],
+        "trained": false
+      },
+      {
+        "confidence_mean": 0.9,
+        "coverage": 1.0,
+        "id": 8,
+        "name": "chin",
+        "rect_uv": [
+          0.48737,
+          0.40104,
+          0.81892,
+          0.5846
+        ],
+        "trained": false
+      }
+    ],
+    "regions_version": 1,
+    "resolution": 4096,
+    "stage": "edited",
+    "target_level": 3,
+    "topology_id": "head1919_eye_graft_v1",
+    "uv_convention": "u_right_v_up_row0_v1"
+  }
+}
