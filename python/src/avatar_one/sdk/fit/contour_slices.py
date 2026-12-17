@@ -129,25 +129,31 @@ def part_and_slice_contour_loss_torch(
     casti_exp = torch.stack(casti_terms).mean() if casti_terms else zero
 
     # 2) Řezy: 32 vodorovných řezů (`rezy` podél v) + 16 vertikálních řezů (`rezy_v` podél u)
-    def _axis_slices_exp(coord: torch.Tensor, n_bins: int) -> torch.Tensor:
+    #    Vylepšeno z ithaca-avatar4 (f46374d): symetrické nedoplnění (`nedoplni_rezy`) proti „skrčení“ avatara
+    def _axis_slices_exp(coord: torch.Tensor, n_bins: int) -> tuple[torch.Tensor, torch.Tensor]:
         if len(coord) < 16 or n_bins < 2:
-            return zero
+            return zero, zero
         c_min = coord.detach().min()
         c_max = coord.detach().max()
         span = (c_max - c_min).clamp(min=1.0)
         bin_id = torch.clamp(((coord.detach() - c_min) / span * float(n_bins)).long(), 0, n_bins - 1)
 
         slice_errs: list[torch.Tensor] = []
+        under_errs: list[torch.Tensor] = []
         for b in range(n_bins):
             bm = bin_id == b
             if int(bm.sum()) < 4:
                 continue
             wr_b = w_rim[bm]
-            err_b = (wr_b * sdf_pct[bm].abs()).sum() / wr_b.sum().clamp(min=1e-3) + 0.5 * F.relu(sdf_pct[bm]).mean()
+            sdf_b = sdf_pct[bm]
+            err_b = (wr_b * sdf_b.abs()).sum() / wr_b.sum().clamp(min=1e-3) + 0.5 * F.relu(sdf_b).mean()
+            under_b = (wr_b * F.relu(-sdf_b - 1.2)).sum() / wr_b.sum().clamp(min=1e-3)
             slice_errs.append(err_b)
+            under_errs.append(under_b)
         if not slice_errs:
-            return zero
+            return zero, zero
         se = torch.stack(slice_errs)  # (M,)
+        ue = torch.stack(under_errs)  # (M,)
         # Lokální odchylka řezu > 3 % výšky
         loc_ex = F.relu(se - float(slice_thr_pct))
         l_loc = torch.expm1(torch.clamp(float(exp_alpha) * loc_ex, 0.0, 4.0)).mean()
@@ -157,16 +163,18 @@ def part_and_slice_contour_loss_torch(
             l_jmp = torch.expm1(torch.clamp(float(exp_alpha) * 1.2 * jump_ex, 0.0, 4.0)).mean()
         else:
             l_jmp = zero
-        return l_loc + 0.7 * l_jmp
+        return l_loc + 0.7 * l_jmp, ue.mean()
 
-    rezy_h = _axis_slices_exp(v, int(n_horiz))
-    rezy_v = _axis_slices_exp(u, int(n_vert))
-    rezy_exp = 0.6 * rezy_h + 0.4 * rezy_v
+    rezy_h, under_h = _axis_slices_exp(v, int(n_horiz))
+    rezy_v, under_v = _axis_slices_exp(u, int(n_vert))
+    nedoplni_rezy = 0.6 * under_h + 0.4 * under_v
+    rezy_exp = 0.6 * rezy_h + 0.4 * rezy_v + 0.45 * nedoplni_rezy
 
     return {
         "casti_exp": casti_exp,
         "rezy_h": rezy_h,
         "rezy_v": rezy_v,
+        "nedoplni_rezy": nedoplni_rezy,
         "rezy_exp": rezy_exp,
     }
 
