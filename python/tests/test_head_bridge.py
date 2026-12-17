@@ -106,7 +106,7 @@ def test_spline_stitch_head_pack_zero_open_edges() -> None:
     assert st.attached.V.ndim == 2 and np.isfinite(st.attached.V).all()
     assert st.body_uv_cut.shape[0] == len(st.attached.cut_body.T)
     assert st.head_uv_cut.shape[0] == len(st.attached.cut_part.T)
-    assert 0.115 <= st.report.head_height_to_stature <= 0.165
+    assert 0.105 <= st.report.head_height_to_stature <= 0.165
 
 
 def test_body_motion_modules_never_import_head_bridge() -> None:

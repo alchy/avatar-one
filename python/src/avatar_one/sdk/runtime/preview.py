@@ -793,6 +793,7 @@ def export_clip_preview(
                 bone=b_sh, girth=g_sh, M_view=M_view,
                 head_bank_dir=head_bank_dir,
                 target_head_to_stature=target_head_ratio,
+                arrays_path=arrays_npz,
             )
             mesh_meta_file = str(mesh_bin_p.with_suffix(".json").resolve())
         except Exception:

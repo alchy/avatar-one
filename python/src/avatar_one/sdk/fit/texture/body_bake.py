@@ -672,6 +672,7 @@ def export_preview_mesh_bin(
     M_view: np.ndarray | None = None,
     head_bank_dir: pathlib.Path | str | None = None,
     target_head_to_stature: float | None = None,
+    arrays_path: pathlib.Path | str | None = None,
 ) -> dict:
     """Vyexportuje 3D animovaný UV mesh v binárním formátu `ITHM` v1 pro přímý real-time OpenGL render v C++ editoru.
 
@@ -722,7 +723,12 @@ def export_preview_mesh_bin(
     T_uv_body = T_uv
     if "head" in mesh.seg_names:
         try:
-            from avatar_one.sdk.head_bridge import NeckFitParams, load_head_pack, stitch_head_pack_to_body
+            from avatar_one.sdk.head_bridge import (
+                NeckFitParams,
+                estimate_head_scale_from_video,
+                load_head_pack,
+                stitch_head_pack_to_body,
+            )
             from avatar_one.sdk.fit.texture.preview_layers import (
                 match_head_skin_to_body,
                 write_ithm_v1,
@@ -780,6 +786,24 @@ def export_preview_mesh_bin(
                 P_n0 = P0_all[n_seg]
             W_rig = mesh.W.cpu().numpy().astype(np.float64)            # (N_body, B)
 
+            # Pokud nemáme ruční `scale_override` z fitted_head.json a máme `arrays_path`,
+            # změříme přesné měřítko hlavy přímo z GT siluet videa (`mask` + `skin`) a `kp2d_det`!
+            head_scale_rep = None
+            if arrays_path is not None and abs(scale_override_use - 1.0) < 1e-4:
+                try:
+                    head_scale_rep = estimate_head_scale_from_video(
+                        pack,
+                        arrays_path,
+                        body_rest_positions=V_rest,
+                        neck_joint_pos=P_n0,
+                        head_joint_pos=P_h0,
+                        stature_m=float(clip.height),
+                    )
+                    if head_scale_rep.scale_volume_prior > 1e-4:
+                        scale_override_use = float(head_scale_rep.scale_final / head_scale_rep.scale_volume_prior)
+                except Exception:
+                    head_scale_rep = None
+
             st = stitch_head_pack_to_body(
                 V_rest,
                 T_v,
@@ -789,7 +813,7 @@ def export_preview_mesh_bin(
                 head_joint_pos=P_h0,
                 body_skin_weights=W_rig,
                 head_bone_index=h_seg,
-                target_head_to_stature=target_head_to_stature,
+                target_head_to_stature=None if head_scale_rep is not None else target_head_to_stature,
                 scale_override=scale_override_use,
                 neck_y_offset_m=neck_y_offset_use,
                 fit_params=fit_params,

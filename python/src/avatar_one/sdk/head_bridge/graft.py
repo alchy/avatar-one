@@ -759,12 +759,16 @@ def stitch_head_pack_to_body(
                 0.5 * (float(ptsh[:, 2].min()) + float(ptsh[:, 2].max())),
             ], dtype=np.float64)
 
-    # Viditelná výška hlavy (od horní části krku po temeno ≈ 0.72 * raw_head_h, tj. bez límce ke klíčním kostem)
-    vis_head_h = max(hy_max - c_head_narrow[1], 0.14)
-    desired_ratio = float(target_head_to_stature) if target_head_to_stature is not None else 0.142
-    desired_ratio = float(np.clip(desired_ratio, 0.120, 0.165))
-    s_auto = (desired_ratio * stature) / vis_head_h
-    s_head = float(np.clip(s_auto, 0.85, 1.25)) * float(np.clip(scale_override, 0.85, 1.15))
+    # 3D objemové párování proti originální hlavě těla (`s_vol` přes všechny 3 osy H/W/D) — brání přerůstání hlavy v profilu!
+    from .scale_fit import compute_volume_prior_scale
+    s_vol_prior, (h_raw_skull, _w_raw, _d_raw) = compute_volume_prior_scale(vb, p_n, p_h, head_pack)
+    if target_head_to_stature is not None:
+        desired_ratio = float(np.clip(float(target_head_to_stature), 0.115, 0.148))
+        s_ratio = (desired_ratio * stature) / max(h_raw_skull, 0.14)
+        s_auto = 0.55 * s_ratio + 0.45 * s_vol_prior
+    else:
+        s_auto = s_vol_prior
+    s_head = float(np.clip(s_auto, 0.78, 1.18)) * float(np.clip(scale_override, 0.80, 1.20))
 
     # Zarovnání hlavy na osu krku těla
     t_vec = fr.o + np.array([0.0, float(neck_y_offset_m), 0.0], dtype=np.float64)
