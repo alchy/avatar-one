@@ -287,6 +287,169 @@ def test_per_view_head_pose_refinement():
     assert refined_track.head_pos_cam.shape == gt_track.head_pos_cam.shape
 
 
+def test_multiview_lm_nonzero_theta_with_landmark_pts_local_and_holdout_no_leakage():
+    """Fitting with landmark_pts_local still optimizes theta != 0 and never refines holdout poses."""
+    verts, tris, _ = _make_ellipsoid_head(18, 28)
+    basis = _make_head_basis(verts, tris)
+    yaws = [-40.0, -20.0, 0.0, 20.0, 40.0, 10.0]
+    gt_track = _make_multiview_track(yaws, fx=1100.0, w=480, h=360)
+
+    theta_gt = np.zeros(basis.dim, dtype=np.float64)
+    theta_gt[0] = 0.09
+    theta_gt[1] = -0.07
+    pos_gt = basis.evaluate(theta_gt)
+
+    lm_vidx = np.linspace(0, len(verts) - 1, 12, dtype=np.int32)
+    # Offset local landmark points slightly from rest vertices (simulating internal eye centers)
+    pts_local_rest = verts[lm_vidx] + np.array([0.0, 0.0, -0.005], dtype=np.float64)
+    pts_local_gt = pts_local_rest + (pos_gt[lm_vidx] - verts[lm_vidx])
+
+    rng = np.random.default_rng(42)
+    noisy_track = HeadPoseTrack(
+        frames=gt_track.frames.copy(),
+        head_pos_cam=gt_track.head_pos_cam.copy(),
+        head_rot_cam=gt_track.head_rot_cam.copy(),
+        head_pos_world=gt_track.head_pos_world.copy(),
+        head_rot_world=gt_track.head_rot_world.copy(),
+        cam_fx=gt_track.cam_fx.copy(),
+        cam_fy=gt_track.cam_fy.copy(),
+        cam_cx=gt_track.cam_cx.copy(),
+        cam_cy=gt_track.cam_cy.copy(),
+    )
+    # Add small jitter only on fit views [0..4] and a distinct known offset on holdout view [5]
+    noisy_track.head_pos_cam[:5] += rng.uniform(-0.004, 0.004, size=(5, 3))
+    noisy_track.head_pos_cam[5] += np.array([0.003, -0.002, 0.002])
+
+    z0 = np.zeros(3, dtype=np.float64)
+    obs_list = []
+    for i in range(len(yaws)):
+        uv_gt, _ = _project_head_points(pts_local_gt, gt_track, i, z0, z0)
+        obs_list.append(
+            HeadViewObservation(
+                track_index=i,
+                landmark_vidx=lm_vidx,
+                landmark_px=uv_gt,
+                landmark_weight=np.ones(len(lm_vidx), dtype=np.float64),
+                role="holdout" if i == 5 else "fit",
+                landmark_pts_local=pts_local_rest,
+            )
+        )
+
+    res = fit_head_multiview(
+        basis, noisy_track, obs_list, solve_rigid_offset=False, max_nfev=50, refine_per_view=True
+    )
+    assert res.accepted is True
+    assert float(np.linalg.norm(res.theta)) > 0.02, f"Expected non-zero theta, got {res.theta}"
+    assert res.refined_track is not None
+    # Holdout view (index 5) pose MUST NOT be modified by per-view refinement
+    assert np.allclose(res.refined_track.head_pos_cam[5], noisy_track.head_pos_cam[5], atol=0.0)
+    assert np.allclose(res.refined_track.head_rot_cam[5], noisy_track.head_rot_cam[5], atol=0.0)
+    assert res.view_errors_px is not None and 5 not in res.view_errors_px
+
+
+def test_extract_head_silhouette_mask_accepts_sparse_keypoints_and_basis_anchors_on_mesh():
+    """extract_head_silhouette_mask works with 3-6 keypoints and build_default_head_basis places anchors on mesh."""
+    import cv2
+    from avatar_one.sdk.fit.head.turnaround_fit import build_default_head_basis, extract_head_silhouette_mask
+
+    img = np.full((240, 320, 3), 230, dtype=np.uint8)
+    cv2.circle(img, (160, 120), 42, (60, 75, 110), -1)
+    kps_6 = np.array([
+        [160.0, 125.0],
+        [146.0, 110.0],
+        [174.0, 110.0],
+        [124.0, 120.0],
+        [196.0, 120.0],
+        [160.0, 82.0],
+    ], dtype=np.float64)
+    mask = extract_head_silhouette_mask(img, kps_6)
+    assert mask is not None
+    assert mask.shape == (240, 320)
+    assert int(mask.sum()) > 1000
+
+    # Anchors derived from mesh geometry must lie on actual mesh vertices (distance 0)
+    verts, tris, _ = _make_ellipsoid_head(18, 28)
+    basis = build_default_head_basis(verts, tris, landmarks={})
+    for a in basis.anchors:
+        min_d = float(np.min(np.linalg.norm(verts - a.position[None, :], axis=1)))
+        assert min_d < 1e-9, f"Anchor {a.name} floats {min_d:.4f}m off mesh"
+
+
+def test_map_face68_to_template_vertices_distinct_and_symmetric():
+    """map_face68_to_template_vertices produces 14 distinct on-mesh vertices with L/R symmetry."""
+    from avatar_one.sdk.fit.head.face_landmarks import (
+        CANONICAL_FACE68_INDICES,
+        map_face68_to_template_vertices,
+        yaw_gate_face68_weights,
+    )
+
+    verts, _, _ = _make_ellipsoid_head(24, 36)
+    mapping = map_face68_to_template_vertices(verts, landmarks={})
+
+    assert set(mapping.keys()) == set(CANONICAL_FACE68_INDICES)
+    vids = list(mapping.values())
+    assert len(set(vids)) == len(CANONICAL_FACE68_INDICES), "Expected distinct vertex indices"
+    assert all(0 <= v < len(verts) for v in vids)
+
+    # Verify L/R symmetry across canonical pairs (right [-X], left [+X])
+    for r_lm, l_lm in ((3, 13), (19, 24), (36, 45), (39, 42), (48, 54)):
+        pr = verts[mapping[r_lm]]
+        pl = verts[mapping[l_lm]]
+        assert pr[0] < 0.0 < pl[0], f"Expected right < 0 < left for ({r_lm}, {l_lm})"
+        assert np.isclose(pl[0], -pr[0], atol=0.015), f"X asymmetry for ({r_lm}, {l_lm}): {pr[0]} vs {pl[0]}"
+        assert np.isclose(pl[1], pr[1], atol=0.015), f"Y asymmetry for ({r_lm}, {l_lm}): {pr[1]} vs {pl[1]}"
+        assert np.isclose(pl[2], pr[2], atol=0.015), f"Z asymmetry for ({r_lm}, {l_lm}): {pr[2]} vs {pl[2]}"
+
+    # Outer eye corners must be more lateral than inner eye corners
+    assert abs(verts[mapping[36], 0]) > abs(verts[mapping[39], 0])
+    assert abs(verts[mapping[45], 0]) > abs(verts[mapping[42], 0])
+
+    # Anatomical vertical ordering: brow > eye > nose > upper lip > lower lip > chin
+    assert verts[mapping[24], 1] > verts[mapping[45], 1] > verts[mapping[30], 1]
+    assert verts[mapping[30], 1] > verts[mapping[51], 1] > verts[mapping[57], 1] > verts[mapping[8], 1]
+
+    # Verify smooth yaw gating of occluded far-side landmarks
+    lm_ids = list(CANONICAL_FACE68_INDICES)
+    ones = np.ones(len(lm_ids), dtype=np.float64)
+    w_front = yaw_gate_face68_weights(lm_ids, ones, yaw_deg=0.0)
+    assert np.all(w_front > 0.5)
+    w_left_turn = yaw_gate_face68_weights(lm_ids, ones, yaw_deg=60.0)
+    assert w_left_turn[lm_ids.index(13)] == 0.0 and w_left_turn[lm_ids.index(45)] == 0.0
+    assert w_left_turn[lm_ids.index(3)] > 0.0 and w_left_turn[lm_ids.index(36)] > 0.0
+    w_right_turn = yaw_gate_face68_weights(lm_ids, ones, yaw_deg=-60.0)
+    assert w_right_turn[lm_ids.index(3)] == 0.0 and w_right_turn[lm_ids.index(36)] == 0.0
+    assert w_right_turn[lm_ids.index(13)] > 0.0 and w_right_turn[lm_ids.index(45)] > 0.0
+    w_profile = yaw_gate_face68_weights(lm_ids, ones, yaw_deg=82.0)
+    assert np.all(w_profile == 0.0)
+
+
+def test_detect_face_landmarks_68_graceful_handling():
+    """FaceLandmarkDetector and detect_face_landmarks_68 fail gracefully on missing models or invalid input."""
+    from avatar_one.sdk.fit.head.face_landmarks import (
+        FaceLandmarkDetector,
+        _find_cached_wholebody_onnx,
+        detect_face_landmarks_68,
+    )
+
+    # Missing cache directory must never raise and must return None
+    missing_det = FaceLandmarkDetector(cache_dir="/nonexistent/rtmlib/cache", allow_download=False)
+    assert missing_det.available is False
+    blank = np.full((128, 128, 3), 180, dtype=np.uint8)
+    assert detect_face_landmarks_68(blank, detector=missing_det) is None
+
+    # Invalid/tiny image inputs must return None without raising
+    tiny = np.zeros((4, 4, 3), dtype=np.uint8)
+    assert detect_face_landmarks_68(tiny, detector=missing_det) is None
+    assert detect_face_landmarks_68(None, detector=missing_det) is None  # type: ignore[arg-type]
+
+    # When cached ONNX checkpoints exist locally, verify offline initialization and blank-frame handling
+    if _find_cached_wholebody_onnx() is not None:
+        det = FaceLandmarkDetector(allow_download=False)
+        assert det.available is True
+        assert det.det_path is not None and det.pose_path is not None
+        assert detect_face_landmarks_68(blank, detector=det) is None
+
+
 if __name__ == "__main__":
     test_head_deform_basis_symmetry_and_c2()
     test_multiview_lm_sdf_converges_with_outliers()
@@ -294,4 +457,8 @@ if __name__ == "__main__":
     test_head_pose_track_real_export_011_101()
     test_c2_head_expression_and_pixel_render()
     test_per_view_head_pose_refinement()
+    test_multiview_lm_nonzero_theta_with_landmark_pts_local_and_holdout_no_leakage()
+    test_extract_head_silhouette_mask_accepts_sparse_keypoints_and_basis_anchors_on_mesh()
+    test_map_face68_to_template_vertices_distinct_and_symmetric()
+    test_detect_face_landmarks_68_graceful_handling()
     print("ALL test_head_sdk.py TESTS PASSED!")

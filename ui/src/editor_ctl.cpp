@@ -12,29 +12,29 @@ namespace avatar_one::ui {
 
 const char* viewModeToString(ViewMode mode) {
     switch (mode) {
-        case ViewMode::Ragdoll: return "ragdoll";
-        case ViewMode::Outline: return "outline";
+        case ViewMode::Wireframe: return "wireframe";
         case ViewMode::Textured: return "textured";
-        case ViewMode::VideoCompare: return "video_compare";
+        case ViewMode::Contour: return "contour";
+        case ViewMode::JustMeshes: return "just_meshes";
     }
-    return "video_compare";
+    return "contour";
 }
 
 bool parseViewMode(const std::string& name, ViewMode& out) {
-    if (name == "ragdoll" || name == "rag-doll" || name == "3d") {
-        out = ViewMode::Ragdoll;
+    if (name == "wireframe" || name == "wire" || name == "ragdoll" || name == "rag-doll" || name == "3d") {
+        out = ViewMode::Wireframe;
         return true;
     }
-    if (name == "outline" || name == "contour") {
-        out = ViewMode::Outline;
-        return true;
-    }
-    if (name == "textured" || name == "textured_3d") {
+    if (name == "textured" || name == "textured_avatar" || name == "textured_3d" || name == "avatar") {
         out = ViewMode::Textured;
         return true;
     }
-    if (name == "video_compare" || name == "video" || name == "compare") {
-        out = ViewMode::VideoCompare;
+    if (name == "contour" || name == "video_compare" || name == "video" || name == "compare") {
+        out = ViewMode::Contour;
+        return true;
+    }
+    if (name == "just_meshes" || name == "meshes" || name == "mesh" || name == "clay" || name == "outline") {
+        out = ViewMode::JustMeshes;
         return true;
     }
     return false;

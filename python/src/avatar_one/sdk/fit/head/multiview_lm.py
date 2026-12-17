@@ -117,6 +117,11 @@ def _silhouette_boundary_vertices(
     _ = triangles
     uv, p_cam = _project_head_points(positions, track, t_idx, offset_pos, offset_rot)
     valid = (p_cam[:, 2] > 0.05) & np.isfinite(uv).all(axis=1)
+    # Exclude lower neck/shoulder bust vertices from the head silhouette hull
+    y_min = float(positions[:, 1].min())
+    y_span = float(positions[:, 1].max() - y_min)
+    if y_span > 0.27:
+        valid = valid & (positions[:, 1] >= (y_min + 0.34 * y_span))
     if int(np.sum(valid)) < 4:
         return np.empty(0, dtype=np.int32)
     v_idx = np.flatnonzero(valid)
@@ -131,10 +136,17 @@ def _silhouette_boundary_vertices(
     return outer_v.astype(np.int32)
 
 
-def _obs_landmark_points(positions: np.ndarray, obs: HeadViewObservation) -> np.ndarray:
-    """Return (L, 3) local 3D landmark positions for an observation."""
+def _obs_landmark_points(
+    positions: np.ndarray,
+    obs: HeadViewObservation,
+    rest_positions: np.ndarray | None = None,
+) -> np.ndarray:
+    """Return (L, 3) local 3D landmark positions for an observation, deformed with `positions`."""
     if obs.landmark_pts_local is not None and len(obs.landmark_pts_local) == len(obs.landmark_px):
-        return np.asarray(obs.landmark_pts_local, dtype=np.float64)
+        pts = np.asarray(obs.landmark_pts_local, dtype=np.float64)
+        if rest_positions is not None and len(obs.landmark_vidx) == len(pts):
+            return pts + (positions[obs.landmark_vidx] - rest_positions[obs.landmark_vidx])
+        return pts
     return positions[obs.landmark_vidx]
 
 
@@ -146,20 +158,23 @@ def refine_head_view_poses(
     offset_rot: np.ndarray,
     rot_prior: float = 10.0,
     trans_prior: float = 1.5,
+    rest_positions: np.ndarray | None = None,
 ) -> tuple[HeadPoseTrack, dict[int, float]]:
-    """Refine per-view 6-DOF head poses around HeadPoseTrack using visible 2D landmarks."""
+    """Refine per-view 6-DOF head poses around HeadPoseTrack using visible 2D landmarks (fit views only)."""
     hpc_new = np.asarray(track.head_pos_cam, dtype=np.float64).copy()
     hrc_new = np.asarray(track.head_rot_cam, dtype=np.float64).copy()
     r_off = Rotation.from_rotvec(offset_rot).as_matrix()
     view_errs: dict[int, float] = {}
 
     for obs in observations:
+        if obs.role == "holdout":
+            continue
         t_idx = int(obs.track_index)
         w_raw = np.asarray(obs.landmark_weight, dtype=np.float64)
         valid = w_raw > 0.05
         if int(np.sum(valid)) < 3:
             continue
-        pts_loc = _obs_landmark_points(positions, obs)[valid]
+        pts_loc = _obs_landmark_points(positions, obs, rest_positions=rest_positions)[valid]
         pts_al = pts_loc @ r_off.T + offset_pos[None, :]
         det = np.asarray(obs.landmark_px, dtype=np.float64)[valid]
         w = np.sqrt(np.clip(w_raw[valid], 0.0, 1.0))[:, None]
@@ -211,12 +226,13 @@ def _evaluate_observations(
     observations: list[HeadViewObservation],
     offset_pos: np.ndarray,
     offset_rot: np.ndarray,
+    rest_positions: np.ndarray | None = None,
 ) -> dict:
     """Measure mean 2D landmark error (px) and silhouette boundary SDF error (px)."""
     lm_errs, sdf_errs = [], []
     for obs in observations:
         if len(obs.landmark_px) > 0:
-            pts_loc = _obs_landmark_points(positions, obs)
+            pts_loc = _obs_landmark_points(positions, obs, rest_positions=rest_positions)
             uv, _ = _project_head_points(pts_loc, track, obs.track_index, offset_pos, offset_rot)
             w = np.asarray(obs.landmark_weight, dtype=np.float64) > 0.05
             if np.any(w):
@@ -261,9 +277,10 @@ def fit_head_multiview(
         return theta, np.zeros(3, dtype=np.float64), np.zeros(3, dtype=np.float64)
 
     z0 = np.zeros(3, dtype=np.float64)
-    eval_before_fit = _evaluate_observations(basis.rest_positions, basis.triangles, track, fit_obs, z0, z0)
+    rest_pos = basis.rest_positions
+    eval_before_fit = _evaluate_observations(rest_pos, basis.triangles, track, fit_obs, z0, z0, rest_positions=rest_pos)
     eval_before_ho = (
-        _evaluate_observations(basis.rest_positions, basis.triangles, track, holdout_obs, z0, z0)
+        _evaluate_observations(rest_pos, basis.triangles, track, holdout_obs, z0, z0, rest_positions=rest_pos)
         if holdout_obs else eval_before_fit
     )
 
@@ -271,7 +288,7 @@ def fit_head_multiview(
     view_errs: dict[int, float] | None = None
     if refine_per_view:
         work_track, view_errs = refine_head_view_poses(
-            basis.rest_positions, track, observations, z0, z0
+            rest_pos, track, fit_obs, z0, z0, rest_positions=rest_pos
         )
 
     # Precompute initial silhouette boundary vertices per view (updated once mid-solve)
@@ -279,7 +296,7 @@ def fit_head_multiview(
     for idx, obs in enumerate(fit_obs):
         if obs.silhouette_mask is not None:
             sil_cache[idx] = _silhouette_boundary_vertices(
-                basis.rest_positions, basis.triangles, work_track, obs.track_index, z0, z0
+                rest_pos, basis.triangles, work_track, obs.track_index, z0, z0
             )
 
     cur_cauchy = [max(float(cauchy_px) * 3.0, 14.0) if refine_per_view else float(cauchy_px)]
@@ -291,7 +308,7 @@ def fit_head_multiview(
         res = []
         for idx, obs in enumerate(fit_obs):
             if len(obs.landmark_px) > 0:
-                pts_loc = _obs_landmark_points(pos, obs)
+                pts_loc = _obs_landmark_points(pos, obs, rest_positions=rest_pos)
                 uv, _ = _project_head_points(pts_loc, work_track, obs.track_index, off_p, off_r)
                 w = np.sqrt(np.clip(obs.landmark_weight, 0.0, 1.0))[:, None]
                 r_lm = ((uv - obs.landmark_px) * w).reshape(-1)
@@ -320,7 +337,7 @@ def fit_head_multiview(
     th1, op1, or1 = unpack(sol1.x)
     pos1 = basis.evaluate(th1)
     if refine_per_view:
-        work_track, view_errs = refine_head_view_poses(pos1, work_track, observations, op1, or1)
+        work_track, view_errs = refine_head_view_poses(pos1, work_track, fit_obs, op1, or1, rest_positions=rest_pos)
     cur_cauchy[0] = float(cauchy_px)
     for idx, obs in enumerate(fit_obs):
         if obs.silhouette_mask is not None:
@@ -331,14 +348,20 @@ def fit_head_multiview(
 
     theta_fit, off_p_fit, off_r_fit = unpack(sol2.x)
     pos_fit = basis.evaluate(theta_fit)
-    flips = count_flipped_triangles(basis.rest_positions, pos_fit, basis.triangles)
+    flips = count_flipped_triangles(rest_pos, pos_fit, basis.triangles)
 
     if refine_per_view:
-        work_track, view_errs = refine_head_view_poses(pos_fit, work_track, observations, off_p_fit, off_r_fit)
+        work_track, view_errs = refine_head_view_poses(
+            pos_fit, work_track, fit_obs, off_p_fit, off_r_fit, rest_positions=rest_pos
+        )
 
-    eval_after_fit = _evaluate_observations(pos_fit, basis.triangles, work_track, fit_obs, off_p_fit, off_r_fit)
+    eval_after_fit = _evaluate_observations(
+        pos_fit, basis.triangles, work_track, fit_obs, off_p_fit, off_r_fit, rest_positions=rest_pos
+    )
     eval_after_ho = (
-        _evaluate_observations(pos_fit, basis.triangles, work_track, holdout_obs, off_p_fit, off_r_fit)
+        _evaluate_observations(
+            pos_fit, basis.triangles, work_track, holdout_obs, off_p_fit, off_r_fit, rest_positions=rest_pos
+        )
         if holdout_obs else eval_after_fit
     )
 

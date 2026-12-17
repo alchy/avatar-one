@@ -90,6 +90,11 @@ class JobManager:
                     })
         return out
 
+    @property
+    def active_job(self) -> WorkflowJob | None:
+        with self.lock:
+            return next((j for j in reversed(self.jobs) if j.status in ("queued", "running")), None)
+
     def snapshot(self) -> dict:
         with self.lock:
             active = next((j for j in reversed(self.jobs) if j.status in ("queued", "running")), None)
@@ -116,11 +121,24 @@ class JobManager:
         arrays_path: str = "",
         meta_dir: str = "",
         max_frames: int = 90,
-        avatar: str = "101",
+        avatar: str = "",
     ) -> WorkflowJob:
         clean_steps = [s for s in steps if s in VALID_STEPS]
         if not clean_steps:
             raise ValueError(f"Žádný platný krok workflow (povolené: {', '.join(VALID_STEPS)})")
+
+        for idx, step in enumerate(clean_steps):
+            has_extract_before = "extract" in clean_steps[:idx]
+            if step == "extract" and not video_path:
+                raise ValueError("Krok 'extract' vyžaduje vybrané nebo nahrané video.")
+            if step in ("fit-motion", "fit-body", "bake-body") and not arrays_path and not has_extract_before:
+                raise ValueError(
+                    f"Krok '{step}' vyžaduje extrahovaný klip (arrays_path) — nejdříve spusť 'extract' nebo vyber klip s daty."
+                )
+            if step == "fit-head" and (not meta_dir or not video_path) and not has_extract_before:
+                raise ValueError(
+                    "Krok 'fit-head' vyžaduje extrahovaný klip (meta_dir a video_path) — nejdříve spusť 'extract' nebo vyber klip."
+                )
 
         with self.lock:
             if any(j.status in ("queued", "running") for j in self.jobs):
@@ -208,36 +226,43 @@ class JobManager:
                 "--max-frames", str(max(10, min(max_frames, 300))),
             ]
         if step == "fit-motion":
-            cmd = base + ["fit-motion", "--max-iters", "12"]
-            if job.arrays_path:
-                cmd += ["--arrays", job.arrays_path, "--in-place"]
-            return cmd
+            if not job.arrays_path:
+                raise ValueError("Krok 'fit-motion' vyžaduje extrahovaný klip (arrays_path).")
+            return base + ["fit-motion", "--max-iters", "12", "--arrays", job.arrays_path, "--in-place"]
         if step == "fit-body":
-            cmd = base + ["fit-body"]
-            if job.arrays_path:
-                cmd += ["--arrays", job.arrays_path]
-            return cmd
+            if not job.arrays_path:
+                raise ValueError("Krok 'fit-body' vyžaduje extrahovaný klip (arrays_path).")
+            return base + ["fit-body", "--arrays", job.arrays_path]
         if step == "bake-body":
-            cmd = base + ["bake-body", "--resolution", "1024", "--views", "12"]
-            if job.arrays_path:
-                cmd += ["--arrays", job.arrays_path]
+            if not job.arrays_path:
+                raise ValueError("Krok 'bake-body' vyžaduje extrahovaný klip (arrays_path).")
+            cmd = base + ["bake-body", "--resolution", "1024", "--views", "12", "--arrays", job.arrays_path]
             if job.video_path:
                 cmd += ["--video", job.video_path]
             return cmd
         if step == "fit-head":
-            cmd = base + ["fit-head", "--bake-res", "512", "--max-views", "8", "--out-dir", str(self.ed_dir)]
+            if not job.meta_dir or not job.video_path:
+                raise ValueError("Krok 'fit-head' vyžaduje extrahovaný klip (meta_dir a video_path).")
+            cmd = base + [
+                "fit-head", "--bake-res", "512", "--max-views", "8",
+                "--out-dir", str(self.ed_dir),
+                "--meta-dir", job.meta_dir,
+                "--video", job.video_path,
+            ]
             tpl = self.ed_dir / "head_template.npz"
-            if job.meta_dir and job.video_path and tpl.is_file():
-                cmd += ["--meta-dir", job.meta_dir, "--video", job.video_path, "--template-mesh", str(tpl)]
+            if tpl.is_file():
+                cmd += ["--template-mesh", str(tpl)]
             return cmd
         if step == "export-glb":
-            stem = pathlib.Path(job.video_path).stem if job.video_path else f"avatar_{avatar}"
+            preset_selected = avatar in ("100", "101", "102", "avatar_100", "avatar_101", "avatar_102")
+            stem = pathlib.Path(job.video_path).stem if job.video_path else f"avatar_{avatar or '101'}"
             out_glb = self.ed_dir / "exports" / f"{stem}_grafted.glb"
             cmd = base + ["export-glb", "--graft-head", "--out", str(out_glb)]
-            if (self.ed_dir / "body_texture_uv.png").is_file() and "bake-body" in job.steps:
-                cmd += ["--avatar", str(self.ed_dir / "body_texture_uv.png")]
+            body_uv = self.ed_dir / "body_texture_uv.png"
+            if body_uv.is_file() and not preset_selected:
+                cmd += ["--avatar", str(body_uv)]
             else:
-                cmd += ["--avatar", avatar]
+                cmd += ["--avatar", avatar or "101"]
             return cmd
         raise ValueError(f"Neznámý krok: {step}")
 

@@ -53,3 +53,25 @@ def test_bake_and_render_textured_dqs_body(tmp_path: pathlib.Path):
     assert magic == b"ITHM" and ver == 1 and n_fr == T and n_v == meta["n_verts"] and n_t == meta["n_tris"]
     expected_bytes = 20 + n_t * 3 * 4 + n_v * 2 * 4 + 2 * n_fr * n_v * 3 * 4
     assert len(raw) == expected_bytes
+
+
+def test_bake_preserves_white_clothing_with_fg_mask():
+    rig = _find_base_rig()
+    if rig is None:
+        return
+    T = 2
+    q = np.zeros((T, 40), dtype=np.float32)
+    rp = np.tile(np.array([0.0, 0.0, 3.2], dtype=np.float32), (T, 1))
+    rr = np.array([[0.0, np.pi, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32)
+    clip = MotionClip(frames=np.arange(T), fps=30.0, q=q, root_pos=rp, root_rot=rr)
+    cam = Camera(width=320, height=480, f=550.0, cx=160.0, cy=240.0)
+    cams = [cam, cam]
+    # Dark studio background with bright white-clad subject in the center
+    frame = np.full((480, 320, 3), (25, 25, 30), dtype=np.uint8)
+    cv2.rectangle(frame, (80, 40), (240, 440), (235, 235, 235), -1)
+    frames = [frame.copy() for _ in range(T)]
+
+    res = bake_body_texture(rig, clip, cams, frames, resolution=256, n_views=2)
+    assert res.coverage_pct > 25.0
+    covered_px = res.texture_bgr[res.coverage]
+    assert float(covered_px.mean()) > 180.0

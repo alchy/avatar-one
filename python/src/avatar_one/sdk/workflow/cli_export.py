@@ -57,23 +57,27 @@ def _cmd_import_video(args) -> int:
             fov_deg=(float(args.fov) if getattr(args, "fov", 0.0) > 0.0 else None),
         )
 
-    if not any(c.get("video_path") == v_abs for c in idx["clips"]):
-        idx["clips"].insert(0, {
-            "id": f"{vp.stem}/{extracted['segment']}" if extracted else f"{vp.stem}/full",
-            "video": vp.stem,
-            "segment": extracted["segment"] if extracted else f"0-{n_frames}",
-            "frames": extracted["n_frames"] if extracted else n_frames,
-            "category": "body_motion",
-            "quality_score": 80,
-            "locomotion_m": 0.0,
-            "head_yaw_span_deg": 0.0,
-            "recommended_for": ["fit-motion", "fit-body"],
-            "has_head_pose": False,
-            "arrays_path": extracted["arrays_path"] if extracted else "",
-            "meta_dir": extracted["meta_dir"] if extracted else "",
-            "video_path": v_abs,
-        })
-        idx["count"] = len(idx["clips"])
+    new_entry = {
+        "id": f"{vp.stem}/{extracted['segment']}" if extracted else f"{vp.stem}/full",
+        "video": vp.stem,
+        "segment": extracted["segment"] if extracted else f"0-{n_frames}",
+        "frames": extracted["n_frames"] if extracted else n_frames,
+        "category": "body_motion",
+        "quality_score": 80,
+        "locomotion_m": 0.0,
+        "head_yaw_span_deg": 0.0,
+        "recommended_for": ["fit-motion", "fit-body"],
+        "has_head_pose": False,
+        "arrays_path": extracted["arrays_path"] if extracted else "",
+        "meta_dir": extracted["meta_dir"] if extracted else "",
+        "video_path": v_abs,
+    }
+    existing_idx = next((i for i, c in enumerate(idx["clips"]) if c.get("video_path") == v_abs), None)
+    if existing_idx is not None:
+        idx["clips"][existing_idx].update(new_entry)
+    else:
+        idx["clips"].insert(0, new_entry)
+    idx["count"] = len(idx["clips"])
     idx_path.parent.mkdir(parents=True, exist_ok=True)
     idx_path.write_text(json.dumps(idx, ensure_ascii=False, indent=2), encoding="utf-8")
     emit_event("import.done", "ok", 1.0,
@@ -85,44 +89,75 @@ def _cmd_import_video(args) -> int:
 
 def _cmd_export_glb(args) -> int:
     from avatar_one.sdk.export.glb import export_avatar_glb
-    from avatar_one.sdk.runtime.preview import _find_base_rig
+    from avatar_one.sdk.runtime.preview import _find_base_rig, resolve_body_shape
 
     rig = _find_base_rig()
     if rig is None:
         emit_event("export.glb.error", "error", 1.0, "nenalezen base_rig.npz")
         return 1
 
-    ed_dir = REPO / "data" / "derived" / "editor"
-    tex = None
-    av = getattr(args, "avatar", "") or ""
-    if av:
-        cand = pathlib.Path(av)
-        if cand.is_file():
-            tex = cand
-        elif (ed_dir / "avatars" / f"{av}.png").is_file():
-            tex = ed_dir / "avatars" / f"{av}.png"
-        elif (ed_dir / "avatars" / f"avatar_{av}.png").is_file():
-            tex = ed_dir / "avatars" / f"avatar_{av}.png"
-    if tex is None and (ed_dir / "body_texture_uv.png").is_file():
-        tex = ed_dir / "body_texture_uv.png"
+    avatar_id = getattr(args, "avatar_id", "") or ""
+    project = None
+    if avatar_id:
+        from avatar_one.sdk.workflow.project import get_project
 
-    bone, girth = None, None
-    shape_p = pathlib.Path(args.shape) if getattr(args, "shape", "") else (ed_dir / "body_shape.json")
-    if shape_p.is_file():
-        sd = json.loads(shape_p.read_text(encoding="utf-8"))
-        if "bone_vec" in sd:
-            bone = sd["bone_vec"]
-        if "girth_vec" in sd:
-            girth = sd["girth_vec"]
+        project = get_project(REPO, avatar_id)
+        tex = None
+        av = getattr(args, "avatar", "") or ""
+        if av and pathlib.Path(av).is_file():
+            tex = pathlib.Path(av)
+        elif project.body_texture_path.is_file():
+            tex = project.body_texture_path
 
-    head_npz = pathlib.Path(args.head_npz) if getattr(args, "head_npz", "") else None
-    head_tex = pathlib.Path(args.head_texture) if getattr(args, "head_texture", "") else None
-    if head_npz is None and getattr(args, "graft_head", False) and (ed_dir / "head_deformed.npz").is_file():
-        head_npz = ed_dir / "head_deformed.npz"
-        if head_tex is None and (ed_dir / "head_texture.png").is_file():
-            head_tex = ed_dir / "head_texture.png"
+        explicit_shape = getattr(args, "shape", "") or ""
+        if explicit_shape and pathlib.Path(explicit_shape).is_file():
+            import numpy as np
 
-    out_p = pathlib.Path(args.out) if getattr(args, "out", "") else (ed_dir / "exports" / "avatar_one.glb")
+            bs = json.loads(pathlib.Path(explicit_shape).read_text(encoding="utf-8"))
+            bv, gv = bs.get("bone_vec"), bs.get("girth_vec")
+            bone = np.asarray(bv, dtype=np.float32) if bv is not None else None
+            girth = np.asarray(gv, dtype=np.float32) if gv is not None else None
+        else:
+            bone, girth = project.load_body_shape()
+
+        head_npz = pathlib.Path(args.head_npz) if getattr(args, "head_npz", "") else None
+        if head_npz is None and project.head_deformed_path.is_file():
+            head_npz = project.head_deformed_path
+        head_tex = pathlib.Path(args.head_texture) if getattr(args, "head_texture", "") else None
+        if head_tex is None and head_npz is not None and project.head_texture_path.is_file():
+            head_tex = project.head_texture_path
+
+        out_p = pathlib.Path(args.out) if getattr(args, "out", "") else project.glb_path
+    else:
+        ed_dir = REPO / "data" / "derived" / "editor"
+        tex = None
+        av = getattr(args, "avatar", "") or ""
+        if av:
+            cand = pathlib.Path(av)
+            if cand.is_file():
+                tex = cand
+            elif (ed_dir / "avatars" / f"{av}.png").is_file():
+                tex = ed_dir / "avatars" / f"{av}.png"
+            elif (ed_dir / "avatars" / f"avatar_{av}.png").is_file():
+                tex = ed_dir / "avatars" / f"avatar_{av}.png"
+        if tex is None and (ed_dir / "body_texture_uv.png").is_file():
+            tex = ed_dir / "body_texture_uv.png"
+
+        bone, girth, _ = resolve_body_shape(
+            base_dir=ed_dir,
+            explicit_path=getattr(args, "shape", "") or None,
+            strict_video=False,
+        )
+
+        head_npz = pathlib.Path(args.head_npz) if getattr(args, "head_npz", "") else None
+        head_tex = pathlib.Path(args.head_texture) if getattr(args, "head_texture", "") else None
+        if head_npz is None and getattr(args, "graft_head", False) and (ed_dir / "head_deformed.npz").is_file():
+            head_npz = ed_dir / "head_deformed.npz"
+            if head_tex is None and (ed_dir / "head_texture.png").is_file():
+                head_tex = ed_dir / "head_texture.png"
+
+        out_p = pathlib.Path(args.out) if getattr(args, "out", "") else (ed_dir / "exports" / "avatar_one.glb")
+
     emit_event("export.glb.start", "running", 0.2, f"exportuji .glb -> {out_p.name}")
     info = export_avatar_glb(
         rig,
@@ -134,9 +169,25 @@ def _cmd_export_glb(args) -> int:
         head_texture_path=head_tex,
         graft_head=not bool(getattr(args, "no_graft", False)),
     )
+    ev_info = dict(info)
+    if project is not None:
+        project.update_stage(
+            "export_glb",
+            "ok",
+            metrics={
+                "glb_path": str(out_p),
+                "n_verts": int(info["n_verts"]),
+                "n_tris": int(info["n_tris"]),
+                "bytes": int(info["bytes"]),
+                "has_head": head_npz is not None,
+                "has_body_texture": tex is not None,
+                "has_head_texture": head_tex is not None,
+            },
+        )
+        ev_info["avatar_id"] = project.avatar_id
     emit_event("export.glb.done", "ok", 1.0,
                f"GLB hotov: {out_p.name} ({info['n_verts']}v, {info['n_tris']}t, {info['bytes'] // 1024} KB)",
-               info)
+               ev_info)
     return 0
 
 
@@ -144,7 +195,7 @@ def _cmd_bake_body(args) -> int:
     import cv2
     import numpy as np
     from avatar_one.sdk.fit.texture.body_bake import bake_body_texture, generate_body_bump_map
-    from avatar_one.sdk.runtime.preview import _find_base_rig, _find_video_for_meta
+    from avatar_one.sdk.runtime.preview import _find_base_rig, _find_video_for_meta, resolve_body_shape
 
     tpl = _default_template()
     rig = _find_base_rig()
@@ -183,13 +234,19 @@ def _cmd_bake_body(args) -> int:
     )
     cams = all_cams
 
-    bone, girth = None, None
-    bs_p = REPO / "data" / "derived" / "editor" / "body" / "body_shape.json"
-    if bs_p.is_file():
-        bs = json.loads(bs_p.read_text(encoding="utf-8"))
-        if bs.get("video") == pathlib.Path(v_found).stem:
-            bone = np.asarray(bs["bone_vec"], dtype=np.float32)
-            girth = np.asarray(bs["girth_vec"], dtype=np.float32)
+    avatar_id = getattr(args, "avatar_id", "") or ""
+    project = None
+    if avatar_id:
+        from avatar_one.sdk.workflow.project import get_project
+
+        project = get_project(REPO, avatar_id)
+        bone, girth = project.load_body_shape()
+    else:
+        bone, girth, _ = resolve_body_shape(
+            base_dir=REPO / "data" / "derived" / "editor",
+            video_stem=pathlib.Path(v_found).stem,
+            strict_video=True,
+        )
 
     cap = cv2.VideoCapture(str(v_found))
     frames = []
@@ -201,14 +258,32 @@ def _cmd_bake_body(args) -> int:
 
     res = bake_body_texture(rig, clip, cams, frames, bone=bone, girth=girth,
                             resolution=int(args.resolution), n_views=int(args.views))
-    out_p = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "body_texture_uv.png")
+    if args.out:
+        out_p = pathlib.Path(args.out)
+    elif project is not None:
+        out_p = project.body_texture_path
+    else:
+        out_p = REPO / "data" / "derived" / "editor" / "body_texture_uv.png"
     out_p.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out_p), res.texture_bgr)
     bump_p = out_p.with_name(out_p.stem + "_bump.png")
     cv2.imwrite(str(bump_p), generate_body_bump_map(res.texture_bgr))
+    ev_payload = {"texture_file": str(out_p), "coverage_pct": res.coverage_pct, "views_used": res.views_used}
+    if project is not None:
+        project.update_stage(
+            "bake_body",
+            "ok",
+            metrics={
+                "coverage_pct": float(res.coverage_pct),
+                "views_used": int(res.views_used),
+                "resolution": int(args.resolution),
+            },
+            source_video=str(v_found),
+        )
+        ev_payload["avatar_id"] = project.avatar_id
     emit_event("bake.done", "ok", 1.0,
                f"UV textura těla zapečena ({res.coverage_pct:.1f}% pokrytí, {res.views_used} pohledů) -> {out_p.name}",
-               {"texture_file": str(out_p), "coverage_pct": res.coverage_pct, "views_used": res.views_used})
+               ev_payload)
     return 0
 
 
@@ -217,7 +292,7 @@ def _cmd_export_video(args) -> int:
     import numpy as np
     import shutil
     from avatar_one.sdk.fit.texture.body_bake import render_textured_dqs_sequence
-    from avatar_one.sdk.runtime.preview import _find_base_rig, export_clip_preview
+    from avatar_one.sdk.runtime.preview import _find_base_rig, _yaw_only_view_matrix, export_clip_preview
 
     tpl = _default_template()
     ed_dir = REPO / "data" / "derived" / "editor"
@@ -254,13 +329,16 @@ def _cmd_export_video(args) -> int:
     studio_paths: list[str] = []
     if rig_p is not None:
         from scipy.spatial.transform import Rotation as _Rot
-        M_view = np.diag([-1.0, 1.0, -1.0])
+        M_view = _yaw_only_view_matrix(None)
         if npz_path and npz_path.is_file():
             with np.load(npz_path, allow_pickle=True) as d:
-                if {"head_rot_world", "head_rot_cam"} <= set(d.files):
+                files = set(d.files)
+                if {"head_rot_world", "head_rot_cam"} <= files:
                     R_hw = _Rot.from_rotvec(np.asarray(d["head_rot_world"], float)[0]).as_matrix()
                     R_hc = _Rot.from_rotvec(np.asarray(d["head_rot_cam"], float)[0]).as_matrix()
-                    M_view = np.diag([1.0, -1.0, -1.0]) @ (R_hc @ R_hw.T)
+                    M_view = _yaw_only_view_matrix(R_hc @ R_hw.T)
+                elif "R_cw" in files:
+                    M_view = _yaw_only_view_matrix(np.asarray(d["R_cw"], float)[0])
         studio_paths = render_textured_dqs_sequence(
             rig_p, tex_bgr, clip, out_dir=tmp_dir / "studio",
             cam_yaw_deg=yaw, M_view=M_view,

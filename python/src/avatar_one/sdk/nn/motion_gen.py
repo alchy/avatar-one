@@ -30,6 +30,8 @@ from avatar_one.sdk.fit.physics_losses import (
     capsule_self_collision_torch,
     extract_footprints_and_loss_np,
     footprint_map_loss_torch,
+    head_feet_pelvis_shoulder_coupling_loss_torch,
+    standing_knee_ankle_loss_torch,
 )
 from avatar_one.sdk.nn import model as FN
 from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
@@ -202,6 +204,9 @@ def train_motion_control_net(
     threads: int = 2,
     device: str = "cpu",
     seed: int = 42,
+    mirror_augment: bool = True,
+    reverse_augment: bool = True,
+    reverse_weight: float = 0.5,
 ) -> tuple[MotionControlNet, dict]:
     """Kumulativně natrénuje/doučí `MotionControlNet` na jednom či více `spacetime/1` klipech s physics losses."""
     torch.set_num_threads(max(1, min(int(threads), 4)))
@@ -212,29 +217,42 @@ def train_motion_control_net(
     dataset = []
     valid_w: list[float] = []
     valid_ids: list[str] = []
+    from avatar_one.sdk.nn.train import mirror_motion_clip, reverse_motion_clip
+    rw = max(0.05, float(reverse_weight))
     for idx_i, item in enumerate(clips):
-        mc = _load_clip_for_gen(item)
-        if mc is None:
+        mc_orig = _load_clip_for_gen(item)
+        if mc_orig is None:
             continue
-        ctrl = extract_controls_from_clip(mc, kin)
-        T = mc.T
-        q_t = torch.as_tensor(np.asarray(mc.q, np.float32), device=dev)
-        rp_t = torch.as_tensor(np.asarray(mc.root_pos, np.float32), device=dev)
-        rr_t = torch.as_tensor(Rotation.from_rotvec(np.asarray(mc.root_rot, float)).as_matrix().astype(np.float32), device=dev)
-        if mc.contact_feet is not None and len(mc.contact_feet) == T:
-            cf_t = torch.as_tensor(np.asarray(mc.contact_feet, np.float32), device=dev)
-        else:
-            cf_t = torch.full((T, 2), 0.5, dtype=torch.float32, device=dev)
-        dataset.append({
-            "ctrl": torch.as_tensor(ctrl, dtype=torch.float32, device=dev),
-            "q": q_t,
-            "rp": rp_t,
-            "rr": rr_t,
-            "cf": cf_t,
-            "H": float(mc.height),
-        })
+        mc_variants: list[tuple[MotionClip, float]] = [(mc_orig, 1.0)]
+        mc_mir = mirror_motion_clip(mc_orig, kin) if mirror_augment else None
+        if mc_mir is not None:
+            mc_variants.append((mc_mir, 1.0))
+        if reverse_augment:
+            mc_variants.append((reverse_motion_clip(mc_orig), rw))
+            if mc_mir is not None:
+                mc_variants.append((reverse_motion_clip(mc_mir), rw))
         w_i = float(clip_weights[idx_i]) if (clip_weights is not None and idx_i < len(clip_weights)) else 1.0
-        valid_w.append(max(w_i, 1e-3))
+        for mc, lw_m in mc_variants:
+            ctrl = extract_controls_from_clip(mc, kin)
+            T = mc.T
+            q_t = torch.as_tensor(np.asarray(mc.q, np.float32), device=dev)
+            rp_t = torch.as_tensor(np.asarray(mc.root_pos, np.float32), device=dev)
+            rr_t = torch.as_tensor(Rotation.from_rotvec(np.asarray(mc.root_rot, float)).as_matrix().astype(np.float32), device=dev)
+            if mc.contact_feet is not None and len(mc.contact_feet) == T:
+                cf_t = torch.as_tensor(np.asarray(mc.contact_feet, np.float32), device=dev)
+            else:
+                cf_t = torch.full((T, 2), 0.5, dtype=torch.float32, device=dev)
+            dataset.append({
+                "ctrl": torch.as_tensor(ctrl, dtype=torch.float32, device=dev),
+                "q": q_t,
+                "rp": rp_t,
+                "rr": rr_t,
+                "cf": cf_t,
+                "H": float(mc.height),
+                "fps": float(mc.fps),
+                "loss_w": float(lw_m),
+            })
+            valid_w.append(max(w_i * lw_m, 1e-3))
         if clip_ids is not None and idx_i < len(clip_ids):
             valid_ids.append(str(clip_ids[idx_i]))
         elif isinstance(item, (str, os.PathLike)):
@@ -295,7 +313,12 @@ def train_motion_control_net(
 
         l_pose = (q_pred - q_gt).pow(2).mean() + 0.5 * (y_pred - rp_gt[:, 1]).pow(2).mean()
         l_con = 0.2 * bce(c_log, cf_gt)
-        l_sm = (q_pred[2:] - 2.0 * q_pred[1:-1] + q_pred[:-2]).pow(2).mean() if t_len > 2 else q_pred.new_zeros(())
+        l_vel = ((q_pred[1:] - q_pred[:-1]) - (q_gt[1:] - q_gt[:-1])).pow(2).mean() if t_len > 1 else q_pred.new_zeros(())
+        l_sm = (
+            (q_pred[2:] - 2.0 * q_pred[1:-1] + q_pred[:-2]).pow(2).mean()
+            + 0.5 * (y_pred[2:] - 2.0 * y_pred[1:-1] + y_pred[:-2]).pow(2).mean()
+            + 0.8 * l_vel
+        ) if t_len > 2 else l_vel
 
         # Diferencovatelná FK -> Self-Collision + Mapa chůze (Footprint Loss)
         rp_use = torch.stack([rp_gt[:, 0], y_pred, rp_gt[:, 2]], dim=-1)
@@ -305,8 +328,10 @@ def train_motion_control_net(
 
         l_coll = capsule_self_collision_torch(kp3, kin.kp_names, height=sample["H"]) if w_collision > 0 else q_pred.new_zeros(())
         l_foot = footprint_map_loss_torch(kp3, kin.kp_names, contact_feet=torch.sigmoid(c_log)) if w_footprint > 0 else q_pred.new_zeros(())
+        l_ka = standing_knee_ankle_loss_torch(kp3, kin.kp_names, fps=sample.get("fps", 30.0)) if w_footprint > 0 else q_pred.new_zeros(())
+        l_couple = head_feet_pelvis_shoulder_coupling_loss_torch(kp3, kin.kp_names, height=sample["H"]) if w_footprint > 0 else q_pred.new_zeros(())
 
-        tot = l_pose + l_con + float(w_smooth) * l_sm + float(w_collision) * l_coll + float(w_footprint) * l_foot
+        tot = (l_pose + l_con + float(w_smooth) * l_sm + float(w_collision) * l_coll + float(w_footprint) * (l_foot + 0.35 * l_ka + 0.45 * l_couple)) * float(sample.get("loss_w", 1.0))
         if torch.isfinite(tot):
             opt.zero_grad()
             tot.backward()
@@ -383,6 +408,84 @@ def find_default_motion_gen_checkpoint(ckpt_path: str | os.PathLike | None = Non
     return None
 
 
+def _biomechanical_gait_prior(
+    kin: Kin,
+    phase: np.ndarray,
+    walk_speed: float,
+    arm_l: float,
+    arm_r: float,
+    height: float,
+    step_freq: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Biomechanical gait cycle `(q_gait (T, D), dy_bob (T,), c_gait (T, 2))` stride-matched to `walk_speed`."""
+    T = len(phase)
+    D = len(kin.t.dofs)
+    dix = {d.name: i for i, d in enumerate(kin.t.dofs)}
+    q_g = np.zeros((T, D), dtype=np.float32)
+
+    spd = float(np.clip(abs(walk_speed), 0.0, 2.2))
+    w_walk = float(np.clip((spd - 0.05) / 0.25, 0.0, 1.0))
+    leg_len = 0.53 * float(height)
+    step_len = spd / max(2.0 * max(step_freq, 0.4), 1e-3)
+    # Stride-matched hip swing amplitude (clamped to anatomical walking range)
+    a_hip = float(np.arcsin(np.clip(step_len / max(2.0 * leg_len, 0.5), 0.0, 0.52))) * w_walk
+    a_hip = max(a_hip, 0.26 * w_walk)  # ensure clear visible stride at moderate speeds
+
+    ph_l = phase
+    ph_r = phase + math.pi
+
+    def _leg_cycle(ph: np.ndarray, side: str) -> None:
+        # Hip: forward peak at ph = pi/2 (heel strike), backward peak at ph = 3*pi/2 (toe off)
+        hip = a_hip * np.sin(ph) + 0.06 * w_walk
+        # Knee: smooth low-clearance walk cycle without bouncy high stepping
+        swing = np.clip(np.cos(ph), 0.0, 1.0)
+        stance_cushion = np.clip(np.sin(ph - 0.4), 0.0, 1.0)
+        knee = w_walk * (0.06 + 0.62 * (swing ** 1.5) + 0.10 * (stance_cushion ** 2))
+        # Ankle: slight dorsiflexion at heel strike, plantarflexion push-off at toe-off
+        ankle = w_walk * (0.14 * np.sin(ph - 0.35) - 0.16 * np.clip(-np.sin(ph), 0.0, 1.0) ** 1.5)
+        if f"hip_flexion_{side}" in dix:
+            q_g[:, dix[f"hip_flexion_{side}"]] = hip
+        if f"knee_flexion_{side}" in dix:
+            q_g[:, dix[f"knee_flexion_{side}"]] = knee
+        if f"ankle_dorsiflexion_{side}" in dix:
+            q_g[:, dix[f"ankle_dorsiflexion_{side}"]] = ankle
+
+    _leg_cycle(ph_l, "l")
+    _leg_cycle(ph_r, "r")
+
+    # Natural counter-phase arm swing + gentle elbow bend + user arm_l / arm_r lift override
+    a_arm = 0.65 * a_hip
+    if "shoulder_flexion_l" in dix:
+        q_g[:, dix["shoulder_flexion_l"]] = -a_arm * np.sin(ph_l) + float(np.clip(arm_l, -1.0, 1.0)) * 1.15
+    if "shoulder_flexion_r" in dix:
+        q_g[:, dix["shoulder_flexion_r"]] = -a_arm * np.sin(ph_r) + float(np.clip(arm_r, -1.0, 1.0)) * 1.15
+    if "shoulder_abduction_l" in dix:
+        q_g[:, dix["shoulder_abduction_l"]] = 0.08 + 0.12 * max(0.0, float(arm_l))
+    if "shoulder_abduction_r" in dix:
+        q_g[:, dix["shoulder_abduction_r"]] = 0.08 + 0.12 * max(0.0, float(arm_r))
+    if "elbow_flexion_l" in dix:
+        q_g[:, dix["elbow_flexion_l"]] = 0.16 * w_walk + 0.14 * w_walk * np.clip(-np.sin(ph_l), 0.0, 1.0) + 0.25 * max(0.0, float(arm_l))
+    if "elbow_flexion_r" in dix:
+        q_g[:, dix["elbow_flexion_r"]] = 0.16 * w_walk + 0.14 * w_walk * np.clip(-np.sin(ph_r), 0.0, 1.0) + 0.25 * max(0.0, float(arm_r))
+
+    # Subtle counter-rotation of upper torso + natural vertical pelvis bob (2x step frequency)
+    if "thoracic_twist" in dix:
+        q_g[:, dix["thoracic_twist"]] = -0.14 * w_walk * np.sin(ph_l)
+    if "lumbar_bend" in dix:
+        q_g[:, dix["lumbar_bend"]] = 0.04 * w_walk * np.cos(ph_l)
+    dy_bob = (0.012 * w_walk * (-np.cos(2.0 * phase))).astype(np.float32)
+
+    # Stance phase: foot is on ground while hip sweeps backward (cos(ph) < 0 -> d/dt sin(ph) < 0)
+    if w_walk > 0.05:
+        c_l = (np.cos(ph_l) <= 0.15).astype(np.float32)
+        c_r = (np.cos(ph_r) <= 0.15).astype(np.float32)
+    else:
+        c_l = np.ones(T, dtype=np.float32)
+        c_r = np.ones(T, dtype=np.float32)
+    c_g = np.stack([c_l, c_r], axis=-1)
+    return q_g, dy_bob, c_g
+
+
 def generate_controlled_clip(
     model: MotionControlNet,
     kin: Kin | None = None,
@@ -398,8 +501,8 @@ def generate_controlled_clip(
 ) -> MotionClip:
     """Vygeneruje bezkolizní 3D `MotionClip/1` z ovládacích parametrů `(walk_speed, turn_rate, arm_l, arm_r)`.
 
-    Volitelný `polish_steps > 0` spustí krátké fyzikální doladění přes `capsule_self_collision_torch`
-    a `footprint_map_loss_torch`, aby byla zaručena nulová kolize a čistá mapa chůze.
+    Kombinuje naučený neurální styl z `MotionControlNet` s biomechanicky svázaným krokem
+    (fázově zamčeným na `walk_speed`), aby avatar při chůzi vždy reálně vykračoval a neklouzal.
     """
     kin = kin or Kin(device=device)
     dev = torch.device(device)
@@ -429,9 +532,36 @@ def generate_controlled_clip(
     model.eval()
     with torch.no_grad():
         out = model(torch.as_tensor(ctrl[None], device=dev), kin.rom_lo, kin.rom_hi)
-        q0 = out["q"][0].clone()
-        y0 = out["root_y"][0].clone()
-        c_prob = torch.sigmoid(out["contact_logits"][0]).clone()
+        q_nn = out["q"][0].clone()
+        y_nn = out["root_y"][0].clone()
+        c_nn = torch.sigmoid(out["contact_logits"][0]).clone()
+
+    # Pokud neurální síť nedrží dostatečný rozsah kroku (např. po učení na převážně stojících klipech),
+    # doplníme biomechanicky svázaný krok + neurální stylové reziduum tak, aby nohy věrně odpovídaly `walk_speed`.
+    q_gait_np, dy_bob_np, c_gait_np = _biomechanical_gait_prior(
+        kin, phase, float(walk_speed), float(arm_l), float(arm_r), float(height), float(step_freq),
+    )
+    q_gait = torch.as_tensor(q_gait_np, dtype=torch.float32, device=dev)
+    c_gait = torch.as_tensor(c_gait_np, dtype=torch.float32, device=dev)
+    dix = {d.name: i for i, d in enumerate(kin.t.dofs)}
+    hip_ptp = 0.0
+    if "hip_flexion_l" in dix and "hip_flexion_r" in dix:
+        hl = q_nn[:, dix["hip_flexion_l"]]
+        hr = q_nn[:, dix["hip_flexion_r"]]
+        hip_ptp = float(0.5 * ((hl.max() - hl.min()) + (hr.max() - hr.min())).cpu())
+
+    w_walk = float(np.clip((abs(float(walk_speed)) - 0.05) / 0.25, 0.0, 1.0))
+    if w_walk > 0.05 and hip_ptp < 0.35:
+        # Plynulý přechod: čím méně síť hýbe nohama, tím větší váhu má biomechanický krok + stylové reziduum sítě
+        alpha_gait = float(np.clip(1.0 - hip_ptp / 0.35, 0.35, 1.0)) * w_walk
+        q_nn_res = (q_nn - q_nn.mean(dim=0, keepdim=True)) * 0.35
+        q0 = ((1.0 - alpha_gait) * q_nn + alpha_gait * (q_gait + q_nn_res)).clamp(kin.rom_lo, kin.rom_hi)
+        y0 = y_nn.mean() + torch.as_tensor(dy_bob_np, dtype=torch.float32, device=dev) + 0.25 * (y_nn - y_nn.mean())
+        c_prob = (1.0 - alpha_gait) * c_nn + alpha_gait * c_gait
+    else:
+        q0 = q_nn
+        y0 = y_nn
+        c_prob = c_nn
 
     rv_np = np.stack([np.zeros(T), yaw, np.zeros(T)], axis=-1).astype(np.float32)
     rr_t = rotvec_to_R(torch.as_tensor(rv_np, device=dev))
@@ -449,8 +579,9 @@ def generate_controlled_clip(
             l_coll = capsule_self_collision_torch(kp3, kin.kp_names, height=float(height))
             l_foot = footprint_map_loss_torch(kp3, kin.kp_names, contact_feet=c_prob)
             l_anc = (q_c - q0).pow(2).mean()
+            l_vel = (q_c[1:] - q_c[:-1]).pow(2).mean() if T > 1 else q_c.new_zeros(())
             l_sm = (q_c[2:] - 2.0 * q_c[1:-1] + q_c[:-2]).pow(2).mean() if T > 2 else q_c.new_zeros(())
-            loss = 25.0 * l_coll + 6.0 * l_foot + 0.5 * l_anc + 2.0 * l_sm
+            loss = 25.0 * l_coll + 8.0 * l_foot + 0.4 * l_anc + 6.0 * l_sm + 0.8 * l_vel
             if not torch.isfinite(loss):
                 break
             opt.zero_grad()
@@ -459,6 +590,16 @@ def generate_controlled_clip(
         q_final = q_opt.detach().clamp(kin.rom_lo, kin.rom_hi)
     else:
         q_final = q0.clamp(kin.rom_lo, kin.rom_hi)
+
+    # Jemné zero-phase vyhlazení trajektorie (potlačí vysokofrekvenční chvění a trhaný skluz)
+    if T >= 5:
+        q_np = q_final.cpu().numpy()
+        for di in range(q_np.shape[1]):
+            q_np[:, di] = _smooth_1d(q_np[:, di], win=5)
+        q_final = torch.as_tensor(q_np, dtype=torch.float32, device=dev).clamp(kin.rom_lo, kin.rom_hi)
+        rp_np = rp_base.cpu().numpy()
+        rp_np[:, 1] = _smooth_1d(rp_np[:, 1], win=5)
+        rp_base = torch.as_tensor(rp_np, dtype=torch.float32, device=dev)
 
     # Posazení nejnižšího bodu chodidel na podlahu Y = 0 + výpočet finálních metrik
     with torch.no_grad():

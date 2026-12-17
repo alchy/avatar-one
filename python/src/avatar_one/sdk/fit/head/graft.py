@@ -37,19 +37,79 @@ def _smoothstep(x: np.ndarray) -> np.ndarray:
     return t * t * (3.0 - 2.0 * t)
 
 
-def _find_neck_cut_y(body_pos: np.ndarray) -> tuple[float, np.ndarray]:
+def _outer_contour_stats(pts_xz: np.ndarray, n_bins: int = 24) -> tuple[float, np.ndarray, int]:
+    """Compute density-independent outer contour radius and bbox-midpoint center via azimuth binning."""
+    cx0 = 0.5 * float(pts_xz[:, 0].min() + pts_xz[:, 0].max())
+    cz0 = 0.5 * float(pts_xz[:, 1].min() + pts_xz[:, 1].max())
+    dx = pts_xz[:, 0] - cx0
+    dz = pts_xz[:, 1] - cz0
+    ang = np.arctan2(dz, dx)
+    r = np.hypot(dx, dz)
+    bins = np.floor((ang + np.pi) / (2.0 * np.pi) * int(n_bins)).astype(np.int32) % int(n_bins)
+
+    outer_pts = []
+    for b in range(int(n_bins)):
+        mask = bins == b
+        if np.any(mask):
+            idx_local = int(np.argmax(r[mask]))
+            outer_pts.append(pts_xz[mask][idx_local])
+    if len(outer_pts) < 4:
+        center = np.array([cx0, cz0], dtype=np.float64)
+        return float(np.mean(r)) if len(r) > 0 else 1e9, center, len(outer_pts)
+
+    outer = np.asarray(outer_pts, dtype=np.float64)
+    center = np.array([
+        0.5 * float(outer[:, 0].min() + outer[:, 0].max()),
+        0.5 * float(outer[:, 1].min() + outer[:, 1].max()),
+    ], dtype=np.float64)
+    mean_r = float(np.mean(np.hypot(outer[:, 0] - center[0], outer[:, 1] - center[1])))
+    return mean_r, center, len(outer_pts)
+
+
+def _find_neck_cut_y(
+    body_pos: np.ndarray,
+    neck_joint_pos: np.ndarray | None = None,
+    head_joint_pos: np.ndarray | None = None,
+) -> tuple[float, np.ndarray]:
     """Locate the narrowest neck cross-section height y_cut and its (x, z) center."""
     y = body_pos[:, 1]
-    y_top = float(y.max())
-    # Search in [y_top - 0.30 m, y_top - 0.16 m] around central torso x
-    x_mid = float(np.median(body_pos[y > y_top - 0.15, 0]))
-    z_mid = float(np.median(body_pos[y > y_top - 0.15, 2]))
 
-    best_y = y_top - 0.23
+    if neck_joint_pos is not None and head_joint_pos is not None:
+        n_pos = np.asarray(neck_joint_pos, dtype=np.float64).reshape(3)
+        h_pos = np.asarray(head_joint_pos, dtype=np.float64).reshape(3)
+        neck_y, head_y = float(n_pos[1]), float(h_pos[1])
+        lo = neck_y + 0.015
+        hi = head_y - 0.025
+        y_raw = 0.55 * neck_y + 0.45 * head_y
+        y_cut = float(np.clip(y_raw, lo, hi)) if lo <= hi else float(0.5 * (neck_y + head_y))
+        ref_xz = 0.55 * n_pos[[0, 2]] + 0.45 * h_pos[[0, 2]]
+        band = body_pos[
+            (np.abs(y - y_cut) < 0.012)
+            & (np.abs(body_pos[:, 0] - ref_xz[0]) < 0.11)
+            & (np.abs(body_pos[:, 2] - ref_xz[1]) < 0.11)
+        ]
+        if len(band) >= 12:
+            _, center_xz, n_bins_hit = _outer_contour_stats(band[:, [0, 2]], n_bins=24)
+            if n_bins_hit >= 6:
+                return y_cut, center_xz
+        return y_cut, ref_xz.astype(np.float64)
+
+    y_top = float(y.max())
+    top_pts = body_pos[y > y_top - 0.15]
+    if len(top_pts) > 0:
+        x_mid = 0.5 * float(top_pts[:, 0].min() + top_pts[:, 0].max())
+        z_mid = 0.5 * float(top_pts[:, 2].min() + top_pts[:, 2].max())
+    else:
+        x_mid = 0.5 * float(body_pos[:, 0].min() + body_pos[:, 0].max())
+        z_mid = 0.5 * float(body_pos[:, 2].min() + body_pos[:, 2].max())
+
+    best_y = y_top - 0.255
     best_r = 1e9
     best_xz = np.array([x_mid, z_mid], dtype=np.float64)
 
-    for y_c in np.linspace(y_top - 0.29, y_top - 0.17, 25):
+    # Restrict search to [y_top - 0.30, y_top - 0.215] so mouth/chin vertices never win over true neck
+    candidates: list[tuple[float, float, np.ndarray]] = []
+    for y_c in np.linspace(y_top - 0.30, y_top - 0.215, 25):
         band = body_pos[
             (np.abs(y - y_c) < 0.010)
             & (np.abs(body_pos[:, 0] - x_mid) < 0.11)
@@ -57,13 +117,40 @@ def _find_neck_cut_y(body_pos: np.ndarray) -> tuple[float, np.ndarray]:
         ]
         if len(band) < 12:
             continue
-        cx, cz = float(band[:, 0].mean()), float(band[:, 2].mean())
-        r = float(np.mean(np.hypot(band[:, 0] - cx, band[:, 2] - cz)))
-        if r < best_r:
-            best_r = r
-            best_y = float(y_c)
-            best_xz = np.array([cx, cz], dtype=np.float64)
-    return best_y, best_xz
+        r, center_xz, n_bins_hit = _outer_contour_stats(band[:, [0, 2]], n_bins=24)
+        if n_bins_hit < 6:
+            continue
+        candidates.append((r, float(y_c), center_xz))
+    if not candidates:
+        return best_y, best_xz
+    min_r = min(c[0] for c in candidates)
+    plateau = [c for c in candidates if c[0] <= min_r + 5e-4]
+    mid_c = plateau[len(plateau) // 2]
+    return mid_c[1], mid_c[2]
+
+
+def _find_head_neck_cut_y(head_pos: np.ndarray) -> float:
+    """Find the actual narrowest neck height on the head mesh in [y_min + 0.22*span, y_min + 0.42*span]."""
+    y = head_pos[:, 1]
+    y_min = float(y.min())
+    y_max = float(y.max())
+    h_span_y = max(y_max - y_min, 1e-4)
+    half_band = max(0.008, 0.03 * h_span_y)
+
+    candidates: list[tuple[float, float]] = []
+    for y_c in np.linspace(y_min + 0.22 * h_span_y, y_min + 0.42 * h_span_y, 25):
+        band = head_pos[np.abs(y - y_c) < half_band]
+        if len(band) < 12:
+            continue
+        r, _, n_bins_hit = _outer_contour_stats(band[:, [0, 2]], n_bins=24)
+        if n_bins_hit < 6:
+            continue
+        candidates.append((r, float(y_c)))
+    if not candidates:
+        return y_min + 0.28 * h_span_y
+    min_r = min(c[0] for c in candidates)
+    plateau = [c for c in candidates if c[0] <= min_r + 5e-4]
+    return plateau[len(plateau) // 2][1]
 
 
 def _fit_fourier_ring(pts_xz: np.ndarray, center_xz: np.ndarray, k_harmonics: int = 8) -> np.ndarray:
@@ -102,6 +189,8 @@ def graft_head_to_body(
     head_uv: np.ndarray | None = None,
     blend_band_m: float = 0.032,
     k_harmonics: int = 8,
+    neck_joint_pos: np.ndarray | None = None,
+    head_joint_pos: np.ndarray | None = None,
 ) -> GraftResult:
     """Align, cut at mid-neck, and C1 Fourier-blend a detail 3D head mesh onto a 3D body mesh."""
     Vb = np.asarray(body_positions, dtype=np.float64)
@@ -109,23 +198,27 @@ def graft_head_to_body(
     Vh = np.asarray(head_positions, dtype=np.float64)
     Fh = np.asarray(head_triangles, dtype=np.int32)
 
-    y_cut, neck_xz = _find_neck_cut_y(Vb)
+    y_cut, neck_xz = _find_neck_cut_y(
+        Vb, neck_joint_pos=neck_joint_pos, head_joint_pos=head_joint_pos
+    )
     y_top_body = float(Vb[:, 1].max())
     body_head_h = max(y_top_body - y_cut, 0.14)
 
-    # Align detail head: match cranial height (crown to neck base ~80% of head mesh height)
-    h_span_y = max(float(Vh[:, 1].max() - Vh[:, 1].min()), 1e-4)
-    head_y_cut_local = float(Vh[:, 1].min()) + 0.18 * h_span_y
+    # Align detail head: find the true narrowest neck cross-section on Vh (avoids cutting bust shoulders)
+    head_y_cut_local = _find_head_neck_cut_y(Vh)
     head_h_above_cut = max(float(Vh[:, 1].max()) - head_y_cut_local, 1e-4)
     scale = float(np.clip(body_head_h / head_h_above_cut, 0.75, 1.30))
 
     # Scale and translate head so its neck cut sits at (neck_xz[0], y_cut, neck_xz[1])
     Vh_s = Vh * scale
     head_ring_mask = np.abs(Vh_s[:, 1] - head_y_cut_local * scale) < 0.015
-    if np.any(head_ring_mask):
-        h_ring_xz = np.array([Vh_s[head_ring_mask, 0].mean(), Vh_s[head_ring_mask, 2].mean()], dtype=np.float64)
+    if int(np.sum(head_ring_mask)) >= 6:
+        _, h_ring_xz, _ = _outer_contour_stats(Vh_s[head_ring_mask][:, [0, 2]], n_bins=24)
     else:
-        h_ring_xz = np.array([Vh_s[:, 0].mean(), Vh_s[:, 2].mean()], dtype=np.float64)
+        h_ring_xz = np.array([
+            0.5 * float(Vh_s[:, 0].min() + Vh_s[:, 0].max()),
+            0.5 * float(Vh_s[:, 2].min() + Vh_s[:, 2].max()),
+        ], dtype=np.float64)
 
     shift = np.array([
         neck_xz[0] - h_ring_xz[0],
@@ -167,7 +260,7 @@ def graft_head_to_body(
             r_body_th = _eval_fourier_ring(c_body, th)
             r_head_th = np.maximum(_eval_fourier_ring(c_head, th), 1e-4)
             # Blend radial ratio smoothly toward body rim profile
-            delta_r = np.clip(r_body_th - r_head_th, -0.025, 0.025) * w_c1
+            delta_r = np.clip(r_body_th - r_head_th, -0.035, 0.035) * w_c1
             r_new = np.maximum(r_cur + delta_r, 0.015)
             ratio = r_new / r_cur
             Vh_blend[in_band, 0] = neck_xz[0] + dx * ratio
@@ -200,14 +293,25 @@ def graft_head_to_body(
         # Fallback to unblended aligned head if C1 blend ever causes a flip
         Vh_blend = Vh_al
         flips = 0
+        gap_after_mm = gap_before_mm
+
+    # Physically compact/remove unused vertices below the cut so bust/shoulder vertices
+    # never pollute downstream geometry estimators (_estimate_eye_centers, build_hair_shell).
+    used_v, inv = np.unique(Fh_cut.reshape(-1), return_inverse=True)
+    Vh_compact = Vh_blend[used_v]
+    Fh_compact = inv.reshape(-1, 3).astype(np.int32)
+    if uv_h_cut is not None and uv_h_cut.ndim == 2 and len(uv_h_cut) == len(Vh_blend):
+        uv_h_compact = uv_h_cut[used_v]
+    else:
+        uv_h_compact = uv_h_cut
 
     return GraftResult(
         body_positions=Vb.astype(np.float32),
         body_triangles=Fb_cut.astype(np.int32),
         body_uv=uv_b_cut,
-        head_positions=Vh_blend.astype(np.float32),
-        head_triangles=Fh_cut.astype(np.int32),
-        head_uv=uv_h_cut,
+        head_positions=Vh_compact.astype(np.float32),
+        head_triangles=Fh_compact,
+        head_uv=uv_h_compact,
         y_cut_m=float(y_cut),
         head_scale=float(scale),
         seam_gap_before_mm=round(gap_before_mm, 2),

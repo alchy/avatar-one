@@ -17,6 +17,11 @@ from scipy.spatial.transform import Rotation
 
 from avatar_one.sdk.core.head_bank import HeadPoseTrack
 from avatar_one.sdk.fit.head.basis import AnchorSpec, HeadDeformBasis
+from avatar_one.sdk.fit.head.face_landmarks import (
+    detect_face_landmarks_68,
+    map_face68_to_template_vertices,
+    yaw_gate_face68_weights,
+)
 from avatar_one.sdk.fit.head.multiview_lm import (
     HeadFitResult,
     HeadViewObservation,
@@ -120,21 +125,63 @@ def build_default_head_basis(
     tris = np.asarray(triangles, dtype=np.int32)
     lms = landmarks or {}
 
-    def _lm_pos(name: str, fallback: list[float]) -> np.ndarray:
+    def _nearest_v(target_xyz: list[float] | np.ndarray) -> np.ndarray:
+        t = np.asarray(target_xyz, dtype=np.float64)
+        idx = int(np.argmin(np.sum((pos - t[None, :]) ** 2, axis=1)))
+        return pos[idx].copy()
+
+    def _lm_pos(name: str, fallback_xyz: np.ndarray) -> np.ndarray:
         if name in lms and 0 <= int(lms[name]) < len(pos):
             return pos[int(lms[name])].copy()
-        return np.array(fallback, dtype=np.float64)
+        return _nearest_v(fallback_xyz)
 
-    p_nose = _lm_pos("pronasale", [0.0, 0.002, 0.125])
-    p_chin = _lm_pos("menton", [0.0, -0.075, 0.085])
-    p_top = _lm_pos("vertex", [0.0, 0.140, 0.000])
-    p_zyg_l = _lm_pos("zygion_l", [0.068, 0.015, 0.045])
-    p_zyg_r = _lm_pos("zygion_r", [-0.068, 0.015, 0.045])
-    p_gon_l = _lm_pos("gonion_l", [0.055, -0.048, 0.025])
-    p_gon_r = _lm_pos("gonion_r", [-0.055, -0.048, 0.025])
-    p_brow_l = _lm_pos("brow_l", [0.035, 0.052, 0.095])
-    p_brow_r = _lm_pos("brow_r", [-0.035, 0.052, 0.095])
-    p_occ = pos[int(np.argmin(pos[:, 2]))].copy()
+    x, y, z = pos[:, 0], pos[:, 1], pos[:, 2]
+    p_nose = (
+        pos[int(lms["pronasale"])].copy()
+        if "pronasale" in lms and 0 <= int(lms["pronasale"]) < len(pos)
+        else pos[int(np.argmax(z - 1.2 * np.abs(x)))].copy()
+    )
+    p_top = (
+        pos[int(lms["vertex"])].copy()
+        if "vertex" in lms and 0 <= int(lms["vertex"]) < len(pos)
+        else pos[int(np.argmax(y))].copy()
+    )
+    p_occ = pos[int(np.argmin(z))].copy()
+
+    # Derive cranial scale from crown-to-nose height so bust shoulders never bias face anchors
+    head_h = max(float(p_top[1] - p_nose[1]), 0.06)
+    face_band = pos[np.abs(y - p_nose[1]) < 0.5 * head_h]
+    if len(face_band) < 12:
+        face_band = pos
+    face_half_w = max(0.5 * float(face_band[:, 0].max() - face_band[:, 0].min()), 0.04)
+    face_z_front = float(p_nose[2])
+    face_z_mid = 0.5 * float(face_band[:, 2].min() + face_band[:, 2].max())
+
+    p_chin = _lm_pos("menton", np.array([p_nose[0], p_nose[1] - 0.55 * head_h, face_z_front - 0.15 * head_h]))
+    p_zyg_l = _lm_pos(
+        "zygion_l",
+        np.array([p_nose[0] + 0.85 * face_half_w, p_nose[1] + 0.08 * head_h, face_z_mid + 0.35 * (face_z_front - face_z_mid)]),
+    )
+    p_zyg_r = _lm_pos(
+        "zygion_r",
+        np.array([p_nose[0] - 0.85 * face_half_w, p_nose[1] + 0.08 * head_h, face_z_mid + 0.35 * (face_z_front - face_z_mid)]),
+    )
+    p_gon_l = _lm_pos(
+        "gonion_l",
+        np.array([p_nose[0] + 0.72 * face_half_w, p_nose[1] - 0.36 * head_h, face_z_mid + 0.15 * (face_z_front - face_z_mid)]),
+    )
+    p_gon_r = _lm_pos(
+        "gonion_r",
+        np.array([p_nose[0] - 0.72 * face_half_w, p_nose[1] - 0.36 * head_h, face_z_mid + 0.15 * (face_z_front - face_z_mid)]),
+    )
+    p_brow_l = _lm_pos(
+        "brow_l",
+        np.array([p_nose[0] + 0.42 * face_half_w, p_nose[1] + 0.34 * head_h, face_z_front - 0.12 * head_h]),
+    )
+    p_brow_r = _lm_pos(
+        "brow_r",
+        np.array([p_nose[0] - 0.42 * face_half_w, p_nose[1] + 0.34 * head_h, face_z_front - 0.12 * head_h]),
+    )
 
     anchors = [
         AnchorSpec("zygion_l", p_zyg_l, radius_m=0.048, dof="xz", bounds_m=(0.014, 0.010, 0.012), mirror_pair="zygion_r"),
@@ -183,7 +230,7 @@ def extract_head_silhouette_mask(bgr: np.ndarray, head_uv: np.ndarray) -> np.nda
     """Extract a clean foreground head silhouette mask in a padded ROI around projected head_uv."""
     h, w = bgr.shape[:2]
     finite = head_uv[np.isfinite(head_uv).all(axis=1)]
-    if len(finite) < 8:
+    if len(finite) < 3:
         return None
     u_min, u_max = float(finite[:, 0].min()), float(finite[:, 0].max())
     v_min, v_max = float(finite[:, 1].min()), float(finite[:, 1].max())
@@ -239,6 +286,7 @@ def run_turnaround_head_fit_and_bake(
     template_uv: np.ndarray | None = None,
     max_views: int = 12,
     bake_resolution: int = 0,
+    use_face_landmarks: bool = True,
 ) -> tuple[HeadFitResult, DirectBakeResult | None, dict]:
     """Run end-to-end multi-view head fit (and optional direct 4K UV bake) on a turnaround video."""
     clip = load_turnaround_clip(meta_dir)
@@ -270,12 +318,22 @@ def run_turnaround_head_fit_and_bake(
     v_ids = np.array([v_id for _, _, v_id, _ in lm_spec], dtype=np.int32)
     pts_local_6 = np.stack([p3 for _, _, _, p3 in lm_spec], axis=0).astype(np.float64)
 
+    face68_lm_ids: list[int] = []
+    face68_vids = np.empty(0, dtype=np.int32)
+    face68_pts_local = np.empty((0, 3), dtype=np.float64)
+    if use_face_landmarks:
+        face68_map = map_face68_to_template_vertices(pos, template_landmarks)
+        face68_lm_ids = sorted(face68_map.keys())
+        face68_vids = np.array([face68_map[k] for k in face68_lm_ids], dtype=np.int32)
+        face68_pts_local = pos[face68_vids].astype(np.float64)
+
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise FileNotFoundError(f"Cannot open video: {video_path}")
 
     observations: list[HeadViewObservation] = []
     tex_views: list[TextureViewFrame] = []
+    n_face_views = 0
     z0 = np.zeros(3, dtype=np.float64)
     try:
         for k_i, t_idx in enumerate(sel_indices):
@@ -303,23 +361,54 @@ def run_turnaround_head_fit_and_bake(
                 elif abs(yaw_v) > 65.0 and name in ("eye_l", "eye_r"):
                     kp_w[j] *= 0.35
 
+            obs_vids = v_ids
+            obs_px = kp_px
+            obs_w = kp_w
+            obs_pts_local = pts_local_6
+
+            if use_face_landmarks and len(face68_lm_ids) > 0 and abs(yaw_v) <= 75.0:
+                head_bbox: tuple[float, float, float, float] | None = None
+                if len(valid_kp) >= 2:
+                    head_bbox = (
+                        float(valid_kp[:, 0].min()),
+                        float(valid_kp[:, 1].min()),
+                        float(valid_kp[:, 0].max()),
+                        float(valid_kp[:, 1].max()),
+                    )
+                det_face = detect_face_landmarks_68(bgr, head_bbox_xyxy=head_bbox)
+                if det_face is not None:
+                    lm68_px, lm68_sc = det_face
+                    sub_px = lm68_px[face68_lm_ids]
+                    sub_sc = lm68_sc[face68_lm_ids]
+                    sub_w = yaw_gate_face68_weights(face68_lm_ids, sub_sc, yaw_v)
+                    keep = sub_w > 0.05
+                    if np.any(keep):
+                        n_face_views += 1
+                        obs_vids = np.concatenate([obs_vids, face68_vids[keep]])
+                        obs_px = np.concatenate([obs_px, sub_px[keep]], axis=0)
+                        obs_w = np.concatenate([obs_w, sub_w[keep]])
+                        obs_pts_local = np.concatenate([obs_pts_local, face68_pts_local[keep]], axis=0)
+
             # Hold out every 4th view (when >= 6 views) for deterministic holdout verification
             role = "holdout" if (len(sel_indices) >= 6 and (k_i % 4 == 2)) else "fit"
             observations.append(
                 HeadViewObservation(
                     track_index=t_idx,
-                    landmark_vidx=v_ids,
-                    landmark_px=kp_px,
-                    landmark_weight=kp_w,
+                    landmark_vidx=obs_vids,
+                    landmark_px=obs_px,
+                    landmark_weight=obs_w,
                     silhouette_mask=sil_mask,
                     role=role,
-                    landmark_pts_local=pts_local_6,
+                    landmark_pts_local=obs_pts_local,
                 )
             )
             if bake_resolution > 0 and template_uv is not None and abs(yaw_v) <= 95.0:
                 rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                # Do not clip sunlit cheeks with coarse Lab ROI threshold; z-buffer + facing angle guard visibility
-                tex_views.append(TextureViewFrame(track_index=t_idx, rgb=rgb, valid_mask=None))
+                bake_mask: np.ndarray | None = None
+                if sil_mask is not None:
+                    k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+                    bake_mask = cv2.dilate(sil_mask.astype(np.uint8), k_dil, iterations=1) > 0
+                tex_views.append(TextureViewFrame(track_index=t_idx, rgb=rgb, valid_mask=bake_mask))
     finally:
         cap.release()
 
@@ -360,6 +449,7 @@ def run_turnaround_head_fit_and_bake(
         "holdout_after": {k: round(float(v), 3) for k, v in fit_res.metrics["holdout_after"].items()},
         "bake_coverage_pct": round(100.0 * float(bake_res.coverage.mean()), 2) if bake_res is not None else None,
         "bake_frames_used": int(bake_res.frames_used) if bake_res is not None else 0,
+        "face_landmarks_used": int(n_face_views),
     }
     return fit_res, bake_res, summary
 

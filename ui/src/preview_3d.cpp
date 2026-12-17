@@ -106,11 +106,15 @@ void drawAvatarPreview3D(
     c.frame(box, Ink::Line, 6.f, 1.f);
 
     // Interactive rotatable 3D head point cloud from head_fit_summary.json (Head & Mimic tab)
+    float g_head_yaw = 0.0f, g_head_pitch = 0.0f, g_head_roll = 0.0f;
+    float g_shoulder_lift = 0.0f, g_hand_open = 0.0f;
+    state.currentGesturePose(g_head_yaw, g_head_pitch, g_head_roll, g_shoulder_lift, g_hand_open);
+
     if (draw_head_3d) {
         const Box hb = box.inset(pad);
         c.frame(hb, Ink::LineSoft, 4.f, 1.f);
-        const float hyaw = state.cam_yaw_deg * 3.14159265f / 180.0f;
-        const float hpitch = state.cam_pitch_deg * 3.14159265f / 180.0f;
+        const float hyaw = state.cam_yaw_deg * 3.14159265f / 180.0f + g_head_yaw;
+        const float hpitch = -state.cam_pitch_deg * 3.14159265f / 180.0f + g_head_pitch;
         const float hcx = hb.x + hb.w * 0.5f;
         const float hcy = hb.y + hb.h * 0.52f;
         const float hscale = std::min(hb.w, hb.h) * 2.4f;
@@ -134,8 +138,11 @@ void drawAvatarPreview3D(
         return;
     }
 
-    // 1:1 Pixel-Aligned Compare: TOP = Avatar in exact same camera/position/size as video, BOTTOM = Real Video!
+    // 1:1 Pixel-Aligned Compare: TOP = Avatar in exact same camera/position/size as video (when Yaw/Pitch ~ 0),
+    // falls through to rotatable 3D skeleton/capsules on top when user adjusts Camera Yaw/Pitch!
+    const bool cam_rotated = (std::abs(state.cam_yaw_deg) > 0.5f) || (std::abs(state.cam_pitch_deg) > 0.5f);
     if (opts.view_mode == ViewMode::VideoCompare &&
+        !cam_rotated &&
         opts.aligned_avatar_image_id.valid() &&
         opts.overlay_image_id.valid()) {
         const float gap = 6.f;
@@ -162,7 +169,7 @@ void drawAvatarPreview3D(
     }
 
     const float cam_yaw = state.cam_yaw_deg * 3.14159265f / 180.0f;
-    const float cam_pitch = state.cam_pitch_deg * 3.14159265f / 180.0f;
+    const float cam_pitch = -state.cam_pitch_deg * 3.14159265f / 180.0f;
     const float bcx = body_box.x + body_box.w * 0.5f;
     const float bcy = body_box.y + body_box.h * 0.52f;
     const float bscale = std::min(body_box.w, body_box.h) * 0.45f;
@@ -172,16 +179,31 @@ void drawAvatarPreview3D(
     const PreviewFrame* active_pf = nullptr;
     if (has_real_clip) {
         sampled_frame = playback != nullptr ? playback->sampleFrame(*clip) : clip->frames[0];
-        auto applyArmOffset = [&](int idx, float dy, float dx_sign) {
+        auto applyArmOffset = [&](int idx, float dy, float dx_sign, float extra_spread) {
             if (idx >= 0 && idx < static_cast<int>(sampled_frame.joints.size())) {
                 sampled_frame.joints[static_cast<size_t>(idx)][1] += dy;
-                sampled_frame.joints[static_cast<size_t>(idx)][0] += dx_sign * state.arm_spread * 0.35f;
+                sampled_frame.joints[static_cast<size_t>(idx)][0] += dx_sign * (state.arm_spread * 0.35f + extra_spread);
             }
         };
-        applyArmOffset(clip->left_elbow_index, state.arm_l_lift * 0.20f, 0.5f);
-        applyArmOffset(clip->left_wrist_index, state.arm_l_lift * 0.42f, 1.0f);
-        applyArmOffset(clip->right_elbow_index, state.arm_r_lift * 0.20f, -0.5f);
-        applyArmOffset(clip->right_wrist_index, state.arm_r_lift * 0.42f, -1.0f);
+        applyArmOffset(clip->left_elbow_index, state.arm_l_lift * 0.20f + g_shoulder_lift * 0.14f + g_hand_open * 0.06f, 0.5f, g_hand_open * 0.12f);
+        applyArmOffset(clip->left_wrist_index, state.arm_l_lift * 0.42f + g_shoulder_lift * 0.18f + g_hand_open * 0.12f, 1.0f, g_hand_open * 0.24f);
+        applyArmOffset(clip->right_elbow_index, state.arm_r_lift * 0.20f + g_shoulder_lift * 0.14f + g_hand_open * 0.06f, -0.5f, g_hand_open * 0.12f);
+        applyArmOffset(clip->right_wrist_index, state.arm_r_lift * 0.42f + g_shoulder_lift * 0.18f + g_hand_open * 0.12f, -1.0f, g_hand_open * 0.24f);
+        if (g_shoulder_lift > 1e-4f) {
+            for (size_t ji = 0; ji < clip->joint_names.size() && ji < sampled_frame.joints.size(); ++ji) {
+                const auto& jn = clip->joint_names[ji];
+                if (jn.find("shoulder") != std::string::npos || jn.find("collar") != std::string::npos) {
+                    sampled_frame.joints[ji][1] += g_shoulder_lift * 0.09f;
+                }
+            }
+        }
+        if (clip->head_joint_index >= 0 && clip->head_joint_index < static_cast<int>(sampled_frame.joints.size()) &&
+            (std::abs(g_head_yaw) > 1e-4f || std::abs(g_head_pitch) > 1e-4f || std::abs(g_head_roll) > 1e-4f)) {
+            auto& hj = sampled_frame.joints[static_cast<size_t>(clip->head_joint_index)];
+            hj[0] += std::sin(g_head_roll) * 0.10f + std::sin(g_head_yaw) * 0.05f;
+            hj[1] -= std::sin(g_head_pitch) * 0.07f;
+            hj[2] += std::sin(g_head_pitch) * 0.08f;
+        }
 
         const PreviewFrame& pf = sampled_frame;
         active_pf = &pf;
@@ -285,8 +307,17 @@ void drawAvatarPreview3D(
         for (size_t i = 0; i < proj.size(); ++i) {
             const bool is_head = (static_cast<int>(i) == clip->head_joint_index);
             if (is_head) {
-                c.circle(proj[i], bscale * 0.11f, Ink::Text, 1.8f);
+                const float hr = bscale * 0.11f;
+                c.circle(proj[i], hr, Ink::Text, 1.8f);
                 c.disc(proj[i], 3.2f, Ink::Apricot);
+                // Gesture head orientation cue (yaw/pitch/roll)
+                const Pt gaze_tip{
+                    proj[i].x + std::sin(g_head_yaw + g_head_roll) * hr * 0.9f,
+                    proj[i].y + std::sin(g_head_pitch) * hr * 0.9f,
+                };
+                if (std::abs(g_head_yaw) > 1e-3f || std::abs(g_head_pitch) > 1e-3f || std::abs(g_head_roll) > 1e-3f) {
+                    c.line(proj[i], gaze_tip, Ink::Apricot, 2.0f);
+                }
             } else {
                 c.disc(proj[i], 2.5f, Ink::Text);
             }

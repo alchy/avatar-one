@@ -101,6 +101,20 @@ def _cmd_list_actions(_args) -> int:
     return 0
 
 
+def _cmd_list_avatars(args) -> int:
+    from avatar_one.sdk.workflow.project import list_projects
+
+    root = pathlib.Path(args.root) if getattr(args, "root", "") else REPO
+    projects = list_projects(root)
+    payload = {
+        "format": "ithaca-avatars/1",
+        "count": len(projects),
+        "avatars": projects,
+    }
+    print(json.dumps(payload, ensure_ascii=False), file=sys.stdout, flush=True)
+    return 0
+
+
 # --------------------------------------------------------------------------- 2) fit-motion
 
 def _cmd_fit_motion(args) -> int:
@@ -135,8 +149,10 @@ def _cmd_fit_motion(args) -> int:
         rng = np.random.default_rng(42)
         q_init = q_init + rng.normal(0.0, 0.08, size=q_init.shape)
 
-    # Načtení šedotónových snímků z reálného videa pro DIS optický tok (rychlejší a plynulejší fit!)
+    # Načtení šedotónových snímků + konturových masek z reálného videa (pro DIS tok a per-joint 3D spline vyhlazení)
     grays = None
+    sil_masks = None
+    v_found = None
     if npz_path is not None and npz_path.is_file():
         meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
         v_found = _find_video_for_meta(meta_dir, meta_dir.name)
@@ -153,6 +169,16 @@ def _cmd_fit_motion(args) -> int:
                 if all(g is not None for g in g_list):
                     grays = g_list
                     emit_event("fit.video", "running", 0.35, f"načteno {len(grays)} snímků videa pro DIS optický tok")
+            try:
+                from avatar_one.sdk.nn.masks import extract_foreground_masks
+                fg = extract_foreground_masks(v_found, [int(fn) for fn in clip.frames])
+                m_list = [fg.masks.get(int(fn)) for fn in clip.frames]
+                if all(m is not None for m in m_list):
+                    sil_masks = m_list
+                    emit_event("fit.masks", "running", 0.40,
+                               f"konturové masky ({fg.source}, {len(sil_masks)} snímků) pro per-joint 3D spline")
+            except Exception:
+                sil_masks = None
 
     # Změříme 2D chybu klíčových bodů před fitem
     km = KinematicModel(tpl)
@@ -169,18 +195,119 @@ def _cmd_fit_motion(args) -> int:
     kp_orig = _median_kp_err(clip.root_pos, clip.root_rot, clip.q)
     kp_before = _median_kp_err(clip.root_pos, clip.root_rot, q_init)
 
+    # Multi-start výběr základního postavení a náklonu před fitem (vzpřímený postoj + varianty náklonu pánve/trupu)
+    from scipy.spatial.transform import Rotation as _Rot
+    dix_t = {d.name: i for i, d in enumerate(tpl.dofs)}
+    rr_init = clip.root_rot.copy()
+    R_init_m = _Rot.from_rotvec(clip.root_rot).as_matrix()
+
+    def _upright_q(q_base: np.ndarray, pitch_deg: float = 0.0, roll_deg: float = 0.0) -> np.ndarray:
+        qn = q_base.copy()
+        for nm in ("lumbar_bend", "lumbar_twist", "thoracic_bend", "thoracic_twist"):
+            if nm in dix_t:
+                qn[:, dix_t[nm]] = 0.0
+        for nm in ("lumbar_flexion", "thoracic_flexion"):
+            if nm in dix_t:
+                qn[:, dix_t[nm]] = np.radians(pitch_deg * 0.5)
+        if "lumbar_bend" in dix_t and roll_deg != 0.0:
+            qn[:, dix_t["lumbar_bend"]] = np.radians(roll_deg)
+        for nm in ("hip_flexion_l", "hip_flexion_r"):
+            if nm in dix_t:
+                qn[:, dix_t[nm]] = np.maximum(qn[:, dix_t[nm]], np.radians(-2.0))
+        return qn
+
+    def _rot_tilt(pitch_deg: float = 0.0, roll_deg: float = 0.0) -> np.ndarray:
+        dR = _Rot.from_euler("xz", [pitch_deg, roll_deg], degrees=True).as_matrix()
+        return _Rot.from_matrix(np.einsum("tij,jk->tik", R_init_m, dR)).as_rotvec()
+
+    init_cands = [
+        ("warm_start", rr_init, q_init),
+        ("orig_clip", clip.root_rot, clip.q),
+        ("upright_neutral", rr_init, _upright_q(q_init, 0.0, 0.0)),
+        ("upright_tilt_l", _rot_tilt(0.0, -5.0), _upright_q(q_init, 0.0, -3.0)),
+        ("upright_tilt_r", _rot_tilt(0.0, 5.0), _upright_q(q_init, 0.0, 3.0)),
+        ("upright_pitch_fwd", _rot_tilt(4.0, 0.0), _upright_q(q_init, 4.0, 0.0)),
+    ]
+    best_name, best_score = "warm_start", float("inf")
+    for cname, rr_c, q_c in init_cands:
+        ekp = _median_kp_err(clip.root_pos, rr_c, q_c)
+        # Lehká preference vzpřímeného základního postavení bez zkroucení
+        tw_c = 0.0
+        if "lumbar_twist" in dix_t and "thoracic_twist" in dix_t:
+            tw_c = float(np.degrees(np.abs(q_c[:, dix_t["lumbar_twist"]] + q_c[:, dix_t["thoracic_twist"]]).mean()))
+        sc_c = ekp + 0.08 * tw_c
+        if sc_c < best_score:
+            best_score = sc_c
+            best_name = cname
+            rr_init = rr_c
+            q_init = q_c
+    kp_before = _median_kp_err(clip.root_pos, rr_init, q_init)
+
     cfg = SpaceTimeConfig(
         max_iters=int(args.max_iters),
         fit_proportions=bool(args.fit_proportions),
         use_viterbi=False if not (npz_path and npz_path.is_file()) else True,
+        max_tilt_rate_deg_s=float(getattr(args, "max_tilt_rate", 20.0)),
+        auto_tilt_rate=not bool(getattr(args, "no_auto_tilt_rate", False)),
     )
+
+    # Odhad roviny podlahy (ground) a kontaktů chodidel pro fyzikální omezení podlahy v spacetime/1
+    fk_init = km.fk_batch(clip.root_pos, rr_init, q_init, clip.height)["K"]
+    foot_ki = [km.kp_idx[n] for n in ("heel_l", "toe_l", "heel_r", "toe_r") if n in km.kp_idx]
+    g_n = clip.ground_R.T @ np.array([0.0, 1.0, 0.0], dtype=float)
+    g_n /= max(float(np.linalg.norm(g_n)), 1e-9)
+    y_floor = float(np.percentile(fk_init[:, foot_ki] @ g_n, 5)) if foot_ki else 0.0
+    ground = (g_n, -y_floor)
+    if clip.contact_pts is not None and clip.contact_pts.shape == (clip.T, 4):
+        contacts_init = np.asarray(clip.contact_pts, dtype=bool)
+    else:
+        c_pts0, _ = clip.compute_contacts(tpl)
+        contacts_init = np.asarray(c_pts0, dtype=bool)
+
     emit_event("fit.solve", "running", 0.48,
-               f"spacetime/1 (iters={cfg.max_iters}, flow={'ano' if grays else 'ne'}, kp_orig={kp_orig:.1f}px, kp_ws={kp_before:.1f}px)")
+               f"spacetime/1 (init={best_name}, iters={cfg.max_iters}, flow={'ano' if grays else 'ne'}, kp_orig={kp_orig:.1f}px, kp_init={kp_before:.1f}px)")
 
     res = solve_spacetime(
-        tpl, clip.root_pos, clip.root_rot, q_init, kp_list, cams,
-        height=clip.height, fps=clip.fps, grays=grays, cfg=cfg,
+        tpl, clip.root_pos, rr_init, q_init, kp_list, cams,
+        height=clip.height, fps=clip.fps, grays=grays,
+        ground=ground, contacts=contacts_init, cfg=cfg,
     )
+
+    from avatar_one.sdk.core import MotionClip
+    from avatar_one.sdk.fit.physics_losses import refine_clip_physics
+    from avatar_one.sdk.runtime.preview import export_clip_preview
+    fitted_clip = MotionClip(
+        frames=clip.frames, fps=clip.fps, q=res["q"],
+        root_pos=res["root_pos"], root_rot=res["root_rot"],
+        height=clip.height, ground_R=clip.ground_R, ground_d=clip.ground_d,
+        solver="spacetime/1",
+    )
+    c_pts_init, c_feet_init = fitted_clip.compute_contacts(tpl)
+    fitted_clip.contact_feet = c_feet_init
+    phys_stats: dict = {}
+    if not getattr(args, "no_physics", False):
+        try:
+            fitted_clip, phys_stats = refine_clip_physics(
+                fitted_clip,
+                steps=40,
+                w_coll=60.0,
+                w_foot=12.0,
+                w_smooth=1.5,
+                w_anchor=0.25,
+                uv_obs=kp2d_arr,
+                w_obs=sc_arr,
+                cams=cams,
+                w_reproj=14.0,
+                silhouette_masks=sil_masks,
+                grays=grays,
+            )
+            res["q"] = fitted_clip.q
+            res["root_pos"] = fitted_clip.root_pos
+            res["root_rot"] = fitted_clip.root_rot
+        except Exception:
+            pass
+
+    # Přepočet 2D chyby a uložení motion_fit.npz AŽ PO fyzikální rafinaci!
     kp_after = _median_kp_err(res["root_pos"], res["root_rot"], res["q"])
 
     out_path = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "motion_fit.npz")
@@ -194,24 +321,6 @@ def _cmd_fit_motion(args) -> int:
         root_rot_fit=res["root_rot"].astype(np.float32),
         solver=np.array("spacetime/1"),
     )
-
-    from avatar_one.sdk.core import MotionClip
-    from avatar_one.sdk.fit.physics_losses import refine_clip_physics
-    from avatar_one.sdk.runtime.preview import export_clip_preview
-    fitted_clip = MotionClip(
-        frames=clip.frames, fps=clip.fps, q=res["q"],
-        root_pos=res["root_pos"], root_rot=res["root_rot"],
-        height=clip.height, solver="spacetime/1",
-    )
-    c_pts_init, c_feet_init = fitted_clip.compute_contacts(tpl)
-    fitted_clip.contact_feet = c_feet_init
-    phys_stats: dict = {}
-    if not getattr(args, "no_physics", False):
-        try:
-            fitted_clip, phys_stats = refine_clip_physics(fitted_clip, steps=35, w_coll=80.0, w_foot=12.0, w_smooth=1.2, w_anchor=0.25)
-            res["q"] = fitted_clip.q
-        except Exception:
-            pass
 
     # Atomický zápis zpět do zdrojového .arrays.npz při --in-place (jen pokud zlepšil nebo udržel přesnost!)
     updated_in_place = False
@@ -289,7 +398,15 @@ def _cmd_fit_body(args) -> int:
                {"proportions": {k: round(float(v), 4) for k, v in proportions.items()}})
 
     gestures = extract_gestures_from_clip(tpl, clip)
-    out_dir = pathlib.Path(args.out_dir) if args.out_dir else (REPO / "data" / "derived" / "editor" / "body")
+    avatar_id = getattr(args, "avatar_id", "") or ""
+    project = None
+    if avatar_id:
+        from avatar_one.sdk.workflow.project import get_project
+
+        project = get_project(REPO, avatar_id)
+        out_dir = pathlib.Path(args.out_dir) if args.out_dir else project.body_dir
+    else:
+        out_dir = pathlib.Path(args.out_dir) if args.out_dir else (REPO / "data" / "derived" / "editor" / "body")
     out_dir.mkdir(parents=True, exist_ok=True)
     prop_file = out_dir / "proportions.json"
     gest_file = out_dir / "gestures.json"
@@ -337,14 +454,35 @@ def _cmd_fit_body(args) -> int:
             mesh = Mesh.from_rig(rig_p, coarse=True, device="cpu")
             bs_res = fit_dqs_body_shape(mesh, clip, cams, frames_bgr, n_views=6, steps=35, masks=fg_masks)
             bone_opt, girth_opt = bs_res.bone, bs_res.girth
-            bs_dict = {"video": pathlib.Path(v_found).stem, **bs_res.to_dict()}
-            (out_dir / "body_shape.json").write_text(json.dumps(bs_dict, ensure_ascii=False, indent=2), encoding="utf-8")
+            v_stem = pathlib.Path(v_found).stem
+            bs_dict = {"video": v_stem, **bs_res.to_dict()}
+            bs_json = json.dumps(bs_dict, ensure_ascii=False, indent=2)
+            if project is not None:
+                project.body_shape_path.parent.mkdir(parents=True, exist_ok=True)
+                project.body_shape_path.write_text(bs_json, encoding="utf-8")
+            else:
+                (out_dir / "body_shape.json").write_text(bs_json, encoding="utf-8")
+                shapes_dir = out_dir / "shapes"
+                shapes_dir.mkdir(parents=True, exist_ok=True)
+                (shapes_dir / f"{v_stem}.json").write_text(bs_json, encoding="utf-8")
             shape_metrics = {
                 "iou_before": round(bs_res.iou_before, 4),
                 "iou_after": round(bs_res.iou_after, 4),
                 "outline_err_before_px": round(bs_res.outline_err_before_px, 2),
                 "outline_err_after_px": round(bs_res.outline_err_after_px, 2),
             }
+
+    if project is not None:
+        project.update_stage(
+            "fit_body",
+            "ok",
+            metrics={
+                "gesture_count": len(gestures["gestures"]),
+                "proportions": {k: round(float(v), 4) for k, v in proportions.items()},
+                **shape_metrics,
+            },
+            source_video=v_found or None,
+        )
 
     prev_path = REPO / "data" / "derived" / "editor" / "preview_frames.json"
     export_clip_preview(tpl, clip, prev_path, gestures=gestures["gestures"],
@@ -354,17 +492,22 @@ def _cmd_fit_body(args) -> int:
     shape_txt = (f" | DQS IoU {shape_metrics['iou_before']*100:.1f}% -> {shape_metrics['iou_after']*100:.1f}% "
                  f"(outline {shape_metrics['outline_err_before_px']:.1f} -> {shape_metrics['outline_err_after_px']:.1f} px)"
                  if shape_metrics else "")
+    ev_payload = {
+        "proportions_file": str(prop_file),
+        "gestures_file": str(gest_file),
+        "preview_file": str(prev_path),
+        "gesture_count": len(gestures["gestures"]),
+        "proportions": {k: round(float(v), 4) for k, v in proportions.items()},
+        **shape_metrics,
+    }
+    if project is not None:
+        ev_payload["avatar_id"] = project.avatar_id
+        if project.body_shape_path.is_file():
+            ev_payload["body_shape_file"] = str(project.body_shape_path)
     emit_event(
         "body.done", "ok", 1.0,
         f"nalezeno {len(gestures['gestures'])} gest{shape_txt}",
-        {
-            "proportions_file": str(prop_file),
-            "gestures_file": str(gest_file),
-            "preview_file": str(prev_path),
-            "gesture_count": len(gestures["gestures"]),
-            "proportions": {k: round(float(v), 4) for k, v in proportions.items()},
-            **shape_metrics,
-        },
+        ev_payload,
     )
     return 0
 
@@ -524,7 +667,18 @@ def _cmd_run_behavior(args) -> int:
                 },
             )
 
-    if args.out:
+    from avatar_one.sdk.core import MotionClip
+    from avatar_one.sdk.runtime.preview import export_clip_preview
+    beh_clip = MotionClip(
+        frames=np.arange(n_frames, dtype=int), fps=fps,
+        q=np.asarray(qs, dtype=float),
+        root_pos=np.asarray(rps, dtype=float),
+        root_rot=np.asarray(rrs, dtype=float),
+        solver="behavior/1",
+    )
+
+    out_is_json = bool(args.out and str(args.out).lower().endswith(".json"))
+    if args.out and not out_is_json:
         out_p = pathlib.Path(args.out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
         np.savez_compressed(
@@ -535,16 +689,7 @@ def _cmd_run_behavior(args) -> int:
             fps=np.array(fps, dtype=np.float32),
         )
 
-    from avatar_one.sdk.core import MotionClip
-    from avatar_one.sdk.runtime.preview import export_clip_preview
-    beh_clip = MotionClip(
-        frames=np.arange(n_frames, dtype=int), fps=fps,
-        q=np.asarray(qs, dtype=float),
-        root_pos=np.asarray(rps, dtype=float),
-        root_rot=np.asarray(rrs, dtype=float),
-        solver="behavior/1",
-    )
-    prev_path = REPO / "data" / "derived" / "editor" / "preview_frames.json"
+    prev_path = pathlib.Path(args.out) if out_is_json else (REPO / "data" / "derived" / "editor" / "preview_frames.json")
     export_clip_preview(tpl, beh_clip, prev_path, face_seq=face_seq, label=f"behavior:{prog.name}")
 
     emit_event("behavior.done", "ok", 1.0,
@@ -590,8 +735,22 @@ def _cmd_export_preview(args) -> int:
     tpl = _default_template()
     npz_path = pathlib.Path(args.arrays) if args.arrays else None
     clip = _load_clip_from_arrays_npz(npz_path) if (npz_path and npz_path.is_file()) else _make_demo_clip(tpl, n_frames=24)
+    if getattr(args, "with_mirror", False):
+        from avatar_one.sdk.nn.kin import Kin
+        from avatar_one.sdk.nn.train import concat_orig_and_mirror_clip
+        clip = concat_orig_and_mirror_clip(clip, Kin(tpl))
     gestures = extract_gestures_from_clip(tpl, clip)["gestures"]
     out_p = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "preview_frames.json")
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    avatar_id = getattr(args, "avatar_id", "") or ""
+    project = None
+    bone_shape, girth_shape = None, None
+    if avatar_id:
+        from avatar_one.sdk.workflow.project import get_project
+
+        project = get_project(REPO, avatar_id)
+        bone_shape, girth_shape = project.load_body_shape()
 
     av = getattr(args, "avatar", "")
     if av:
@@ -610,11 +769,20 @@ def _cmd_export_preview(args) -> int:
         label=npz_path.stem if npz_path else "demo",
         arrays_npz=npz_path,
         video_path=args.video or None,
+        bone_shape=bone_shape,
+        girth_shape=girth_shape,
     )
+    ev_payload = {
+        "preview_file": str(out_p),
+        "frames": int(clip.T),
+        "gesture_count": len(gestures),
+        "has_video_overlay": bool(payload["has_video_overlay"]),
+    }
+    if project is not None:
+        ev_payload["avatar_id"] = project.avatar_id
     emit_event("preview.done", "ok", 1.0,
                f"vyexportován 3D náhled ({clip.T} snímků, {len(gestures)} gest, overlay={'ano' if payload['has_video_overlay'] else 'ne'}) -> {out_p.name}",
-               {"preview_file": str(out_p), "frames": int(clip.T), "gesture_count": len(gestures),
-                "has_video_overlay": bool(payload["has_video_overlay"])})
+               ev_payload)
     return 0
 
 
@@ -639,8 +807,11 @@ def _cmd_infer_nn(args) -> int:
         label = "demo (FitNet)"
     gestures = extract_gestures_from_clip(tpl, clip)["gestures"]
     out_p = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "preview_frames.json")
+    out_p.parent.mkdir(parents=True, exist_ok=True)
 
-    # Tvar těla pro přesný DQS mesh: 1) explicitní --body-shape, 2) body_shape.json pro dané video, 3) FitNet odhad
+    from avatar_one.sdk.runtime.preview import export_clip_preview, resolve_body_shape
+
+    # Tvar těla pro přesný DQS mesh: 1) explicitní --body-shape, 2) sjednocené body_shape.json pro dané video, 3) FitNet odhad
     video_stem = None
     if getattr(args, "video", ""):
         video_stem = pathlib.Path(args.video).stem
@@ -648,21 +819,19 @@ def _cmd_infer_nn(args) -> int:
         meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
         video_stem = meta_dir.name
 
-    bone_shape, girth_shape, bs_src = None, None, "default"
-    if getattr(args, "body_shape", ""):
-        bone_shape, girth_shape, bs_p = load_body_shape(args.body_shape, video_stem=video_stem, strict_video=False)
-        if bs_p is not None:
-            bs_src = bs_p.name
-    if bone_shape is None:
-        search_dirs = [out_p.parent, REPO / "data" / "derived" / "editor"]
-        if npz_path and npz_path.is_file():
-            meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
-            search_dirs.extend([meta_dir, npz_path.parent])
-        for sd in search_dirs:
-            bone_shape, girth_shape, bs_p = load_body_shape(sd, video_stem=video_stem, strict_video=True)
-            if bs_p is not None:
-                bs_src = bs_p.name
-                break
+    extra_dirs: list[pathlib.Path] = []
+    if npz_path and npz_path.is_file():
+        meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
+        extra_dirs.extend([meta_dir, npz_path.parent])
+
+    bone_shape, girth_shape, bs_p = resolve_body_shape(
+        base_dir=out_p.parent,
+        video_stem=video_stem,
+        explicit_path=getattr(args, "body_shape", "") or None,
+        extra_dirs=extra_dirs,
+        strict_video=True,
+    )
+    bs_src = bs_p.name if bs_p is not None else "default"
     if bone_shape is None and isinstance(clip.meta, dict) and "fitnet_shape" in clip.meta:
         fs = clip.meta["fitnet_shape"]
         bone_shape = np.asarray(fs["bone_vec"], dtype=np.float32)
@@ -745,12 +914,47 @@ from avatar_one.sdk.workflow.cli_export import (
 )
 
 
+def _cmd_train_muscle_rl(args) -> int:
+    from avatar_one.sdk.nn.kin import Kin
+    from avatar_one.sdk.nn.muscle_rl import train_muscle_walk_rl
+    from avatar_one.sdk.runtime.behavior import extract_gestures_from_clip
+    from avatar_one.sdk.runtime.preview import export_clip_preview
+
+    tpl = _default_template()
+    npz_p = pathlib.Path(args.arrays)
+    ref_clip = _load_clip_from_arrays_npz(npz_p)
+    emit_event("muscle_rl.init", "running", 0.1,
+               f"RL fyzikální chůze s 20 pseudo-svaly ({npz_p.stem}, ep={args.episodes}, steps={args.steps})")
+    rollout, stats = train_muscle_walk_rl(
+        ref_clip,
+        episodes=int(args.episodes),
+        max_steps=int(args.steps),
+        lr=float(args.lr),
+        kin=Kin(tpl),
+    )
+    out_p = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "preview_muscle_rl.json")
+    gestures = extract_gestures_from_clip(tpl, rollout)["gestures"]
+    export_clip_preview(
+        tpl, rollout, out_p, gestures=gestures,
+        label=f"{npz_p.stem}_muscle_rl",
+        arrays_npz=None,
+    )
+    verdict = "JDE DÁL BEZ PÁDU" if not stats["fallen_after"] else f"SPADL v kroku {stats['steps_after']}"
+    emit_event("muscle_rl.done", "ok", 1.0,
+               f"RL hotovo ({verdict}): před={stats['steps_before']}/{stats['max_steps']} ({'pád' if stats['fallen_before'] else 'ok'}, {stats['dist_before_m']:.2f}m) -> po={stats['steps_after']}/{stats['max_steps']} ({stats['dist_after_m']:.2f}m, F={stats['mean_force_N']:.0f}N)",
+               stats)
+    return 0
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=f"avatar-one SDK workflow CLI (v{VERSION})")
     ap.add_argument("--version", action="store_true", help="Vypíše verzi SDK")
     sub = ap.add_subparsers(dest="cmd")
 
     sub.add_parser("list-actions", help="Vypíše JSON seznam všech podporovaných akcí editoru")
+
+    p_la = sub.add_parser("list-avatars", help="Vypíše JSON seznam všech per-subject projektů v data/avatars/")
+    p_la.add_argument("--root", type=str, default="", help="Volitelná kořenová složka repozitáře")
 
     p_sc = sub.add_parser("scan-clips", help="Najde dostupné reálné .arrays.npz klipy a videa")
     p_sc.add_argument("--root", type=str, default="", help="Volitelná kořenová složka k prohledání")
@@ -761,6 +965,8 @@ def main() -> None:
     p_ep.add_argument("--video", type=str, default="", help="Volitelná cesta k reálnému videu pro overlay s konturou")
     p_ep.add_argument("--avatar", type=str, default="", help="Volitelný název (avatar_100/101/102) nebo cesta k zapečené UV textuře těla")
     p_ep.add_argument("--program", type=str, default="", help="Volitelný scénář chování JSON")
+    p_ep.add_argument("--avatar-id", type=str, default="", help="Volitelné ID subjektu (izolovaný projekt v data/avatars/<id>)")
+    p_ep.add_argument("--with-mirror", action="store_true", help="Spojí originální klip a jeho zrcadlovou kopii (orig + mirror) do jedné smyčky")
     p_ep.add_argument("--out", type=str, default="", help="Výstupní JSON (výchozí preview_frames.json)")
 
     p_fm = sub.add_parser("fit-motion", help="Časoprostorový fit pohybu (spacetime/1)")
@@ -768,6 +974,8 @@ def main() -> None:
     p_fm.add_argument("--warm-start", type=str, default="", help="Volitelný FitNet .nn.npz warm-start")
     p_fm.add_argument("--fit-proportions", action="store_true", help="Optimalizovat sdílené proporce postavy")
     p_fm.add_argument("--max-iters", type=int, default=15)
+    p_fm.add_argument("--max-tilt-rate", type=float, default=20.0, help="Max rychlost náklonu trupu (°/s, výchozí 20)")
+    p_fm.add_argument("--no-auto-tilt-rate", action="store_true", help="Vypnout adaptivní úpravu limitu náklonu podle dynamiky videa")
     p_fm.add_argument("--in-place", action="store_true", help="Atomicky aktualizuje zdrojový .arrays.npz")
     p_fm.add_argument("--no-physics", action="store_true", help="Přeskočí fyzikální post-refiner (self-collision + footprint)")
     p_fm.add_argument("--no-preview", action="store_true", help="Přeskočí generování preview_frames.json")
@@ -775,6 +983,7 @@ def main() -> None:
 
     p_fb = sub.add_parser("fit-body", help="Fit proporcí postavy + extrakce knihovny gest")
     p_fb.add_argument("--arrays", type=str, default="", help="Cesta ke vstupnímu .arrays.npz")
+    p_fb.add_argument("--avatar-id", type=str, default="", help="Volitelné ID subjektu (izolovaný projekt v data/avatars/<id>)")
     p_fb.add_argument("--out-dir", type=str, default="")
 
     p_nn = sub.add_parser("train-nn", help="Kumulativní učení FitNet z spacetime/1 klipů (teacher + replay)")
@@ -801,6 +1010,7 @@ def main() -> None:
     p_hd.add_argument("--template-mesh", type=str, default="")
     p_hd.add_argument("--max-views", type=int, default=8)
     p_hd.add_argument("--bake-res", type=int, default=1024)
+    p_hd.add_argument("--avatar-id", type=str, default="", help="Volitelné ID subjektu (izolovaný projekt v data/avatars/<id>)")
     p_hd.add_argument("--out-dir", type=str, default="")
 
     p_rh = sub.add_parser("render-head", help="Aplikuje C2 mimiku + gaze na 3D hlavu a vyrenderuje pixel-level head_render.png")
@@ -843,6 +1053,7 @@ def main() -> None:
     p_glb.add_argument("--head-texture", type=str, default="", help="Volitelná cesta k UV textuře hlavy")
     p_glb.add_argument("--graft-head", action="store_true", help="Automaticky přišije detailní 3D hlavu z editoru na krk těla")
     p_glb.add_argument("--no-graft", action="store_true", help="Vloží hlavu bez řezu/přišití krku")
+    p_glb.add_argument("--avatar-id", type=str, default="", help="Volitelné ID subjektu (izolovaný projekt v data/avatars/<id>)")
     p_glb.add_argument("--out", type=str, default="", help="Výstupní .glb soubor")
 
     p_bb = sub.add_parser("bake-body", help="Zapeče 1K/2K UV texturu celého 3D těla (base_rig.npz) z turnaround videa")
@@ -850,6 +1061,7 @@ def main() -> None:
     p_bb.add_argument("--video", type=str, default="", help="Volitelná cesta ke zdrojovému videu")
     p_bb.add_argument("--resolution", type=int, default=1024)
     p_bb.add_argument("--views", type=int, default=14)
+    p_bb.add_argument("--avatar-id", type=str, default="", help="Volitelné ID subjektu (izolovaný projekt v data/avatars/<id>)")
     p_bb.add_argument("--out", type=str, default="")
 
     p_ev = sub.add_parser("export-video", help="Vyrenderuje a uloží MP4 video 3D UV avatara (studio nebo 1:1 split s předlohou)")
@@ -878,12 +1090,20 @@ def main() -> None:
     p_dt = sub.add_parser("demo-tour", help="Živá automatická demonstrace běžícího avatar-one-gui přes Control API")
     p_dt.add_argument("--pause", type=float, default=1.8, help="Pauza mezi kroky demonstrace (s)")
 
+    p_mr = sub.add_parser("train-muscle-rl", help="Fyzikální simulace chůze s pseudo-svalstvem + Reinforcement Learning")
+    p_mr.add_argument("--arrays", type=str, required=True, help="Referenční .arrays.npz klip chůze")
+    p_mr.add_argument("--episodes", type=int, default=80, help="Počet RL trénovacích epizod")
+    p_mr.add_argument("--steps", type=int, default=120, help="Počet simulačních kroků (např. 120 = 4 s chůze)")
+    p_mr.add_argument("--lr", type=float, default=8e-3)
+    p_mr.add_argument("--out", type=str, default="", help="Výstupní preview_frames.json")
+
     args = ap.parse_args()
     if args.version:
         print(f"avatar-one sdk {VERSION}")
         return
     dispatch = {
         "list-actions": _cmd_list_actions,
+        "list-avatars": _cmd_list_avatars,
         "scan-clips": _cmd_scan_clips,
         "export-preview": _cmd_export_preview,
         "fit-motion": _cmd_fit_motion,
@@ -899,6 +1119,7 @@ def main() -> None:
         "bake-body": _cmd_bake_body,
         "export-video": _cmd_export_video,
         "gen-motion": _cmd_gen_motion,
+        "train-muscle-rl": _cmd_train_muscle_rl,
         "demo-tour": _cmd_demo_tour,
     }
     if args.cmd in dispatch:

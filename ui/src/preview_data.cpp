@@ -208,12 +208,28 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
         PreviewClip parsed;
         parsed.source_name = getStr(j, "label", getStr(j, "source", getStr(j, "name", "clip")));
         parsed.solver = getStr(j, "solver");
+        parsed.fit_id = getStr(j, "fit_id", parsed.source_name + "@" + parsed.solver);
         parsed.fps = static_cast<float>(getNum(j, "fps", 30.0));
         if (parsed.fps <= 1e-3f) parsed.fps = 30.0f;
         parsed.mean_iou_pct = static_cast<float>(getNum(j, "mean_iou_pct", getNum(j, "iou_pct", 0.0)));
         parsed.mean_kp_err_px = static_cast<float>(getNum(j, "mean_kp_err_px", getNum(j, "kp_err_px", 0.0)));
         parsed.collision_mm = static_cast<float>(getNum(j, "collision_mm", 0.0));
         parsed.footprint_err_mm = static_cast<float>(getNum(j, "footprint_err_mm", 0.0));
+        if (j.contains("diagnostics_3d") && j["diagnostics_3d"].is_object()) {
+            const auto& d3 = j["diagnostics_3d"];
+            parsed.diag3d.valid = true;
+            parsed.diag3d.foot_dz_l_cm = static_cast<float>(getNum(d3, "foot_dz_l_cm", 0.0));
+            parsed.diag3d.foot_dz_r_cm = static_cast<float>(getNum(d3, "foot_dz_r_cm", 0.0));
+            parsed.diag3d.foot_y_cm = static_cast<float>(getNum(d3, "foot_y_cm", 0.0));
+            parsed.diag3d.hand_dz_l_cm = static_cast<float>(getNum(d3, "hand_dz_l_cm", 0.0));
+            parsed.diag3d.hand_dz_r_cm = static_cast<float>(getNum(d3, "hand_dz_r_cm", 0.0));
+            parsed.diag3d.hip_fl_deg = static_cast<float>(getNum(d3, "hip_fl_deg", 0.0));
+            parsed.diag3d.elb_fl_deg = static_cast<float>(getNum(d3, "elb_fl_deg", 0.0));
+            parsed.diag3d.protr_deg = static_cast<float>(getNum(d3, "protr_deg", 0.0));
+            parsed.diag3d.twist_med_deg = static_cast<float>(getNum(d3, "twist_med_deg", 0.0));
+            parsed.diag3d.twist_max_deg = static_cast<float>(getNum(d3, "twist_max_deg", 0.0));
+            parsed.diag3d.falesny_pohyb_pct = static_cast<float>(getNum(d3, "falesny_pohyb_pct", 0.0));
+        }
         if (j.contains("metrics") && j["metrics"].is_object()) {
             const auto& mt = j["metrics"];
             if (parsed.mean_iou_pct <= 0.0f) {
@@ -417,6 +433,40 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
             }
         }
 
+        if (j.contains("joint_splines") && j["joint_splines"].is_array()) {
+            for (const auto& sp : j["joint_splines"]) {
+                if (!sp.is_object()) continue;
+                JointSpline3D js;
+                js.name = getStr(sp, "name", "");
+                js.mean_smooth = static_cast<float>(getNum(sp, "mean_smooth", 0.5));
+                js.mean_sil_change = static_cast<float>(getNum(sp, "mean_sil_change", 0.0));
+                if (sp.contains("smooth_strength") && sp["smooth_strength"].is_array()) {
+                    js.smooth_strength.reserve(sp["smooth_strength"].size());
+                    for (const auto& sv : sp["smooth_strength"]) {
+                        if (sv.is_number()) js.smooth_strength.push_back(sv.get<float>());
+                    }
+                }
+                if (sp.contains("vel_change") && sp["vel_change"].is_array()) {
+                    js.vel_change.reserve(sp["vel_change"].size());
+                    for (const auto& vv : sp["vel_change"]) {
+                        if (vv.is_number()) js.vel_change.push_back(vv.get<float>());
+                    }
+                }
+                if (sp.contains("points") && sp["points"].is_array()) {
+                    js.points.reserve(sp["points"].size());
+                    for (const auto& pt : sp["points"]) {
+                        std::array<float, 3> v3{0.f, 0.f, 0.f};
+                        if (parseVec3(pt, v3)) {
+                            js.points.push_back(v3);
+                        }
+                    }
+                }
+                if (js.points.size() >= 2) {
+                    parsed.joint_splines.push_back(std::move(js));
+                }
+            }
+        }
+
         if (parsed.frames.empty()) return false;
 
         // Derive fallback footprints from contact_feet + ankle positions if not explicitly provided
@@ -532,6 +582,13 @@ void PlaybackState::tick(float dt_s, const PreviewClip& clip, float walk_speed) 
     time_s += clamped_dt * speed;
     if (time_s > t1) {
         if (loop && t1 > t0) {
+            // Smooth C1 cross-fade across the loop seam so non-cyclic clips never snap abruptly
+            if ((r1 - r0) >= 6 && !clip.frames[static_cast<size_t>(r1)].joints.empty()) {
+                blend_from_frame = clip.frames[static_cast<size_t>(r1)];
+                blend_time_s = 0.0f;
+                blend_duration_s = 0.25f;
+                blending = true;
+            }
             time_s = t0 + std::fmod(time_s - t0, t1 - t0);
         } else {
             time_s = t1;

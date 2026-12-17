@@ -13,7 +13,11 @@ import math
 import numpy as np
 import torch
 
-from avatar_one.sdk.fit.physics_losses import capsule_self_collision_torch
+from avatar_one.sdk.fit.contour_slices import exp_frame_aggregate
+from avatar_one.sdk.fit.physics_losses import (
+    capsule_self_collision_torch,
+    weighted_wrist_instability_loss_torch,
+)
 from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
 
 
@@ -68,6 +72,52 @@ def _smooth_1d_tridiag(x: np.ndarray, lam: float) -> np.ndarray:
         A[t, t] = 1.0 + 2.0 * lam
         A[t, t + 1] = -lam
     return np.linalg.solve(A, x.astype(np.float64)).astype(np.float32)
+
+
+def _smooth_R_geodesic(R_in: np.ndarray, lam: float = 15.0, iters: int = 4) -> np.ndarray:
+    """Geodetické C² vyhlazení posloupnosti rotací R (T,3,3) na SO(3) (z ithaca-avatar4)."""
+    from scipy.spatial.transform import Rotation as _Rot
+    T = len(R_in)
+    if T < 3 or lam <= 0:
+        return np.asarray(R_in, dtype=np.float32).copy()
+    R = np.asarray(R_in, dtype=np.float64).copy()
+    for _ in range(iters):
+        R_rel = np.einsum("nji,njk->nik", R[:-1], R[1:])
+        w = _Rot.from_matrix(R_rel).as_rotvec()
+        cum = np.vstack([np.zeros((1, 3)), np.cumsum(w, axis=0)])
+        cum_sm = _smooth_1d_tridiag(cum, lam=lam).astype(np.float64)
+        delta = cum_sm - cum
+        R = np.einsum("nij,njk->nik", R, _Rot.from_rotvec(delta).as_matrix())
+    return R.astype(np.float32)
+
+
+def _bspline_basis(T: int, stride: int = 5, device="cpu") -> torch.Tensor:
+    """Rovnoměrná kubická C² B-spline báze B (T, M) — brání cukání mezi snímky."""
+    if T <= 4:
+        return torch.eye(T, dtype=torch.float32, device=device)
+    n_seg = max(2, int(round((T - 1) / max(2, stride))))
+    M = n_seg + 3
+    t = torch.linspace(0.0, float(n_seg) - 1e-6, T, device=device)
+    seg = t.floor().long().clamp(0, n_seg - 1)
+    u = t - seg.float()
+    u2, u3 = u * u, u * u * u
+    b0 = ((1.0 - u) ** 3) / 6.0
+    b1 = (3.0 * u3 - 6.0 * u2 + 4.0) / 6.0
+    b2 = (-3.0 * u3 + 3.0 * u2 + 3.0 * u + 1.0) / 6.0
+    b3 = u3 / 6.0
+    B = torch.zeros((T, M), dtype=torch.float32, device=device)
+    ar = torch.arange(T, device=device)
+    B[ar, seg] = b0
+    B[ar, seg + 1] = b1
+    B[ar, seg + 2] = b2
+    B[ar, seg + 3] = b3
+    return B
+
+
+def _fit_ctrl(B: torch.Tensor, y: torch.Tensor, lam: float = 1e-3) -> torch.Tensor:
+    """Nejmenší čtverce pro počáteční kontrolní body B-spline."""
+    BtB = B.T @ B + lam * torch.eye(B.shape[1], dtype=B.dtype, device=B.device)
+    return torch.linalg.solve(BtB, B.T @ y)
 
 
 def solve_root_ls(kp_local: np.ndarray, uv_obs: np.ndarray, w_obs: np.ndarray,
@@ -142,10 +192,118 @@ def _morph_clean(mask: np.ndarray, min_run: int = 4, max_gap: int = 6) -> np.nda
     return m
 
 
-def _detect_foot_anchors(X0: np.ndarray, ix: dict[str, int], fps: float,
-                         contact_prob: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Detekce opory chodidel s hysterezí → (target_xyz, w_xz, w_y) v pořadí (heel_l, heel_r, toe_l, toe_r)."""
+def _normalize_floor_n(floor_n: np.ndarray | None) -> np.ndarray:
+    """Normalizuje jednotkový vektor 'nahoru' podlahy v OpenCV souřadnicích kamery (výchozí [0, -1, 0])."""
+    if floor_n is None:
+        return np.array([0.0, -1.0, 0.0], dtype=np.float32)
+    n = np.asarray(floor_n, dtype=np.float32).reshape(3)
+    norm = float(np.linalg.norm(n))
+    if not np.isfinite(norm) or norm < 1e-6:
+        return np.array([0.0, -1.0, 0.0], dtype=np.float32)
+    return (n / norm).astype(np.float32)
+
+
+def _vertical_balance_loss(
+    kp3: torch.Tensor,
+    ix: dict[str, int],
+    floor_n_t: torch.Tensor,
+    w_bal: torch.Tensor | None = None,
+    deadzone_m: float = 0.04,
+) -> torch.Tensor:
+    """Vertikální rovnováha: projekce těžiště (CoM) podél `floor_n_t` na rovinu podlahy nad oporu chodidel.
+
+    Penalizuje odchylku těžiště od středu opory chodidel přesahující `deadzone_m` (výchozí 4 cm).
+    """
+    req_com = ("hip_l", "hip_r", "shoulder_l", "shoulder_r", "head_top", "knee_l", "knee_r")
+    if any(k not in ix for k in req_com):
+        return kp3.new_zeros(())
+    if all(k in ix for k in ("heel_l", "heel_r", "toe_l", "toe_r")):
+        foot_mid = 0.25 * (
+            kp3[:, ix["heel_l"]] + kp3[:, ix["heel_r"]]
+            + kp3[:, ix["toe_l"]] + kp3[:, ix["toe_r"]]
+        )
+    elif "ankle_l" in ix and "ankle_r" in ix:
+        foot_mid = 0.5 * (kp3[:, ix["ankle_l"]] + kp3[:, ix["ankle_r"]])
+    else:
+        return kp3.new_zeros(())
+
+    com = (
+        0.17 * kp3[:, ix["hip_l"]] + 0.17 * kp3[:, ix["hip_r"]]
+        + 0.17 * kp3[:, ix["shoulder_l"]] + 0.17 * kp3[:, ix["shoulder_r"]]
+        + 0.08 * kp3[:, ix["head_top"]]
+        + 0.12 * kp3[:, ix["knee_l"]] + 0.12 * kp3[:, ix["knee_r"]]
+    )
+    diff = com - foot_mid  # (T, 3)
+    diff_n = (diff * floor_n_t[None, :]).sum(dim=-1, keepdim=True)
+    diff_horiz = diff - diff_n * floor_n_t[None, :]
+    dist_horiz = torch.sqrt((diff_horiz * diff_horiz).sum(dim=-1) + 1e-8)
+    excess = torch.relu(dist_horiz - float(deadzone_m))
+    if w_bal is not None:
+        return (w_bal * excess.pow(2)).sum() / w_bal.sum().clamp(min=1.0)
+    return excess.pow(2).mean()
+
+
+def _posture_prior_losses(
+    q: torch.Tensor,
+    kin: Kin,
+    standing_t: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Anatomické posturální priory: (hip_hyperextension, relaxed_arm, torso_twist)."""
+    dix = {d.name: i for i, d in enumerate(kin.t.dofs)}
+    zero = q.new_zeros(())
+
+    # 1) Stojící hyperextenze kyčle (záklon < -4° při téměř propnutém koleni < 20°)
+    l_hip = zero
+    w_stand = (0.5 + 0.5 * standing_t) if standing_t is not None else None
+    for s in ("l", "r"):
+        ihf, ikf = dix.get(f"hip_flexion_{s}"), dix.get(f"knee_flexion_{s}")
+        if ihf is not None and ikf is not None:
+            straight_w = torch.clamp(1.0 - torch.relu(q[:, ikf]) / math.radians(20.0), 0.0, 1.0)
+            hyp = torch.relu(-q[:, ihf] - math.radians(4.0))
+            term = straight_w * hyp.pow(2)
+            if w_stand is not None:
+                term = term * w_stand
+            l_hip = l_hip + term.mean()
+
+    # 2) Jemný prior uvolněných paží proti nemotivované flexi lokte/ramene a protrakci lopatky
+    l_arm = zero
+    for s in ("l", "r"):
+        ief = dix.get(f"elbow_flexion_{s}")
+        isf = dix.get(f"shoulder_flexion_{s}")
+        ipr = dix.get(f"sternoclavicular_protraction_{s}")
+        if ief is not None:
+            l_arm = l_arm + torch.relu(q[:, ief] - math.radians(15.0)).pow(2).mean()
+        if isf is not None:
+            l_arm = l_arm + 0.6 * torch.relu(q[:, isf] - math.radians(15.0)).pow(2).mean()
+        if ipr is not None:
+            l_arm = l_arm + 1.5 * torch.relu(q[:, ipr].abs() - math.radians(6.0)).pow(2).mean()
+
+    # 3) Penalizace nadměrného celkového zkroucení trupu (|lumbar_twist + thoracic_twist| > 15°)
+    l_twist = zero
+    ilt, itt = dix.get("lumbar_twist"), dix.get("thoracic_twist")
+    if ilt is not None and itt is not None:
+        tot_tw = q[:, ilt] + q[:, itt]
+        l_twist = torch.relu(tot_tw.abs() - math.radians(15.0)).pow(2).mean()
+
+    return l_hip, l_arm, l_twist
+
+
+def _detect_foot_anchors(
+    X0: np.ndarray,
+    ix: dict[str, int],
+    fps: float,
+    contact_prob: np.ndarray | None = None,
+    floor_n: np.ndarray | None = None,
+    lock_standing_horiz: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Detekce opory chodidel podél `floor_n` (světové nahoru v OpenCV kameře) s hysterezí.
+
+    Vrací `(target_xyz, w_horiz_pos, w_up, w_vel, standing)` v pořadí `(heel_l, heel_r, toe_l, toe_r)`.
+    Pro stojící snímky s `lock_standing_horiz=False` nepřibíjí chodidla horizontálně k surovému `X0`,
+    ale ukotví jejich výšku k podlaze a rychlost prokluzu, aby se chodidla mohla srovnat pod těžiště.
+    """
     T = len(X0)
+    fn = _normalize_floor_n(floor_n)
     fnames = ("heel_l", "heel_r", "toe_l", "toe_r")
     F = X0[:, [ix[n] for n in fnames]]
     pel = 0.5 * (X0[:, ix["hip_l"]] + X0[:, ix["hip_r"]])
@@ -158,27 +316,33 @@ def _detect_foot_anchors(X0: np.ndarray, ix: dict[str, int], fps: float,
     vps = np.convolve(vp, np.ones(k) / k, mode="same")
     standing = _morph_clean(vps < 0.18, min_run=5, max_gap=5)
 
+    # Výška podél světového "nahoru" `fn` (vyšší bod = větší h) a horizontální složka kolmá k `fn`
+    F_h = np.einsum("tfi,i->tf", F, fn)  # (T, 4)
+    F_horiz = F - F_h[..., None] * fn[None, None, :]  # (T, 4, 3)
+
     vf = np.zeros((T, 4), dtype=np.float32)
     if T > 1:
-        vf[1:] = np.linalg.norm(np.diff(F[..., [0, 2]], axis=0), axis=-1) * fps
+        vf[1:] = np.linalg.norm(np.diff(F_horiz, axis=0), axis=-1) * fps
         vf[0] = vf[1]
     if T >= 3:
         for j in range(4):
             vf[:, j] = np.convolve(vf[:, j], np.ones(3) / 3, mode="same")
 
-    y_ground = float(np.percentile(F[..., 1].max(axis=1), 95))
+    h_ground = float(np.percentile(F_h.min(axis=1), 5))
     target = F.copy()
     w_xz = np.zeros((T, 4), dtype=np.float32)
     w_y = np.zeros((T, 4), dtype=np.float32)
+    w_vel = np.zeros((T, 4), dtype=np.float32)
 
     for side_idx in ((0, 2), (1, 3)):
-        f_y = np.maximum(F[:, side_idx[0], 1], F[:, side_idx[1], 1])
+        f_h = np.minimum(F_h[:, side_idx[0]], F_h[:, side_idx[1]])
         f_v = np.minimum(vf[:, side_idx[0]], vf[:, side_idx[1]])
-        near_g = (y_ground - f_y) < 0.075
-        raw_c = (standing & near_g) | ((~standing) & ((y_ground - f_y) < 0.055) & (f_v < 0.45))
+        above_g = f_h - h_ground
+        near_g = above_g < 0.075
+        raw_c = (standing & near_g) | ((~standing) & (above_g < 0.055) & (f_v < 0.45))
         if contact_prob is not None and len(contact_prob) == T:
             p_side = np.maximum(contact_prob[:, side_idx[0]], contact_prob[:, side_idx[1]])
-            raw_c = raw_c | ((~standing) & (p_side > 0.65) & ((y_ground - f_y) < 0.07) & (f_v < 0.55))
+            raw_c = raw_c | ((~standing) & (p_side > 0.65) & (above_g < 0.07) & (f_v < 0.55))
         c_mask = _morph_clean(raw_c, min_run=4, max_gap=6)
 
         i = 0
@@ -189,33 +353,41 @@ def _detect_foot_anchors(X0: np.ndarray, ix: dict[str, int], fps: float,
             j = i
             while j < T and c_mask[j]:
                 j += 1
+            seg_stand = bool(standing[i:j].mean() >= 0.5)
             for fi in side_idx:
-                seg_F = F[i:j, fi]
-                y_med = float(np.median(seg_F[:, 1]))
-                y_anch = y_ground if abs(y_ground - y_med) < 0.05 else y_med
-                target[i:j, fi, 1] = y_anch
-                w_y[i:j, fi] = 1.0
-                xz_med = np.median(seg_F[:, [0, 2]], axis=0)
-                spread = float(np.percentile(np.linalg.norm(seg_F[:, [0, 2]] - xz_med, axis=-1), 90))
-                if spread < 0.09:
-                    target[i:j, fi, 0] = xz_med[0]
-                    target[i:j, fi, 2] = xz_med[1]
-                    w_xz[i:j, fi] = 1.0
+                seg_h = F_h[i:j, fi]
+                seg_horiz = F_horiz[i:j, fi]
+                h_med = float(np.median(seg_h))
+                h_anch = h_ground if abs(h_med - h_ground) < 0.06 else h_med
+                w_vel[i:j, fi] = 1.0
+                if seg_stand and not lock_standing_horiz:
+                    # Fáze 1 ve stoje: kotva výšky k rovině podlahy s mírnou vahou, horizontálně volné pro srovnání pod CoM
+                    target[i:j, fi] = seg_horiz + h_anch * fn[None, :]
+                    w_y[i:j, fi] = 0.5
+                    w_xz[i:j, fi] = 0.0
                 else:
-                    sm_xz = _smooth_1d_tridiag(seg_F[:, [0, 2]], lam=30.0)
-                    target[i:j, fi, 0] = sm_xz[:, 0]
-                    target[i:j, fi, 2] = sm_xz[:, 1]
-                    w_xz[i:j, fi] = 0.6
+                    w_y[i:j, fi] = 1.0
+                    horiz_med = np.median(seg_horiz, axis=0)
+                    spread = float(np.percentile(np.linalg.norm(seg_horiz - horiz_med, axis=-1), 90))
+                    if spread < 0.09:
+                        target[i:j, fi] = horiz_med[None, :] + h_anch * fn[None, :]
+                        w_xz[i:j, fi] = 0.5 if seg_stand else 1.0
+                    else:
+                        sm_h = _smooth_1d_tridiag(seg_horiz, lam=30.0)
+                        target[i:j, fi] = sm_h + h_anch * fn[None, :]
+                        w_xz[i:j, fi] = 0.4 if seg_stand else 0.6
             i = j
 
-    return target, w_xz, w_y
+    return target, w_xz, w_y, w_vel, standing
 
 
 def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone: np.ndarray,
                    uv_obs: np.ndarray, w_obs: np.ndarray,
                    f_t: np.ndarray, cx_t: np.ndarray, cy_t: np.ndarray,
                    kin: Kin, fps: float = 30.0, contact_prob: np.ndarray | None = None,
-                   steps: int = 50, H: float = 1.70) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                   steps: int = 50, H: float = 1.70,
+                   floor_n: np.ndarray | None = None,
+                   max_tilt_rate_deg_s: float = 20.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Dvoufázové IK doladění výstupu fit-net nad segmentem → `(q_ref, R_ref, pel_ref)` v OpenCV kameře."""
     T = len(q_nn)
     if T < 2:
@@ -223,8 +395,12 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
 
     ix = {n: i for i, n in enumerate(kin.kp_names)}
     dev = kin.offset.device
+    fn_np = _normalize_floor_n(floor_n)
+    fn_t = torch.as_tensor(fn_np, dtype=torch.float32, device=dev)
+
     qt0 = torch.as_tensor(q_nn, dtype=torch.float32, device=dev)
-    Rt0 = torch.as_tensor(R_nn, dtype=torch.float32, device=dev)
+    R_sm_np = _smooth_R_geodesic(R_nn, lam=15.0, iters=4)
+    Rt0 = torch.as_tensor(R_sm_np, dtype=torch.float32, device=dev)
     bt = torch.as_tensor(bone, dtype=torch.float32, device=dev)[None].expand(T, -1)
     Hh = torch.full((T,), H, dtype=torch.float32, device=dev)
     off0 = kin.offset[0] * H
@@ -235,14 +411,24 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
 
     pel_ls = solve_root_ls(kp_loc0, uv_obs, w_obs, f_t, cx_t, cy_t, pel_fallback=pel_nn, lam_smooth=1.5)
     X0 = kp_loc0 + pel_ls[:, None, :]
-    f_tgt_np, w_xz_np, w_y_np = _detect_foot_anchors(X0, ix, fps, contact_prob=contact_prob)
+    f_tgt_np, w_xz_np, w_y_np, w_vel_np, standing_np = _detect_foot_anchors(
+        X0, ix, fps, contact_prob=contact_prob, floor_n=fn_np, lock_standing_horiz=False
+    )
     if steps <= 0:
         return np.asarray(q_nn, np.float32), np.asarray(R_nn, np.float32), pel_ls
 
-    q = qt0.clone().detach().requires_grad_(True)
-    d_rot = torch.zeros(T, 3, dtype=torch.float32, device=dev, requires_grad=True)
+    # Dvourychlostní kubická C² B-spline parametrizace (z ithaca-avatar4):
+    # stride=3 pro nohy (plný krok), stride=5 pro horní tělo, rotaci a pánev (nulové cukání)
+    leg_idx = [i for i, d_ in enumerate(kin.t.dofs) if d_.name.startswith(("hip_", "knee_", "ankle_"))]
+    leg_set = set(leg_idx)
+    up_idx = [i for i in range(qt0.shape[1]) if i not in leg_set]
+    B_lo = _bspline_basis(T, stride=5, device=dev)
+    B_hi = _bspline_basis(T, stride=3, device=dev)
+    q_up_ctrl = _fit_ctrl(B_lo, qt0[:, up_idx]).detach().requires_grad_(True)
+    q_leg_ctrl = _fit_ctrl(B_hi, qt0[:, leg_idx]).detach().requires_grad_(True)
+    drot_ctrl = torch.zeros((B_lo.shape[1], 3), dtype=torch.float32, device=dev, requires_grad=True)
     pel_ls_t = torch.as_tensor(pel_ls, dtype=torch.float32, device=dev)
-    pel = pel_ls_t.clone().detach().requires_grad_(True)
+    pel_ctrl = _fit_ctrl(B_lo, pel_ls_t).detach().requires_grad_(True)
 
     uv_t = torch.as_tensor(uv_obs, dtype=torch.float32, device=dev)
     w_t = torch.as_tensor(w_obs, dtype=torch.float32, device=dev)
@@ -263,6 +449,10 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
     f_tgt = torch.as_tensor(f_tgt_np, dtype=torch.float32, device=dev)
     w_xz = torch.as_tensor(w_xz_np, dtype=torch.float32, device=dev)
     w_y = torch.as_tensor(w_y_np, dtype=torch.float32, device=dev)
+    w_vel = torch.as_tensor(w_vel_np, dtype=torch.float32, device=dev)
+    standing_t = torch.as_tensor(standing_np.astype(np.float32), dtype=torch.float32, device=dev)
+    both_stance = ((w_y[:, 0] + w_y[:, 2]) > 0) & ((w_y[:, 1] + w_y[:, 3]) > 0)
+    w_bal = torch.maximum(standing_t, 0.35 * both_stance.to(torch.float32))
 
     w_t_eff = w_t.clone()
     # Zvýšená váha koncových kloubů (zápěstí, lokty, kotníky, kolena, nos) pro přesné přichycení končetin k videu
@@ -275,9 +465,9 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         if kname in ix:
             w_t_eff[:, ix[kname]] = w_t_eff[:, ix[kname]] * float(mult)
     for fi_loc, fn_ in enumerate(("heel_l", "heel_r", "toe_l", "toe_r")):
-        w_t_eff[:, ix[fn_]] = w_t_eff[:, ix[fn_]] * (1.0 - 0.65 * w_xz[:, fi_loc])
-    w_t_eff[:, ix["ankle_l"]] = w_t_eff[:, ix["ankle_l"]] * (1.0 - 0.35 * torch.maximum(w_xz[:, 0], w_xz[:, 2]))
-    w_t_eff[:, ix["ankle_r"]] = w_t_eff[:, ix["ankle_r"]] * (1.0 - 0.35 * torch.maximum(w_xz[:, 1], w_xz[:, 3]))
+        w_t_eff[:, ix[fn_]] = w_t_eff[:, ix[fn_]] * (1.0 - 0.85 * w_xz[:, fi_loc])
+    w_t_eff[:, ix["ankle_l"]] = w_t_eff[:, ix["ankle_l"]] * (1.0 - 0.65 * torch.maximum(w_xz[:, 0], w_xz[:, 2]))
+    w_t_eff[:, ix["ankle_r"]] = w_t_eff[:, ix["ankle_r"]] * (1.0 - 0.65 * torch.maximum(w_xz[:, 1], w_xz[:, 3]))
 
     ih_l, ih_r = ix["hip_l"], ix["hip_r"]
     is_l, is_r = ix["shoulder_l"], ix["shoulder_r"]
@@ -289,21 +479,35 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
 
     def _yaw_rate_t(P, ia, ib):
         d = P[:, ib] - P[:, ia]
-        h = torch.stack([d[:, 0], d[:, 2]], -1)
-        cr = h[1:, 0] * h[:-1, 1] - h[1:, 1] * h[:-1, 0]
-        dt = (h[1:] * h[:-1]).sum(-1)
-        return torch.atan2(cr, dt + 1e-8).abs() * fps
+        d_h = d - (d * fn_t[None, :]).sum(dim=-1, keepdim=True) * fn_t[None, :]
+        # Úhlová rychlost v rovině kolmé na `fn_t`
+        cr = torch.cross(d_h[:-1], d_h[1:], dim=-1)
+        sin_a = (cr * fn_t[None, :]).sum(dim=-1)
+        cos_a = (d_h[:-1] * d_h[1:]).sum(dim=-1)
+        return torch.atan2(sin_a, cos_a + 1e-8).abs() * fps
+
+    def _foot_err_decomp(diff_xyz: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Rozklad rozdílu `(..., 3)` na horizontální (kolmé k `fn_t`) a vertikální (podél `fn_t`) čtverec."""
+        up_comp = (diff_xyz * fn_t).sum(dim=-1)
+        horiz_vec = diff_xyz - up_comp.unsqueeze(-1) * fn_t
+        return (horiz_vec * horiz_vec).sum(dim=-1), up_comp * up_comp
 
     opt = torch.optim.Adam([
-        {"params": [q], "lr": 0.045},
-        {"params": [d_rot], "lr": 0.025},
-        {"params": [pel], "lr": 0.025},
+        {"params": [q_up_ctrl, q_leg_ctrl], "lr": 0.045},
+        {"params": [drot_ctrl], "lr": 0.025},
+        {"params": [pel_ctrl], "lr": 0.025},
     ])
 
     for st in range(steps):
         scale = 0.03 + 0.97 * 0.5 * (1.0 + math.cos(math.pi * st / max(1, steps - 1)))
         for pg, base_lr in zip(opt.param_groups, (0.045, 0.025, 0.025)):
             pg["lr"] = base_lr * scale
+
+        q = torch.empty((T, qt0.shape[1]), dtype=torch.float32, device=dev)
+        q[:, up_idx] = B_lo @ q_up_ctrl
+        q[:, leg_idx] = B_hi @ q_leg_ctrl
+        d_rot = B_lo @ drot_ctrl
+        pel = B_lo @ pel_ctrl
 
         R = Rt0 @ rotvec_to_R(d_rot)
         Rw, Pw, sf = kin.fk(R, pel - (R @ off0), q, Hh, bt)
@@ -313,21 +517,24 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         uv = torch.stack([fa * kp3[..., 0] / z_c + ca, fa * kp3[..., 1] / z_c + da], -1)
         d2 = (uv - uv_t).norm(dim=-1) / hpx_t
         h2 = torch.where(d2 < 0.015, 0.5 * d2 * d2 / 0.015, d2 - 0.0075)
-        L_2d = (w_t_eff * h2).sum() / w_t_eff.sum().clamp(min=1.0)
+        L_2d_frame = (w_t_eff * h2).sum(dim=-1) / w_t_eff.sum(dim=-1).clamp(min=1.0)
+        L_2d = exp_frame_aggregate(L_2d_frame)
         L_anc = 0.05 * (q - qt0).pow(2).mean() + 0.35 * d_rot.pow(2).mean() + 0.60 * (pel - pel_ls_t).pow(2).mean()
 
         F_cur = kp3[:, f_idx]
-        exz = (F_cur[..., [0, 2]] - f_tgt[..., [0, 2]]).pow(2).sum(-1)
-        ey = (F_cur[..., 1] - f_tgt[..., 1]).pow(2)
-        L_foot = 16.0 * (w_xz * exz).sum() / w_xz.sum().clamp(min=1.0) \
-            + 30.0 * (w_y * ey).sum() / w_y.sum().clamp(min=1.0)
+        ehoriz, eup = _foot_err_decomp(F_cur - f_tgt)
+        L_foot = (
+            12.0 * (w_xz * ehoriz).sum() / w_xz.sum().clamp(min=1.0)
+            + 20.0 * (w_y * eup).sum() / w_y.sum().clamp(min=1.0)
+        )
         if T > 1:
-            w_xz_m = torch.minimum(w_xz[1:], w_xz[:-1])
+            w_vel_m = torch.minimum(w_vel[1:], w_vel[:-1])
             w_y_m = torch.minimum(w_y[1:], w_y[:-1])
-            vxz = ((F_cur[1:, :, [0, 2]] - F_cur[:-1, :, [0, 2]]) * fps).pow(2).sum(-1)
-            vy = ((F_cur[1:, :, 1] - F_cur[:-1, :, 1]) * fps).pow(2)
-            L_foot = L_foot + 4.0 * (w_xz_m * vxz).sum() / w_xz_m.sum().clamp(min=1.0) \
-                + 6.0 * (w_y_m * vy).sum() / w_y_m.sum().clamp(min=1.0)
+            vhoriz, vup = _foot_err_decomp((F_cur[1:] - F_cur[:-1]) * fps)
+            L_foot = L_foot + (
+                4.0 * (w_vel_m * vhoriz).sum() / w_vel_m.sum().clamp(min=1.0)
+                + 6.0 * (w_y_m * vup).sum() / w_y_m.sum().clamp(min=1.0)
+            )
 
         R_rel = R[:-1].transpose(-1, -2) @ R[1:]
         tr = R_rel[:, 0, 0] + R_rel[:, 1, 1] + R_rel[:, 2, 2]
@@ -349,15 +556,40 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
             wp = (uv[:, ih_l, 0] - uv[:, ih_r, 0]) + (uv[:, is_l, 0] - uv[:, is_r, 0])
             L_side = torch.relu(0.02 - side_sign[side_mask] * wp[side_mask] / hpx_t[side_mask, 0]).mean()
 
+        L_bal = _vertical_balance_loss(kp3, ix, fn_t, w_bal=w_bal, deadzone_m=0.04)
+        L_hip_hyp, L_arm, L_twist = _posture_prior_losses(q, kin, standing_t=standing_t)
+        L_instab = weighted_wrist_instability_loss_torch(kp3, kin.kp_names, floor_n=fn_t, height=float(H), fps=fps)
+        # Omezovač rychlosti náklonu trupu (<= max_tilt_rate_deg_s °/s) — na 3D ose trupu i přímo na páteři
+        L_tilt_rate = torch.tensor(0.0, device=dev)
+        if T > 1 and max_tilt_rate_deg_s > 0.0:
+            t_vec = 0.5 * (kp3[:, is_l] + kp3[:, is_r]) - 0.5 * (kp3[:, ih_l] + kp3[:, ih_r])
+            t_h = t_vec - (t_vec * fn_t[None, :]).sum(dim=-1, keepdim=True) * fn_t[None, :]
+            L_torso = max(0.30 * float(H), 0.35)
+            tilt_rate = (t_h[1:] - t_h[:-1]).norm(dim=-1) * (float(fps) / L_torso)
+            lim_rad_s = math.radians(max(2.0, float(max_tilt_rate_deg_s)))
+            L_tilt_rate = 30.0 * torch.relu(tilt_rate - lim_rad_s).pow(2).mean() + 0.8 * tilt_rate.pow(2).mean()
+            spine_idx = [i for i, d_ in enumerate(kin.t.dofs) if d_.name in ("lumbar_bend", "lumbar_flexion", "thoracic_bend", "thoracic_flexion")]
+            if spine_idx:
+                sp_rate = (q[1:, spine_idx] - q[:-1, spine_idx]).abs() * float(fps)
+                L_tilt_rate = L_tilt_rate + 35.0 * torch.relu(sp_rate - lim_rad_s).pow(2).mean()
+        L_posture = 8.0 * L_bal + 6.0 * L_hip_hyp + 0.35 * L_arm + 3.0 * L_twist + 4.5 * L_instab + L_tilt_rate
+
         L_coll = capsule_self_collision_torch(kp3, kin.kp_names, height=float(H))
         L_rom = (torch.relu(kin.rom_lo - q) + torch.relu(q - kin.rom_hi)).pow(2).mean()
-        loss = 22.0 * L_2d + L_anc + L_foot + L_rot + L_sm + 1.5 * L_side + 3.0 * L_coll + 6.0 * L_rom
+        loss = 22.0 * L_2d + L_anc + L_foot + L_rot + L_sm + 1.5 * L_side + L_posture + 3.0 * L_coll + 6.0 * L_rom
         if not torch.isfinite(loss):
             break
         opt.zero_grad()
         loss.backward()
-        torch.nn.utils.clip_grad_norm_([q, d_rot, pel], 1.0)
+        torch.nn.utils.clip_grad_norm_([q_up_ctrl, q_leg_ctrl, drot_ctrl, pel_ctrl], 1.0)
         opt.step()
+
+    with torch.no_grad():
+        q = torch.empty((T, qt0.shape[1]), dtype=torch.float32, device=dev)
+        q[:, up_idx] = B_lo @ q_up_ctrl
+        q[:, leg_idx] = B_hi @ q_leg_ctrl
+        d_rot = B_lo @ drot_ctrl
+        pel = B_lo @ pel_ctrl
 
     # Fáze 2: foot-lock polish jen na dolních končetinách (DOF hip/knee/ankle) + mikro-posun pánve
     leg_idx = [i for i, d_ in enumerate(kin.t.dofs) if d_.name.startswith(("hip_", "knee_", "ankle_"))]
@@ -368,12 +600,18 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
             pel_fix = pel.detach()
             Rw1, Pw1, sf1 = kin.fk(R_fix, pel_fix - (R_fix @ off0), q_fix, Hh, bt)
             X1 = kin.keypoints(Rw1, Pw1, sf1, Hh).cpu().numpy()
-        f_tgt2_np, w_xz2_np, w_y2_np = _detect_foot_anchors(X1, ix, fps, contact_prob=contact_prob)
+        f_tgt2_np, w_xz2_np, w_y2_np, w_vel2_np, stand2_np = _detect_foot_anchors(
+            X1, ix, fps, contact_prob=contact_prob, floor_n=fn_np, lock_standing_horiz=True
+        )
         if (w_xz2_np.sum() > 0) or (w_y2_np.sum() > 0):
             f_tgt2 = torch.as_tensor(f_tgt2_np, dtype=torch.float32, device=dev)
             w_xz2 = torch.as_tensor(w_xz2_np, dtype=torch.float32, device=dev)
             w_y2 = torch.as_tensor(w_y2_np, dtype=torch.float32, device=dev)
-            w_xz2_m = torch.minimum(w_xz2[1:], w_xz2[:-1])
+            w_vel2 = torch.as_tensor(w_vel2_np, dtype=torch.float32, device=dev)
+            stand2_t = torch.as_tensor(stand2_np.astype(np.float32), dtype=torch.float32, device=dev)
+            both2 = ((w_y2[:, 0] + w_y2[:, 2]) > 0) & ((w_y2[:, 1] + w_y2[:, 3]) > 0)
+            w_bal2 = torch.maximum(stand2_t, 0.35 * both2.to(torch.float32))
+            w_vel2_m = torch.minimum(w_vel2[1:], w_vel2[:-1])
             w_y2_m = torch.minimum(w_y2[1:], w_y2[:-1])
 
             q_leg = q_fix[:, leg_idx].clone().detach().requires_grad_(True)
@@ -393,20 +631,25 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                 z2 = kp3_2[..., 2].clamp(min=0.1)
                 uv2 = torch.stack([fa * kp3_2[..., 0] / z2 + ca, fa * kp3_2[..., 1] / z2 + da], -1)
                 d2_2 = (uv2 - uv_t).norm(dim=-1) / hpx_t
-                L_2d_2 = (w_t_eff * d2_2).sum() / w_t_eff.sum().clamp(min=1.0)
-                exz = (Fc[..., [0, 2]] - f_tgt2[..., [0, 2]]).pow(2).sum(-1)
-                ey = (Fc[..., 1] - f_tgt2[..., 1]).pow(2)
-                Lf = 16.0 * (w_xz2 * exz).sum() / w_xz2.sum().clamp(min=1.0) \
-                    + 35.0 * (w_y2 * ey).sum() / w_y2.sum().clamp(min=1.0)
+                L_2d_2_frame = (w_t_eff * d2_2).sum(dim=-1) / w_t_eff.sum(dim=-1).clamp(min=1.0)
+                L_2d_2 = exp_frame_aggregate(L_2d_2_frame)
+                ehoriz2, eup2 = _foot_err_decomp(Fc - f_tgt2)
+                Lf = (
+                    12.0 * (w_xz2 * ehoriz2).sum() / w_xz2.sum().clamp(min=1.0)
+                    + 28.0 * (w_y2 * eup2).sum() / w_y2.sum().clamp(min=1.0)
+                )
                 if T > 1:
-                    vxz = ((Fc[1:, :, [0, 2]] - Fc[:-1, :, [0, 2]]) * fps).pow(2).sum(-1)
-                    vy = ((Fc[1:, :, 1] - Fc[:-1, :, 1]) * fps).pow(2)
-                    Lf = Lf + 8.0 * (w_xz2_m * vxz).sum() / w_xz2_m.sum().clamp(min=1.0) \
-                        + 10.0 * (w_y2_m * vy).sum() / w_y2_m.sum().clamp(min=1.0)
+                    vhoriz2, vup2 = _foot_err_decomp((Fc[1:] - Fc[:-1]) * fps)
+                    Lf = Lf + (
+                        8.0 * (w_vel2_m * vhoriz2).sum() / w_vel2_m.sum().clamp(min=1.0)
+                        + 10.0 * (w_y2_m * vup2).sum() / w_y2_m.sum().clamp(min=1.0)
+                    )
+                L_bal2 = _vertical_balance_loss(kp3_2, ix, fn_t, w_bal=w_bal2, deadzone_m=0.04)
+                L_hip2, _, _ = _posture_prior_losses(q_cur, kin, standing_t=stand2_t)
                 L_keep = 0.05 * (q_leg - q_fix[:, leg_idx]).pow(2).mean() + 0.2 * dpel.pow(2).mean()
                 L_rom2 = (torch.relu(kin.rom_lo[leg_idx] - q_leg) + torch.relu(q_leg - kin.rom_hi[leg_idx])).pow(2).mean() * 10.0
                 L_sm2 = (q_leg[2:] - 2.0 * q_leg[1:-1] + q_leg[:-2]).pow(2).mean() * 1.5 if T > 2 else 0.0
-                loss2 = 12.0 * L_2d_2 + Lf + L_keep + L_rom2 + L_sm2
+                loss2 = 12.0 * L_2d_2 + Lf + 6.0 * L_bal2 + 4.0 * L_hip2 + L_keep + L_rom2 + L_sm2
                 if not torch.isfinite(loss2):
                     break
                 opt2.zero_grad()

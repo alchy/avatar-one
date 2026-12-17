@@ -412,23 +412,6 @@ def bake_head_texture_direct(
         acc_hi = np.zeros((res, res, 3), dtype=np.float32)
         acc_w_hi = np.zeros((res, res), dtype=np.float32)
 
-        # Reference frontal view grayscale high-pass for sub-pixel UV alignment across oblique views
-        view_totals_f = np.sum(samples_w, axis=1)
-        ref_idx = int(np.argmax(view_totals_f))
-        ref_uv_hp = None
-        ref_uv_mask = None
-        if res >= 128 and n_views >= 2 and float(view_totals_f[ref_idx]) > 1e-4:
-            r_img = np.zeros((res, res, 3), dtype=np.float32)
-            r_m = np.zeros((res, res), dtype=np.float32)
-            r_nz = samples_w[ref_idx] > 1e-5
-            if np.any(r_nz):
-                r_img[cov_y[r_nz], cov_x[r_nz]] = samples_rgb[ref_idx, r_nz]
-                r_m[cov_y[r_nz], cov_x[r_nz]] = 1.0
-                r_gray = 0.299 * r_img[:, :, 0] + 0.587 * r_img[:, :, 1] + 0.114 * r_img[:, :, 2]
-                ref_uv_hp = (r_gray - cv2.GaussianBlur(r_gray, (0, 0), sigma_uv * 0.8)) * r_m
-                ref_uv_mask = r_m > 0.5
-
-        max_shift_px = max(3.0, float(res) * 0.018)
         for v_i in range(n_views):
             wv = samples_w[v_i]
             nz = wv > 1e-6
@@ -440,23 +423,6 @@ def bake_head_texture_direct(
             v_img[cov_y[nz], cov_x[nz]] = samples_rgb[v_i, nz]
             v_w[cov_y[nz], cov_x[nz]] = wv[nz]
             v_whi[cov_y[nz], cov_x[nz]] = samples_w_hi[v_i, nz]
-
-            # Sub-pixel UV phase-correlation alignment against reference view (sharpens brows, eyes, lips)
-            if v_i != ref_idx and ref_uv_hp is not None and ref_uv_mask is not None:
-                ov_m = ref_uv_mask & (v_w > 1e-5)
-                if int(ov_m.sum()) > max(256, int(0.03 * res * res)):
-                    v_gray = 0.299 * v_img[:, :, 0] + 0.587 * v_img[:, :, 1] + 0.114 * v_img[:, :, 2]
-                    v_hp = (v_gray - cv2.GaussianBlur(v_gray, (0, 0), sigma_uv * 0.8)) * ov_m.astype(np.float32)
-                    r_hp_ov = ref_uv_hp * ov_m.astype(np.float32)
-                    try:
-                        (dx, dy), resp = cv2.phaseCorrelate(v_hp.astype(np.float32), r_hp_ov.astype(np.float32))
-                        if resp > 0.06 and abs(dx) <= max_shift_px and abs(dy) <= max_shift_px and (abs(dx) + abs(dy)) > 0.25:
-                            M_sh = np.array([[1.0, 0.0, float(dx)], [0.0, 1.0, float(dy)]], dtype=np.float32)
-                            v_img = cv2.warpAffine(v_img, M_sh, (res, res), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-                            v_w = cv2.warpAffine(v_w, M_sh, (res, res), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-                            v_whi = cv2.warpAffine(v_whi, M_sh, (res, res), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-                    except Exception:
-                        pass
 
             # Normalized Gaussian low-pass of this view inside its valid region
             v_mask = (v_w > 1e-6).astype(np.float32)

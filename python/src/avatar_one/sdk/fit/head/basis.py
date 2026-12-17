@@ -63,7 +63,7 @@ class HeadDeformBasis:
     triangles: np.ndarray                               # (M, 3) int32
     anchors: list[AnchorSpec]
     smooth_triplets: list[tuple[str, str, str, float]] = field(default_factory=list)
-    scale_bounds: tuple[float, float, float] = (0.18, 0.18, 0.18)
+    scale_bounds: tuple[float, float, float] = (0.08, 0.08, 0.08)
 
     def __post_init__(self) -> None:
         self.rest_positions = np.asarray(self.rest_positions, dtype=np.float64)

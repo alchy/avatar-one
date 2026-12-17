@@ -10,10 +10,14 @@
 namespace avatar_one::ui {
 
 enum class ViewMode {
-    Ragdoll = 0,
-    Outline = 1,
-    Textured = 2,
-    VideoCompare = 3,
+    Wireframe = 0,
+    Textured = 1,
+    Contour = 2,
+    JustMeshes = 3,
+    // Backward-compatible aliases for legacy Control API / tests
+    Ragdoll = Wireframe,
+    VideoCompare = Contour,
+    Outline = JustMeshes,
 };
 
 const char* viewModeToString(ViewMode mode);

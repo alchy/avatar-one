@@ -12,7 +12,10 @@ Využívá plnou 20 191-vrcholovou DQS síť (`base_rig.npz`) s její nativní p
 from __future__ import annotations
 
 from dataclasses import dataclass
+import inspect
+import logging
 import pathlib
+import warnings
 
 import cv2
 import numpy as np
@@ -23,6 +26,8 @@ from avatar_one.sdk.core.camera import Camera
 from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.fit.body_shape import extract_clean_silhouette, sanitize_body_shape
 from avatar_one.sdk.nn.mesh import Mesh
+
+_LOG = logging.getLogger(__name__)
 
 
 def _pull_push_fill(img_f32: np.ndarray, valid_mask: np.ndarray) -> np.ndarray:
@@ -313,15 +318,18 @@ def bake_body_texture(
         c11 = bgr[y0 + 1, x0 + 1].astype(np.float32)
         col = (c00 * (1.0 - fx_b) + c10 * fx_b) * (1.0 - fy_b) + (c01 * (1.0 - fx_b) + c11 * fx_b) * fy_b
 
-        # Potlačení bílého / světle šedého studiového pozadí a okrajového halo (nízká saturace + vysoký jas)
-        c_min = col.min(axis=1)
-        c_max = col.max(axis=1)
-        is_bg_white = (c_min > 205.0) & ((c_max - c_min) < 28.0)
-        keep = ~is_bg_white
-        if not keep.any():
-            continue
-        idx_vis = idx_vis[keep]
-        col = col[keep]
+        # Clean foreground mask already separates foreground from background (fg_dist >= min_fg_dist).
+        # Do not blindly discard white/light-gray clothing when a foreground mask is active.
+        has_clean_fg_mask = float((gt_mask == 0).mean()) > 0.05 and float((gt_mask > 0).mean()) > 0.01
+        if not has_clean_fg_mask:
+            c_min = col.min(axis=1)
+            c_max = col.max(axis=1)
+            is_bg_white = (c_min > 242.0) & ((c_max - c_min) < 12.0)
+            keep = ~is_bg_white
+            if not keep.any():
+                continue
+            idx_vis = idx_vis[keep]
+            col = col[keep]
 
         # Hladká rampa od okraje viditelnosti (eliminuje tvrdé přechody švů)
         f_ramp = np.clip((facing[idx_vis] - 0.34) / 0.66, 0.0, 1.0)
@@ -731,8 +739,9 @@ def export_preview_mesh_bin(
             Fh_raw = np.asarray(hd["triangles"], dtype=np.int32)
             uv_h_raw = np.asarray(ht["uv"], dtype=np.float64) if "uv" in ht else None
 
-            # Rest póza těla a kosti hlavy pro exaktní přišití v lokálním rámu kosti `head`
+            # Rest póza těla a kostí krku/hlavy pro exaktní přišití v lokálním rámu kosti `head`
             h_seg = mesh.seg_names.index("head")
+            n_seg = mesh.seg_names.index("neck") if "neck" in mesh.seg_names else h_seg
             eye1 = torch.eye(3, dtype=torch.float32)[None]
             z1 = torch.zeros((1, 3), dtype=torch.float32)
             H1 = torch.tensor([float(clip.height)], dtype=torch.float32)
@@ -743,44 +752,35 @@ def export_preview_mesh_bin(
                 R_h0_all, P_h0_all, _ = mesh.k.fk(eye1, z1, mesh.q_rest[None], H1, bone=b1)
                 R_h0 = R_h0_all[0, h_seg].cpu().numpy().astype(np.float64)
                 P_h0 = P_h0_all[0, h_seg].cpu().numpy().astype(np.float64)
+                R_n0 = R_h0_all[0, n_seg].cpu().numpy().astype(np.float64)
+                P_n0 = P_h0_all[0, n_seg].cpu().numpy().astype(np.float64)
 
-            gr = graft_head_to_body(
-                V_rest, T_v, Vh_raw, Fh_raw, body_uv=T_uv, head_uv=uv_h_raw,
-            )
+            graft_kwargs: dict = {"body_uv": T_uv, "head_uv": uv_h_raw}
+            graft_params = inspect.signature(graft_head_to_body).parameters
+            if "neck_joint_pos" in graft_params:
+                graft_kwargs["neck_joint_pos"] = P_n0
+            if "head_joint_pos" in graft_params:
+                graft_kwargs["head_joint_pos"] = P_h0
+            gr = graft_head_to_body(V_rest, T_v, Vh_raw, Fh_raw, **graft_kwargs)
             T_v_body = gr.body_triangles
             T_uv_body = gr.body_uv if gr.body_uv is not None else T_uv
 
             R_ht = Rp_np[:, h_seg, :, :].astype(np.float64)  # (T, 3, 3)
             P_ht = Pp_np[:, h_seg, :].astype(np.float64)     # (T, 3)
-            n_seg = mesh.seg_names.index("neck") if "neck" in mesh.seg_names else h_seg
-            R_n0 = R_h0_all[0, n_seg].cpu().numpy().astype(np.float64)
-            P_n0 = P_h0_all[0, n_seg].cpu().numpy().astype(np.float64)
             R_nt = Rp_np[:, n_seg, :, :].astype(np.float64)
             P_nt = Pp_np[:, n_seg, :].astype(np.float64)
 
-            # Exaktní zarovnání švu krku v každém snímku t + měkký blend neck->head přes spodní 5 cm krku!
+            # Čistý blend neck->head přes [y_cut, y_cut + 0.045] podle skutečného řezu krku
             y_cut = float(gr.y_cut_m)
-            body_rim_mask = (np.abs(V_rest[:, 1] - y_cut) < 0.020) & (
-                np.hypot(V_rest[:, 0] - float(np.median(gr.head_positions[:, 0])),
-                         V_rest[:, 2] - float(np.median(gr.head_positions[:, 2]))) < 0.11
-            )
-            head_rim_mask = np.abs(gr.head_positions[:, 1] - y_cut) < 0.020
-            neck_delta_t = np.zeros((T, 3), dtype=np.float64)
-            if int(body_rim_mask.sum()) >= 6 and int(head_rim_mask.sum()) >= 6:
-                hr_loc = (gr.head_positions[head_rim_mask].astype(np.float64) - P_n0[None, :]) @ R_n0
-                hr_w = np.einsum("tij,nj->tni", R_nt, hr_loc) + P_nt[:, None, :]
-                body_rim_c = V_all[:, body_rim_mask, :].mean(axis=1).astype(np.float64)
-                head_rim_c = hr_w.mean(axis=1)
-                neck_delta_t = body_rim_c - head_rim_c
 
             def _anim_head_layer(V_rest_layer: np.ndarray, blend_neck: bool = False) -> np.ndarray:
                 V_r = np.asarray(V_rest_layer, dtype=np.float64)
                 vh_loc = (V_r - P_h0[None, :]) @ R_h0
-                vh_w = np.einsum("tij,nj->tni", R_ht, vh_loc) + P_ht[:, None, :] + neck_delta_t[:, None, :]
+                vh_w = np.einsum("tij,nj->tni", R_ht, vh_loc) + P_ht[:, None, :]
                 if blend_neck and n_seg != h_seg:
                     vn_loc = (V_r - P_n0[None, :]) @ R_n0
-                    vn_w = np.einsum("tij,nj->tni", R_nt, vn_loc) + P_nt[:, None, :] + neck_delta_t[:, None, :]
-                    t_b = np.clip((V_r[:, 1] - y_cut) / 0.055, 0.0, 1.0)
+                    vn_w = np.einsum("tij,nj->tni", R_nt, vn_loc) + P_nt[:, None, :]
+                    t_b = np.clip((V_r[:, 1] - y_cut) / 0.045, 0.0, 1.0)
                     w_h = (t_b * t_b * (3.0 - 2.0 * t_b))[None, :, None]
                     v_w = w_h * vh_w + (1.0 - w_h) * vn_w
                 else:
@@ -846,7 +846,10 @@ def export_preview_mesh_bin(
                     fps=float(clip.fps), texture_path=hair_tex_p, bump_path=hair_bump_p,
                 )
                 extra_layer_meta["hair_mesh_bin"] = str(hair_bin.resolve())
-        except Exception:
+        except Exception as exc:
+            msg = f"Head grafting failed in export_preview_mesh_bin ({type(exc).__name__}: {exc}); falling back to body-only mesh."
+            _LOG.warning(msg)
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
             T_v_body = T_v
             T_uv_body = T_uv
             extra_layer_meta = {}

@@ -108,6 +108,17 @@ class Mesh:
                 for nm in (s, f"{s}_l", f"{s}_r"):
                     if nm in names:
                         self.girth_ix[names.index(nm)] = gi
+        # Primární osa délky kosti pro každý segment: X (0) pro pánev a klíční kost, Z (2) pro chodidlo, Y (1) ostatní
+        axes = []
+        for nm in names:
+            base = nm[:-2] if nm.endswith(("_l", "_r")) else nm
+            if base in ("pelvis", "clavicle"):
+                axes.append(0)
+            elif base == "foot":
+                axes.append(2)
+            else:
+                axes.append(1)
+        self.bone_axis = torch.tensor(axes, dtype=torch.long, device=dev)
         sec_of_seg = {}
         for si, (_, segs) in enumerate(SECTIONS.items()):
             for s in segs:
@@ -153,7 +164,11 @@ class Mesh:
             if girth is not None:
                 gi = self.girth_ix.to(q.device)
                 g = torch.where(gi[None] >= 0, girth[:, gi.clamp(min=0)], g)
-            S = torch.diag_embed(torch.stack([g, sf, g], -1))
+            ax = self.bone_axis.to(q.device)
+            sx = torch.where(ax[None] == 0, sf, g)
+            sy = torch.where(ax[None] == 1, sf, g)
+            sz = torch.where(ax[None] == 2, sf, g)
+            S = torch.diag_embed(torch.stack([sx, sy, sz], -1))
             A = R1 @ S @ R0.transpose(-1, -2)
             tA = P1 - (A @ P0[..., None])[..., 0]
             M = torch.einsum("ns,bsij->bnij", self.W, A)

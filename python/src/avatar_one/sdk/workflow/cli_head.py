@@ -22,7 +22,25 @@ def _cmd_fit_head(args) -> int:
         run_turnaround_head_fit_and_bake,
     )
 
-    out_dir = pathlib.Path(args.out_dir) if args.out_dir else (REPO / "data" / "derived" / "editor")
+    avatar_id = getattr(args, "avatar_id", "") or ""
+    project = None
+    if avatar_id:
+        from avatar_one.sdk.workflow.project import get_project
+
+        project = get_project(REPO, avatar_id)
+        out_dir = pathlib.Path(args.out_dir) if args.out_dir else project.head_dir
+        deformed_path = out_dir / "deformed.npz"
+        texture_path = out_dir / "texture_uv.png"
+        bump_path = out_dir / "texture_uv_bump.png"
+        render_out_path = out_dir / "render.png"
+        sum_file = out_dir / "fit_summary.json"
+    else:
+        out_dir = pathlib.Path(args.out_dir) if args.out_dir else (REPO / "data" / "derived" / "editor")
+        deformed_path = out_dir / "head_deformed.npz"
+        texture_path = out_dir / "head_texture.png"
+        bump_path = out_dir / "head_texture_bump.png"
+        render_out_path = out_dir / "head_render.png"
+        sum_file = out_dir / "head_fit_summary.json"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     meta_dir = pathlib.Path(args.meta_dir) if args.meta_dir else None
@@ -30,7 +48,8 @@ def _cmd_fit_head(args) -> int:
     tpl_mesh_path = pathlib.Path(args.template_mesh) if args.template_mesh else resolve_default_head_template(REPO)
 
     # Auto-pick best real head clip (prefer face_head or largest head_yaw_span_deg) if not explicitly passed
-    if (meta_dir is None or video_path is None):
+    # Only in legacy mode (when --avatar-id is omitted) to avoid cross-subject leakage.
+    if project is None and (meta_dir is None or video_path is None):
         idx_file = REPO / "data" / "derived" / "editor" / "clips_index.json"
         if idx_file.is_file():
             try:
@@ -66,26 +85,28 @@ def _cmd_fit_head(args) -> int:
             template_landmarks=landmarks, template_uv=uv,
             max_views=int(args.max_views), bake_resolution=bake_res_px,
         )
-        np.savez_compressed(
-            out_dir / "head_deformed.npz",
-            positions=fit_res.positions.astype(np.float32),
-            triangles=triangles.astype(np.int32),
-            theta=fit_res.theta.astype(np.float32),
-            head_to_neck_pos=fit_res.head_to_neck_pos.astype(np.float32),
-        )
+        save_kw = {
+            "positions": fit_res.positions.astype(np.float32),
+            "triangles": triangles.astype(np.int32),
+            "theta": fit_res.theta.astype(np.float32),
+            "head_to_neck_pos": fit_res.head_to_neck_pos.astype(np.float32),
+        }
+        if uv is not None:
+            save_kw["uv"] = uv.astype(np.float32)
+        np.savez_compressed(deformed_path, **save_kw)
         if bake_res is not None:
             import cv2
             from avatar_one.sdk.fit.texture.body_bake import generate_body_bump_map
             rgb_u8 = np.clip(bake_res.color_rgb * 255.0, 0.0, 255.0).astype(np.uint8)
             bgr_u8 = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2BGR)
-            cv2.imwrite(str(out_dir / "head_texture.png"), bgr_u8)
-            cv2.imwrite(str(out_dir / "head_texture_bump.png"), generate_body_bump_map(bgr_u8))
+            cv2.imwrite(str(texture_path), bgr_u8)
+            cv2.imwrite(str(bump_path), generate_body_bump_map(bgr_u8))
         render_path = render_head_preview_sheet(
             fit_res.positions,
             triangles,
             uv,
             bake_res.color_rgb if bake_res is not None else None,
-            out_dir / "head_render.png",
+            render_out_path,
             size=512,
         )
         # Normalize top-level metrics for avatar-one-gui HeadFitSummary
@@ -155,6 +176,13 @@ def _cmd_fit_head(args) -> int:
                 role="holdout" if t == 3 else "fit",
             ))
         fit_res = fit_head_multiview(basis, track, obs, solve_rigid_offset=False, max_nfev=30)
+        if project is not None:
+            np.savez_compressed(
+                deformed_path,
+                positions=fit_res.positions.astype(np.float32),
+                triangles=tris_arr.astype(np.int32),
+                theta=fit_res.theta.astype(np.float32),
+            )
         summary = {
             "mode": "synthetic_demo",
             "views_selected": T,
@@ -164,12 +192,33 @@ def _cmd_fit_head(args) -> int:
             "fit_after": {k: round(float(val), 4) for k, val in fit_res.metrics["fit_after"].items()},
         }
 
-    sum_file = out_dir / "head_fit_summary.json"
     sum_file.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    if project is not None:
+        head_metrics = {
+            "accepted": bool(summary.get("accepted", False)),
+            "flipped_triangles": int(summary.get("flipped_triangles", 0)),
+            "views_selected": int(summary.get("views_selected", 0)),
+            "scale_xyz": summary.get("scale_xyz"),
+        }
+        if "holdout_lm_px" in summary:
+            head_metrics["holdout_lm_px"] = summary["holdout_lm_px"]
+        if "sdf_px" in summary:
+            head_metrics["sdf_px"] = summary["sdf_px"]
+        if "bake_coverage" in summary:
+            head_metrics["bake_coverage"] = summary["bake_coverage"]
+        project.update_stage(
+            "fit_head",
+            "ok",
+            metrics=head_metrics,
+            source_video=str(video_path) if (video_path and video_path.is_file()) else None,
+        )
+    ev_payload = {"summary_file": str(sum_file), **summary}
+    if project is not None:
+        ev_payload["avatar_id"] = project.avatar_id
     emit_event(
         "head.done", "ok", 1.0,
         f"head fit hotov: accepted={summary.get('accepted')} flips={summary.get('flipped_triangles')} scale={summary.get('scale_xyz')}",
-        {"summary_file": str(sum_file), **summary},
+        ev_payload,
     )
     return 0
 

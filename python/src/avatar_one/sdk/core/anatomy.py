@@ -76,6 +76,11 @@ class Anatomy:
             if hf is not None and ha is not None:
                 r.append(max(hf / D(120) + max(ha, 0.0) / D(45) - 1.35, 0.0) * D(40))
                 r.append(max(-hf - (D(20) - 0.3 * max(ha, 0.0)), 0.0))
+            kf = g(f"knee_flexion_{s}")
+            if hf is not None and kf is not None:
+                # Stojící hyperextenze kyčle: záklon kyčle pod -4° při téměř propnutém koleni (< 20°)
+                straight_w = max(0.0, 1.0 - max(kf, 0.0) / D(20))
+                r.append(straight_w * max(-hf - D(4), 0.0) * 1.5)
         # páteř: poměr bederní/hrudní (flexe ~60/40, natočení ~20/80)
         lf, tf = g("lumbar_flexion"), g("thoracic_flexion")
         if lf is not None and tf is not None:
@@ -85,6 +90,7 @@ class Anatomy:
         if lt is not None and tt is not None:
             tot = lt + tt
             r.append(0.3 * (lt - 0.2 * tot))
+            r.append(0.45 * max(abs(tot) - D(15), 0.0))
         # páteř jako elastická křivka (ne lomená čára): pružina – úklon do strany ~3× tužší než ohnutí v profilu;
         # zakřivení se rozkládá plynule (bedra ~ hrudník ~ krk), bez zlomu v jednom článku
         lb, tb, cb = g("lumbar_bend"), g("thoracic_bend"), g("cervical_bend")
@@ -102,14 +108,15 @@ class Anatomy:
         cf = g("cervical_flexion")
         if cf is not None and an is not None:
             r.append(0.2 * max(abs(an) - D(15), 0.0))
-        # krajní polohy
+        # krajní polohy: per-side okraj omezený vzdáleností od neutrálu (0), aby neutrál měl vždy 0 penalizaci
         span = self.hi - self.lo
-        m = 0.15 * span
-        # jen hranice, které nejsou zároveň neutrální polohou (natažený loket = 0 je běžný), a ne u malých rozsahů
-        lo_on = (np.abs(self.lo) > m + D(2)) & (span > D(30))
-        hi_on = (np.abs(self.hi) > m + D(2)) & (span > D(30))
-        lo_pen = np.where(lo_on, np.maximum(self.lo + m - q, 0.0) / np.maximum(m, 1e-6) * D(5), 0.0)
-        hi_pen = np.where(hi_on, np.maximum(q - (self.hi - m), 0.0) / np.maximum(m, 1e-6) * D(5), 0.0)
+        m_base = 0.15 * span
+        m_lo = np.minimum(m_base, np.maximum(np.abs(self.lo) - D(5), 0.0))
+        m_hi = np.minimum(m_base, np.maximum(np.abs(self.hi) - D(5), 0.0))
+        lo_on = (self.lo < -D(5)) & (m_lo > D(1)) & (span >= D(15))
+        hi_on = (self.hi > D(5)) & (m_hi > D(1)) & (span >= D(15))
+        lo_pen = np.where(lo_on, np.maximum(self.lo + m_lo - q, 0.0) / np.maximum(m_lo, 1e-6) * D(5), 0.0)
+        hi_pen = np.where(hi_on, np.maximum(q - (self.hi - m_hi), 0.0) / np.maximum(m_hi, 1e-6) * D(5), 0.0)
         r.extend(list(lo_pen) + list(hi_pen))
         return np.asarray(r, float)
 

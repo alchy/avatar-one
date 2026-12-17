@@ -14,12 +14,17 @@ ithaca-avatar3:
 from __future__ import annotations
 
 import json
+import logging
 import math
 import pathlib
+import warnings
 from typing import Callable
 
 import cv2
 import numpy as np
+
+_LOG = logging.getLogger(__name__)
+N_DOF_DEFAULT = 40
 
 
 # Canonical 25 keypoint order matching templates/species/human-ragdoll.json
@@ -160,7 +165,10 @@ def _build_default_detector() -> Callable[[np.ndarray], tuple[np.ndarray, np.nda
             return map_wholebody133_to_ragdoll25(np.asarray(kpts[best_i]), np.asarray(scores[best_i]))
 
         return _detect
-    except Exception:
+    except Exception as exc:
+        msg = f"rtmlib Wholebody detector unavailable ({type(exc).__name__}: {exc}); 2D keypoints will be zeros."
+        _LOG.warning(msg)
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
         return None
 
 
@@ -188,6 +196,13 @@ def extract_video_segment(
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
 
     det_fn = detector if detector is not None else _build_default_detector()
+    if det_fn is None:
+        warnings.warn(
+            "No 2D keypoint detector available (rtmlib failed or not installed); "
+            "extracted kp2d_det will be zeros.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
     f_start = max(0, int(start_frame))
     step = max(1, int(stride))
     frames_idx: list[int] = []
@@ -229,6 +244,31 @@ def extract_video_segment(
     cam_cx = np.full((T,), cx, dtype=np.float32)
     cam_cy = np.full((T,), cy, dtype=np.float32)
 
+    # Neutral/2D-initialized 3D motion & camera-extrinsics defaults so freshly extracted
+    # segments work seamlessly with downstream fit-motion / preview / scan-clips.
+    q_init = np.zeros((T, N_DOF_DEFAULT), dtype=np.float32)
+    root_rot = np.zeros((T, 3), dtype=np.float32)
+    R_cw_0 = np.diag([-1.0, -1.0, 1.0]).astype(np.float32)
+    t_cw_0 = np.array([0.0, 0.95, 0.0], dtype=np.float32)
+    R_cw = np.broadcast_to(R_cw_0[None, :, :], (T, 3, 3)).copy()
+    t_cw = np.broadcast_to(t_cw_0[None, :], (T, 3)).copy()
+    ground_R = np.eye(3, dtype=np.float32)
+    ground_d = np.zeros((1,), dtype=np.float32)
+
+    root_pos = np.tile(np.array([0.0, 0.95, 2.8], dtype=np.float32), (T, 1))
+    for t in range(T):
+        if sc_clean[t, 13] > 0.2 and sc_clean[t, 14] > 0.2:
+            hip_uv = 0.5 * (kp_clean[t, 13] + kp_clean[t, 14])
+            z_est = 2.8
+            if sc_clean[t, 7] > 0.2 and sc_clean[t, 8] > 0.2:
+                sh_uv = 0.5 * (kp_clean[t, 7] + kp_clean[t, 8])
+                torso_px = float(np.linalg.norm(sh_uv - hip_uv))
+                if torso_px > 20.0:
+                    z_est = float(np.clip(0.50 * fy / torso_px, 1.2, 8.0))
+            x_c = (float(hip_uv[0]) - cx) * z_est / max(fx, 1.0)
+            y_c = (float(hip_uv[1]) - cy) * z_est / max(fy, 1.0)
+            root_pos[t] = np.array([-x_c, 0.95 - y_c, z_est], dtype=np.float32)
+
     seg_name = f"{int(frames_arr[0])}-{int(frames_arr[-1])}"
     meta_dir = pathlib.Path(out_meta_root) / vp.stem
     seg_dir = meta_dir / "segments"
@@ -238,6 +278,14 @@ def extract_video_segment(
     np.savez_compressed(
         str(arrays_path),
         frame=frames_arr,
+        fps=np.float32(fps / step),
+        q=q_init,
+        root_pos=root_pos,
+        root_rot=root_rot,
+        R_cw=R_cw,
+        t_cw=t_cw,
+        ground_R=ground_R,
+        ground_d=ground_d,
         kp2d_det=kp_clean.astype(np.float32),
         kp2d_det_raw=kp_raw.astype(np.float32),
         kp2d_det_score=sc_clean.astype(np.float32),

@@ -264,6 +264,7 @@ def render_studio_html() -> str:
         <div class="card-title">Průběh workflow <span id="wf-job-badge" style="color:var(--accent);text-transform:none">připraveno</span></div>
         <div class="pbar-wrap"><div class="pbar-fill" id="wf-pbar"></div></div>
         <div class="kpi-sub" id="wf-detail" style="margin-bottom:8px">Nahraj video nebo vyber klip výše a spusť celý pipeline jedním klikem.</div>
+        <div class="actions" id="wf-outputs" style="margin-bottom:8px"></div>
         <div class="logbox" id="wf-logs">Žádný aktivní běh.</div>
       </div>
     </section>
@@ -293,7 +294,7 @@ def render_studio_html() -> str:
           <input class="search" id="clip-search" placeholder="Hledat video nebo segment…" oninput="renderClipsTable()">
           <button class="btn" onclick="setClipCat('all')">Vše</button>
           <button class="btn" onclick="setClipCat('body_motion')">Body</button>
-          <button class="btn" onclick="setClipCat('head_turnaround')">Head</button>
+          <button class="btn" onclick="setClipCat('face_head')">Head</button>
           <button class="btn" onclick="setClipCat('gesture')">Gesture</button>
         </div>
         <div id="clips-table"></div>
@@ -324,18 +325,24 @@ document.querySelectorAll('.step-btn').forEach(btn => {
   });
 });
 
+function escHtml(v) {
+  return String(v ?? '').replace(/[&<>"']/g, ch => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+
 function kpi(title, val, sub, ok=false) {
-  return `<div class="card"><div class="card-title">${title}</div><div class="kpi-val ${ok?'ok':''}">${val}</div><div class="kpi-sub">${sub}</div></div>`;
+  return `<div class="card"><div class="card-title">${escHtml(title)}</div><div class="kpi-val ${ok?'ok':''}">${escHtml(val)}</div><div class="kpi-sub">${escHtml(sub)}</div></div>`;
 }
 
 function mediaCard(m) {
   if (!m) return '';
-  return `<div class="card media-box"><div class="card-title">${m.title}<span>${m.size_kb} KB</span></div><img src="${m.url}" alt="${m.title}" loading="lazy"></div>`;
+  return `<div class="card media-box"><div class="card-title">${escHtml(m.title)}<span>${escHtml(m.size_kb)} KB</span></div><img src="${escHtml(m.url)}" alt="${escHtml(m.title)}" loading="lazy"></div>`;
 }
 
 function renderStatus(s) {
   STATE = s;
-  document.getElementById('git-pill').innerHTML = `<span class="dot"></span>${s.git.branch}@${s.git.sha}`;
+  document.getElementById('git-pill').innerHTML = `<span class="dot"></span>${escHtml(s.git.branch)}@${escHtml(s.git.sha)}`;
   document.getElementById('link-a4').href = s.peers.avatar4_url;
   document.getElementById('link-a3').href = s.peers.legacy_a3_url;
 
@@ -371,14 +378,14 @@ function renderStatus(s) {
   document.getElementById('exports-table').innerHTML = s.exports.length ? `<table>
     <thead><tr><th>Soubor</th><th>Typ</th><th>Velikost</th><th>Akce</th></tr></thead>
     <tbody>${s.exports.map(e => `<tr>
-      <td style="font-family:var(--mono)">${e.name}</td>
-      <td><span class="tag ${e.ext==='glb'?'ok':''}">${e.ext.toUpperCase()}</span></td>
-      <td>${e.size_kb} KB</td>
-      <td><a href="${e.url}" download="${e.name}">Stáhnout</a></td>
+      <td style="font-family:var(--mono)">${escHtml(e.name)}</td>
+      <td><span class="tag ${e.ext==='glb'?'ok':''}">${escHtml((e.ext || '').toUpperCase())}</span></td>
+      <td>${escHtml(e.size_kb)} KB</td>
+      <td><a href="${escHtml(e.url)}" download="${escHtml(e.name)}">Stáhnout</a></td>
     </tr>`).join('')}</tbody></table>` : '<div class="kpi-sub">Zatím žádné exporty — klikni na Export GLB v Přehledu.</div>';
 
   document.getElementById('avatars-gallery').innerHTML = s.avatars.map(a =>
-    `<div class="card media-box"><div class="card-title">Avatar ${a.id} (360° 2K UV)<span>${a.size_kb} KB</span></div><img src="${a.url}" alt="${a.name}" loading="lazy"></div>`
+    `<div class="card media-box"><div class="card-title">Avatar ${escHtml(a.id)} (360° 2K UV)<span>${escHtml(a.size_kb)} KB</span></div><img src="${escHtml(a.url)}" alt="${escHtml(a.name)}" loading="lazy"></div>`
   ).join('');
 
   document.getElementById('status-left').textContent = `Avatar One SDK v${s.version} · ${s.git.branch}@${s.git.sha} · ${s.git.subject}`;
@@ -397,12 +404,12 @@ function renderClipsTable() {
   document.getElementById('clips-table').innerHTML = `<table>
     <thead><tr><th>Klip</th><th>Kategorie</th><th>Snímky</th><th>Skóre</th><th>Lokomoce</th><th>Head Yaw</th></tr></thead>
     <tbody>${rows.slice(0, 120).map(c => `<tr>
-      <td style="font-family:var(--mono)">${c.id || c.video}</td>
-      <td><span class="tag">${c.category || '—'}</span></td>
-      <td>${c.frames ?? '—'}</td>
-      <td><span class="tag ${(c.quality_score||0)>=80?'ok':'warn'}">${c.quality_score ?? '—'}</span></td>
-      <td>${c.locomotion_m != null ? Number(c.locomotion_m).toFixed(2) + ' m' : '—'}</td>
-      <td>${c.head_yaw_span_deg != null ? Number(c.head_yaw_span_deg).toFixed(0) + '°' : '—'}</td>
+      <td style="font-family:var(--mono)">${escHtml(c.id || c.video)}</td>
+      <td><span class="tag">${escHtml(c.category || '—')}</span></td>
+      <td>${escHtml(c.frames ?? '—')}</td>
+      <td><span class="tag ${(c.quality_score||0)>=80?'ok':'warn'}">${escHtml(c.quality_score ?? '—')}</span></td>
+      <td>${c.locomotion_m != null ? escHtml(Number(c.locomotion_m).toFixed(2) + ' m') : '—'}</td>
+      <td>${c.head_yaw_span_deg != null ? escHtml(Number(c.head_yaw_span_deg).toFixed(0) + '°') : '—'}</td>
     </tr>`).join('')}</tbody></table>`;
 }
 
@@ -446,12 +453,12 @@ function populateWorkflowSources(selectPath='') {
     label: `[Nahrané] ${v.name} (${v.size_mb} MB)`,
     video_path: v.path, arrays_path: '', meta_dir: '',
   }));
-  CLIPS.slice(0, 80).forEach(c => WF_SOURCES.push({
+  CLIPS.forEach(c => WF_SOURCES.push({
     key: 'cl:' + (c.arrays_path || c.video_path || c.id),
     label: `[Klip] ${c.id || c.video} (${c.frames || '?'} fr · ${c.category || ''})`,
     video_path: c.video_path || '', arrays_path: c.arrays_path || '', meta_dir: c.meta_dir || '',
   }));
-  sel.innerHTML = WF_SOURCES.map(s => `<option value="${s.key}">${s.label}</option>`).join('');
+  sel.innerHTML = WF_SOURCES.map(s => `<option value="${escHtml(s.key)}">${escHtml(s.label)}</option>`).join('');
   if (prev && WF_SOURCES.some(s => s.key === prev)) sel.value = prev;
   onWorkflowSourceChange();
 }
@@ -509,7 +516,7 @@ async function startWorkflow(overrideSteps=null) {
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({
         steps, video_path: src.video_path, arrays_path: src.arrays_path,
-        meta_dir: src.meta_dir, max_frames: maxFrames, avatar: '101',
+        meta_dir: src.meta_dir, max_frames: maxFrames, avatar: '',
       }),
     });
     const d = await r.json();
@@ -543,11 +550,22 @@ async function pollJobsOnce() {
   }
 }
 
+function toMediaUrl(p) {
+  const s = String(p || '').replace(/\\\\/g, '/');
+  const marker = '/data/derived/editor/';
+  const idx = s.indexOf(marker);
+  if (idx >= 0) return '/media/' + s.slice(idx + marker.length).split('/').map(encodeURIComponent).join('/');
+  const relMarker = 'data/derived/editor/';
+  if (s.startsWith(relMarker)) return '/media/' + s.slice(relMarker.length).split('/').map(encodeURIComponent).join('/');
+  return '';
+}
+
 function renderJobsState(jb) {
   const job = jb.active || (jb.jobs && jb.jobs[0]) || null;
   const badge = document.getElementById('wf-job-badge');
   const pbar = document.getElementById('wf-pbar');
   const det = document.getElementById('wf-detail');
+  const outs = document.getElementById('wf-outputs');
   const logs = document.getElementById('wf-logs');
   const btn = document.getElementById('btn-run-wf');
   if (!job) return;
@@ -555,11 +573,28 @@ function renderJobsState(jb) {
   badge.textContent = `${job.status.toUpperCase()} · ${Math.round((job.progress || 0) * 100)} %`;
   pbar.style.width = `${Math.round((job.progress || 0) * 100)}%`;
   det.textContent = job.detail || '—';
+  if (outs) {
+    const entries = Object.entries(job.outputs || {});
+    outs.innerHTML = entries.map(([k, val]) => {
+      const url = toMediaUrl(val);
+      const fname = String(val || '').split('/').pop() || k;
+      if (url && fname.toLowerCase().endsWith('.glb')) {
+        return `<a class="btn primary" href="${escHtml(url)}" download="${escHtml(fname)}">Stáhnout ${escHtml(fname)}</a>`;
+      }
+      if (url) {
+        return `<a class="btn" href="${escHtml(url)}" target="_blank">Náhled ${escHtml(k)} (${escHtml(fname)})</a>`;
+      }
+      return `<span class="pill">${escHtml(k)}: ${escHtml(fname)}</span>`;
+    }).join('');
+  }
   logs.textContent = (job.logs && job.logs.length) ? job.logs.join('\\n') : 'Čekám na výstup…';
   logs.scrollTop = logs.scrollHeight;
+  document.querySelectorAll('#wf-steps .step-card').forEach(el => {
+    el.classList.remove('running', 'done', 'error');
+  });
   Object.entries(job.step_states || {}).forEach(([k, st]) => {
     const el = document.getElementById('sc-' + k);
-    if (el) { el.classList.remove('running','done','error'); if (st !== 'pending') el.classList.add(st); }
+    if (el && st !== 'pending' && st !== 'cancelled') el.classList.add(st);
   });
   if (jb.active && !POLL_TIMER) startJobPolling();
 }

@@ -80,26 +80,45 @@ def synth_loss(model_out: dict, batch: dict, kin: Kin, w_smooth: float = 0.5) ->
 
 def teacher_loss(model_out: dict, q_fit: torch.Tensor, contact_pts_canonical: torch.Tensor | None = None,
                  kin: Kin | None = None, w_q: float = 1.0, w_contact: float = 0.2,
-                 w_smooth: float = 0.2, w_rom: float = 0.5) -> dict[str, torch.Tensor]:
+                 w_smooth: float = 0.4, w_rom: float = 0.5) -> dict[str, torch.Tensor]:
     """Destilační loss M2 z čistého učitele `spacetime/1` (`MotionClip/1`).
 
+    Učí WTA (0.95 nejlepší hypotéza + 0.05 průměr všech hypotéz), hlavičku jistoty `conf`
+    (aby mezi snímky nepřeskakovaly hypotézy) a časovou plynulost rychlosti i zrychlení.
     `contact_pts_canonical` má kanonické pořadí `avatar-one`: `[heel_l, toe_l, heel_r, toe_r]`
     a automaticky se přemapuje na pořadí hlavy FitNet `[heel_l, heel_r, toe_l, toe_r]`.
     """
     q, _, _, _, cl = FN.unpack(model_out["hyp"])
-    k_sel = cl[0].argmax(-1).detach()
-    ar = torch.arange(len(k_sel), device=q.device)
-    q_pred = q[0][ar, k_sel]
+    q0 = q[0]   # (T, K, D)
+    cl0 = cl[0]  # (T, K)
+    T, K, _ = q0.shape
 
-    L = {"teacher_q": w_q * huber(q_pred - q_fit, 0.1).mean()}
+    err_k = huber(q0 - q_fit[:, None, :], 0.1).mean(-1)  # (T, K)
+    k_best = err_k.detach().argmin(-1)
+    ar = torch.arange(T, device=q.device)
+    q_best = q0[ar, k_best]
+    probs = torch.softmax(cl0, dim=-1)
+    q_hat = (probs[..., None] * q0).sum(dim=1)  # (T, D)
+
+    L: dict[str, torch.Tensor] = {
+        "teacher_q": w_q * (0.95 * err_k[ar, k_best].mean() + 0.05 * err_k.mean() + 0.35 * huber(q_hat - q_fit, 0.1).mean()),
+        "teacher_conf": 0.15 * Fn.cross_entropy(cl0, k_best),
+    }
+    if T >= 2:
+        # Plynulost výběru hypotézy i 1. derivace (rychlosti) úhlů brání skokům mezi snímky
+        L["conf_smooth"] = 0.10 * (cl0[1:] - cl0[:-1]).pow(2).mean()
+        if w_smooth > 0:
+            qv_err = (q_hat[1:] - q_hat[:-1]) - (q_fit[1:] - q_fit[:-1])
+            L["vel_smooth"] = (0.5 * w_smooth) * qv_err.pow(2).mean()
     if contact_pts_canonical is not None and "contact" in model_out:
         # kanonické [heel_l, toe_l, heel_r, toe_r] → model.CONTACT [heel_l, heel_r, toe_l, toe_r]
         c_model = contact_pts_canonical[:, [0, 2, 1, 3]].float()
         L["teacher_contact"] = w_contact * Fn.binary_cross_entropy_with_logits(model_out["contact"][0], c_model)
-    if len(q_pred) >= 3 and w_smooth > 0:
-        qa = q_pred[2:] - 2.0 * q_pred[1:-1] + q_pred[:-2]
-        L["smooth"] = w_smooth * qa.abs().mean()
+    if T >= 3 and w_smooth > 0:
+        qa_hat = q_hat[2:] - 2.0 * q_hat[1:-1] + q_hat[:-2]
+        qa_best = q_best[2:] - 2.0 * q_best[1:-1] + q_best[:-2]
+        L["smooth"] = w_smooth * (0.6 * qa_hat.abs().mean() + 0.4 * qa_best.abs().mean())
     if kin is not None and w_rom > 0:
-        L["rom"] = w_rom * (torch.relu(kin.rom_lo - q_pred) + torch.relu(q_pred - kin.rom_hi)).mean()
+        L["rom"] = w_rom * (torch.relu(kin.rom_lo - q_hat) + torch.relu(q_hat - kin.rom_hi)).mean()
     L["total"] = sum(L.values())
     return L

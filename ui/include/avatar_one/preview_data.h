@@ -92,7 +92,32 @@ struct FootprintMark {
     float slip_mm = 0.0f;
 };
 
+struct JointSpline3D {
+    std::string name;
+    float mean_smooth = 0.5f;
+    float mean_sil_change = 0.0f;
+    std::vector<float> smooth_strength;
+    std::vector<float> vel_change;
+    std::vector<std::array<float, 3>> points;
+};
+
+struct Diagnostics3D {
+    bool valid = false;
+    float foot_dz_l_cm = 0.0f;
+    float foot_dz_r_cm = 0.0f;
+    float foot_y_cm = 0.0f;
+    float hand_dz_l_cm = 0.0f;
+    float hand_dz_r_cm = 0.0f;
+    float hip_fl_deg = 0.0f;
+    float elb_fl_deg = 0.0f;
+    float protr_deg = 0.0f;
+    float twist_med_deg = 0.0f;
+    float twist_max_deg = 0.0f;
+    float falesny_pohyb_pct = 0.0f;
+};
+
 struct PreviewClip {
+    std::string fit_id;
     std::string source_name;
     std::string solver;
     float fps = 30.0f;
@@ -100,6 +125,7 @@ struct PreviewClip {
     float mean_kp_err_px = 0.0f;
     float collision_mm = 0.0f;
     float footprint_err_mm = 0.0f;
+    Diagnostics3D diag3d;
     float center_x = 0.0f;
     float center_z = 0.0f;
     std::vector<std::string> joint_names;
@@ -107,6 +133,7 @@ struct PreviewClip {
     std::vector<PreviewFrame> frames;
     std::vector<ExtractedGesture> gestures;
     std::vector<FootprintMark> footprints;
+    std::vector<JointSpline3D> joint_splines;
     int head_joint_index = -1;
     int left_foot_index = -1;
     int right_foot_index = -1;

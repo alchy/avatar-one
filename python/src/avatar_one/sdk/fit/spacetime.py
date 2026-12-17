@@ -486,9 +486,17 @@ class SpaceTimeConfig:
     w_torso_tw: float = 0.6      # měkký strop torze ramen vůči bokům
     w_head_acc: float = 2.8      # stabilizace hlavy v prostoru (zrychlení head_top + očí/nosa – bez kývání)
     w_head_com: float = 2.0      # hlava nad těžištěm v půdorysu (nad 10 cm, pravidlo head_com)
+    w_com_balance: float = 5.5   # rovnováha CoM nad opornou základnou chodidel (proti kývání a ztrátě rovnováhy)
+    wrist_weight_frac: float = 0.12 # virtuální závaží na každém zápěstí (posouvá CoM a akceleruje boční nestabilitu)
+    w_wrist_instab: float = 3.5  # moment závaží na zápěstích kolem ramen (svislý vzpřímený postoj)
+    w_spine_upright: float = 5.0 # vzpřímená osa trupu (shoulder_mid nad hip_mid podél gravitace)
+    max_tilt_rate_deg_s: float = 20.0 # max povolená rychlost náklonu trupu (°/s — náklon vyžaduje čas)
+    w_tilt_rate: float = 24.0    # váha bariéry a tlumení rychlosti náklonu trupu
+    auto_tilt_rate: bool = True  # adaptivní úprava max_tilt_rate podle dynamiky videa/kontur
     head_kp_boost: float = 1.6   # vyšší váha 2D bodů hlavy/obličeje (malá základna -> citlivé na rotaci)
     head_dof_smooth: float = 2.6 # násobek úhlového vyhlazení pro krk a atlas (proti kývání hlavy)
-    still_boost: float = 3.0     # zesílení vyhlazení v klidových snímcích (nízký tok)
+    torso_dof_smooth: float = 2.6 # násobek úhlového vyhlazení pro páteř/trup (proti neklidnému stání)
+    still_boost: float = 5.0     # zesílení vyhlazení v klidových snímcích (nízký tok / statické stání)
     fit_proportions: bool = False # sdílená optimalizace proporcí (ramena + končetiny) přes celý klip
     w_prop_prior: float = 0.10   # Vitruviánský prior délek kostí kolem 1,0 (σ ~ 12 %)
     lm_init: float = 1e-2
@@ -955,11 +963,40 @@ def solve_spacetime(
     if auto_contacts:
         contacts = _detect_contacts(root_pos, root_rot, q)
 
-    # Indexy DOF pro torzi trupu
-    tw_dofs = [km.t.dof_index(n) for n in ("lumbar_twist", "thoracic_twist")
-               if n in [d.name for d in km.t.dofs]]
-    # Adaptivní vyhlazovací váha podle optického toku (klid -> silnější vyhlazení)
+    # Indexy DOF pro torzi a vyhlazení trupu (lumbar + thoracic)
+    all_dof_names = [d.name for d in km.t.dofs]
+    tw_dofs = [km.t.dof_index(n) for n in ("lumbar_twist", "thoracic_twist") if n in all_dof_names]
+    torso_dofs = [
+        km.t.dof_index(n)
+        for n in ("lumbar_flexion", "lumbar_bend", "lumbar_twist",
+                  "thoracic_flexion", "thoracic_bend", "thoracic_twist")
+        if n in all_dof_names
+    ]
+    # Pokud chybí optický tok (grays=None), odhadneme klidovost z 2D pohybu klíčových bodů
+    if grays is None and T >= 2:
+        kp_disp = np.zeros(T, float)
+        for t in range(T - 1):
+            valid_m = (kp_weight[t] > 0.25) & (kp_weight[t + 1] > 0.25)
+            if valid_m.any():
+                d_px = np.linalg.norm(kp_target[t + 1, valid_m] - kp_target[t, valid_m], axis=-1)
+                kp_disp[t] = float(np.median(d_px))
+        kp_disp[-1] = kp_disp[-2]
+        frame_flow_mag = kp_disp
+    # Adaptivní vyhlazovací váha podle optického toku / 2D pohybu (klid -> silnější vyhlazení)
     still_scale = 1.0 + (cfg.still_boost - 1.0) * np.exp(-frame_flow_mag / 1.5)  # (T,)
+    # Dynamické přizpůsobení limitu rychlosti náklonu podle dynamiky pohybu/kontur videa
+    eff_tilt_rate_deg_s = max(2.0, float(cfg.max_tilt_rate_deg_s))
+    if cfg.auto_tilt_rate and T >= 2:
+        med_h = float(np.median(person_h)) if np.isfinite(person_h).any() else 250.0
+        dyn_ratio = float(np.percentile(frame_flow_mag, 90)) / max(med_h, 50.0)
+        if dyn_ratio > 0.025:
+            # Dynamické video (tanec, rychlá otočka) -> uvolníme limit plynule až do 3×
+            dyn_mult = float(np.clip(1.0 + 25.0 * (dyn_ratio - 0.025), 1.0, 3.0))
+            eff_tilt_rate_deg_s = eff_tilt_rate_deg_s * dyn_mult
+        elif dyn_ratio < 0.004:
+            # Statické stání -> ještě přísnější limit náklonu
+            eff_tilt_rate_deg_s = max(8.0, eff_tilt_rate_deg_s * 0.65)
+    max_tilt_rate_rad_s = float(np.radians(eff_tilt_rate_deg_s))
 
     # Indexy pro tečnou rovinu podlahy (CoM horizontální zrychlení)
     if ground is not None:
@@ -1164,22 +1201,117 @@ def solve_spacetime(
                         J_hc = (n_hc @ (J_hd_h[t] - J_com_h[t]))[None, :]
                         add_local(t, np.array([ex]), J_hc, cfg.w_head_com)
 
-        # 6) Časová plynulost úhlů q a kořene (1. a 2. diference; silnější pro krk/hlavu)
+        # Rovnováha CoM s dynamicky zesilovanými závažími na zápěstích + pádová/kolizní bariéra při náklonu
+        wl_ki = km.kp_idx.get("wrist_l")
+        wr_ki = km.kp_idx.get("wrist_r")
+        shl_ki = km.kp_idx.get("shoulder_l")
+        shr_ki = km.kp_idx.get("shoulder_r")
+        weight_amp_t = np.ones(T, dtype=float)
+        if cfg.w_com_balance > 0 and len(foot_ki) > 0:
+            mw0 = max(0.0, float(cfg.wrist_weight_frac))
+            feet_mid = K[:, foot_ki].mean(axis=1)        # (T, 3)
+            J_feet_mid = JK[:, foot_ki].mean(axis=1)     # (T, 3, D)
+            feet_h = feet_mid @ P_horiz.T
+            J_feet_h = np.einsum("ij,tjd->tid", P_horiz, J_feet_mid)
+            com_base_h = com @ P_horiz.T
+            for t in range(T):
+                dz = 0.045 if still_scale[t] > 2.2 else 0.11
+                base_ex = max(0.0, float(np.linalg.norm(com_base_h[t] - feet_h[t])) - dz)
+                # Každé vychýlení z rovnováhy dynamicky zesiluje váhu na zápěstích (až 8×)
+                amp = float(np.clip(1.0 + 4.0 * (base_ex / 0.08) ** 2, 1.0, 8.0))
+                weight_amp_t[t] = amp
+                mw_t = mw0 * amp
+                if mw_t > 0.0 and wl_ki is not None and wr_ki is not None:
+                    inv_m = 1.0 / (1.0 + 2.0 * mw_t)
+                    c_eff_t = (com[t] + mw_t * (K[t, wl_ki] + K[t, wr_ki])) * inv_m
+                    Jc_eff_t = (J_com[t] + mw_t * (JK[t, wl_ki] + JK[t, wr_ki])) * inv_m
+                else:
+                    c_eff_t, Jc_eff_t = com[t], J_com[t]
+                c_h = P_horiz @ c_eff_t
+                Jc_h = P_horiz @ Jc_eff_t
+                diff_cf = c_h - feet_h[t]
+                dist_cf = float(np.linalg.norm(diff_cf))
+                if dist_cf > dz:
+                    ex = dist_cf - dz
+                    # Super-lineární akcelerace + kolizní/pádová bariéra nad 11 cm vychýlení
+                    accel_mult = float(np.sqrt(1.0 + 4.0 * (ex / 0.08) ** 2))
+                    if dist_cf > 0.11:
+                        accel_mult *= float(1.0 + 2.0 * np.sqrt(amp) * ((dist_cf - 0.11) / 0.06))
+                    n_cf = diff_cf / max(dist_cf, 1e-6)
+                    J_cf = (n_cf @ (Jc_h - J_feet_h[t]))[None, :]
+                    add_local(t, np.array([ex]), J_cf, cfg.w_com_balance * accel_mult)
+
+        # Moment dynamicky zesílených závaží na zápěstích kolem ramen (stahuje ruce dolů a brání náklonu)
+        if cfg.w_wrist_instab > 0 and wl_ki is not None and wr_ki is not None and shl_ki is not None and shr_ki is not None:
+            for w_ki, s_ki in ((wl_ki, shl_ki), (wr_ki, shr_ki)):
+                lev_h = (K[:, w_ki] - K[:, s_ki]) @ P_horiz.T
+                J_lev_h = np.einsum("ij,tjd->tid", P_horiz, JK[:, w_ki] - JK[:, s_ki])
+                for t in range(T):
+                    d_lev = float(np.linalg.norm(lev_h[t]))
+                    w_dz = 0.09
+                    if d_lev > w_dz:
+                        ex_w = d_lev - w_dz
+                        w_mult = float(np.sqrt(weight_amp_t[t] * (1.0 + 2.0 * (ex_w / 0.14) ** 2)))
+                        n_lev = lev_h[t] / max(d_lev, 1e-6)
+                        J_w = (n_lev @ J_lev_h[t])[None, :]
+                        add_local(t, np.array([ex_w]), J_w, cfg.w_wrist_instab * w_mult)
+
+        # Vzpřímená osa trupu (shoulder_mid nad hip_mid) + fyzikální limit rychlosti náklonu (max °/s)
+        hl_ki = km.kp_idx.get("hip_l")
+        hr_ki = km.kp_idx.get("hip_r")
+        if shl_ki is not None and shr_ki is not None and hl_ki is not None and hr_ki is not None:
+            torso_vec = 0.5 * (K[:, shl_ki] + K[:, shr_ki]) - 0.5 * (K[:, hl_ki] + K[:, hr_ki])       # (T, 3)
+            J_torso = 0.5 * (JK[:, shl_ki] + JK[:, shr_ki]) - 0.5 * (JK[:, hl_ki] + JK[:, hr_ki])    # (T, 3, D)
+            torso_h = torso_vec @ P_horiz.T                                                           # (T, 2)
+            J_torso_h = np.einsum("ij,tjd->tid", P_horiz, J_torso)                                    # (T, 2, D)
+            L_torso = max(0.30 * float(height), 0.35)
+            # 1) Mírná vzpřímená kotva osy trupu (brání trvalému úklonu do strany při chůzi)
+            if cfg.w_spine_upright > 0:
+                sp_dz = 0.035 * (float(height) / 1.70)
+                for t in range(T):
+                    d_sp = float(np.linalg.norm(torso_h[t]))
+                    if d_sp > sp_dz:
+                        ex_sp = d_sp - sp_dz
+                        sp_mult = float(np.sqrt(1.0 + 3.0 * (ex_sp / 0.08) ** 2))
+                        n_sp = torso_h[t] / max(d_sp, 1e-6)
+                        add_local(t, np.array([ex_sp]), (n_sp @ J_torso_h[t])[None, :], cfg.w_spine_upright * sp_mult)
+            # 2) Omezovač rychlosti náklonu trupu (<= max_tilt_rate_deg_s °/s) + smooth tlumení kývání
+            if cfg.w_tilt_rate > 0 and T >= 2:
+                inv_l_dt = 1.0 / (L_torso * dt)
+                for t in range(T - 1):
+                    d_th = torso_h[t + 1] - torso_h[t]  # (2,)
+                    rate_vec = d_th * inv_l_dt          # přibližná úhlová rychlost náklonu (rad/s)
+                    rate_mag = float(np.linalg.norm(rate_vec))
+                    J0_r = -J_torso_h[t] * inv_l_dt
+                    J1_r = J_torso_h[t + 1] * inv_l_dt
+                    # Hladké základní tlumení rychlosti náklonu (scaled by still_scale)
+                    sc_t = float(np.sqrt(0.5 * (still_scale[t] + still_scale[t + 1])))
+                    add_pair(t, t + 1, rate_vec, J0_r, J1_r, 0.25 * cfg.w_tilt_rate * sc_t)
+                    # Tvrdá bariéra nad povoleným limitem max_tilt_rate_rad_s (např. 20 °/s)
+                    if rate_mag > max_tilt_rate_rad_s:
+                        ex_r = rate_mag - max_tilt_rate_rad_s
+                        n_r = rate_vec / max(rate_mag, 1e-6)
+                        add_pair(t, t + 1, np.array([ex_r]), (n_r @ J0_r)[None, :], (n_r @ J1_r)[None, :], cfg.w_tilt_rate)
+
+        # 6) Časová plynulost úhlů q a kořene (1. a 2. diference; silnější pro krk/hlavu i trup)
         I_D = np.eye(D)
         w_vq = np.full(km.n_dof, cfg.w_vel_q)
         w_aq = np.full(km.n_dof, cfg.w_acc_q)
         for hdi in head_dofs:
             w_vq[hdi] *= cfg.head_dof_smooth
             w_aq[hdi] *= cfg.head_dof_smooth
+        for tdi in torso_dofs:
+            w_vq[tdi] *= cfg.torso_dof_smooth
+            w_aq[tdi] *= cfg.torso_dof_smooth
         # Váhy pro jednotlivé bloky [pos(3), rot(3), q(n_dof)]
         w_v_vec = np.concatenate([
             np.full(3, cfg.w_vel_root / height),
-            np.full(3, cfg.w_vel_root * 0.5),
+            np.full(3, cfg.w_vel_root * 1.1),
             w_vq,
         ])
         w_a_vec = np.concatenate([
             np.full(3, cfg.w_acc_root / height),
-            np.full(3, cfg.w_acc_root * 0.5),
+            np.full(3, cfg.w_acc_root * 1.1),
             w_aq,
         ])
         # Připravíme matici rotací kořene pro log(R_{t+1} R_t^T)

@@ -66,6 +66,108 @@ def _find_video_for_meta(meta_dir: pathlib.Path, video_name: str, extra_root: pa
     return ""
 
 
+def _yaw_only_view_matrix(R_cw: np.ndarray | None) -> np.ndarray:
+    """Build a pure Y-axis (yaw-only) view rotation matrix from world-to-OpenCV-camera `R_cw`.
+
+    Projects the camera's forward axis (`R_cw[2, :]`) onto the world horizontal XZ plane
+    (`y = 0`) so that world `+Y` maps strictly to `+Y` (vertical), horizontal camera-right
+    maps to `+X`, and horizontal camera-back maps to `+Z`. Tilted/pitched cameras never
+    tilt the 3D floor or avatar.
+    """
+    if R_cw is None:
+        return np.diag([-1.0, 1.0, -1.0])
+    R = np.asarray(R_cw, dtype=np.float64)
+    if R.shape != (3, 3) or not np.isfinite(R).all():
+        return np.diag([-1.0, 1.0, -1.0])
+    fwd = R[2, :]
+    fwd_xz = np.array([fwd[0], 0.0, fwd[2]], dtype=np.float64)
+    n = float(np.linalg.norm(fwd_xz))
+    if n < 1e-6:
+        fwd_xz = np.array([0.0, 0.0, 1.0], dtype=np.float64)
+    else:
+        fwd_xz /= n
+    z_axis = -fwd_xz
+    y_axis = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    x_axis = np.cross(y_axis, z_axis)
+    x_axis /= max(float(np.linalg.norm(x_axis)), 1e-9)
+    return np.vstack([x_axis, y_axis, z_axis])
+
+
+def resolve_body_shape(
+    base_dir: pathlib.Path | None = None,
+    video_stem: str | None = None,
+    explicit_path: pathlib.Path | str | None = None,
+    extra_dirs: list[pathlib.Path] | None = None,
+    strict_video: bool = True,
+) -> tuple[np.ndarray | None, np.ndarray | None, pathlib.Path | None]:
+    """Unified lookup for `body_shape.json` across preview, export-glb, bake-body, and infer-nn.
+
+    Search order:
+      1. `explicit_path` (if provided and exists; not rejected by `strict_video`)
+      2. Per-video shape: `<dir>/body/shapes/<video_stem>.json`
+      3. Canonical path: `<dir>/body/body_shape.json`
+      4. Fallbacks: `<dir>/body_shape.json` and `<repo>/out/body_shape.json`
+    """
+    repo = pathlib.Path(__file__).resolve().parents[5]
+    ed_default = repo / "data" / "derived" / "editor"
+
+    def _try_load(p: pathlib.Path, check_video: bool) -> tuple[np.ndarray | None, np.ndarray | None, pathlib.Path | None]:
+        if not p.is_file():
+            return None, None, None
+        try:
+            bs = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            return None, None, None
+        if check_video and video_stem:
+            is_per_video = (p.parent.name == "shapes" and p.stem == video_stem)
+            if not is_per_video and bs.get("video") != video_stem:
+                return None, None, None
+        bv = bs.get("bone_vec")
+        gv = bs.get("girth_vec")
+        if bv is not None and gv is not None:
+            return np.asarray(bv, dtype=np.float32), np.asarray(gv, dtype=np.float32), p
+        return None, None, None
+
+    if explicit_path:
+        ep = pathlib.Path(explicit_path)
+        if ep.is_file():
+            b, g, p = _try_load(ep, check_video=False)
+            if b is not None:
+                return b, g, p
+
+    roots: list[pathlib.Path] = []
+    if base_dir is not None:
+        roots.append(pathlib.Path(base_dir))
+    if ed_default not in roots:
+        roots.append(ed_default)
+    for d in (extra_dirs or []):
+        dp = pathlib.Path(d)
+        if dp not in roots:
+            roots.append(dp)
+
+    cands: list[pathlib.Path] = []
+    if video_stem:
+        for r in roots:
+            cands.append(r / "body" / "shapes" / f"{video_stem}.json")
+            cands.append(r / "shapes" / f"{video_stem}.json")
+    for r in roots:
+        cands.append(r / "body" / "body_shape.json")
+    for r in roots:
+        cands.append(r / "body_shape.json")
+    cands.append(repo / "out" / "body_shape.json")
+
+    seen: set[str] = set()
+    for c in cands:
+        key = str(c)
+        if key in seen:
+            continue
+        seen.add(key)
+        b, g, p = _try_load(c, check_video=strict_video)
+        if b is not None:
+            return b, g, p
+    return None, None, None
+
+
 def _find_base_rig() -> pathlib.Path | None:
     """Najde sdílený 5061-vrcholový DQS rig (`base_rig.npz`) pro skutečný 3D mesh render."""
     repo = pathlib.Path(__file__).resolve().parents[5]
@@ -222,9 +324,35 @@ def _render_video_overlays(
     kp_err_vals: list[float] = []
     frame_iou_list: list[float] = []
     frame_kp_list: list[float] = []
+    gt_masks_list: list[np.ndarray] = []
+    uv_kp_scaled_list: list[np.ndarray] = []
+    grays_list: list[np.ndarray] = []
+    # 0) Volitelné načtení přesných GT masek z ../ithaca-avatar4/data/nn/real/<video>/{outline.npz, masks.npz}
+    a4_gt_map: dict[int, np.ndarray] = {}
+    try:
+        v_stem_a4 = pathlib.Path(video_path).stem
+        a4_real_dir = pathlib.Path(__file__).resolve().parents[6] / "ithaca-avatar4" / "data" / "nn" / "real" / v_stem_a4
+        mz_p = a4_real_dir / "masks.npz"
+        op_p = a4_real_dir / "outline.npz"
+        if mz_p.is_file():
+            mz = np.load(mz_p, allow_pickle=False)
+            fr_arr = mz["frame"] if "frame" in mz.files else np.arange(len(mz["mask"]))
+            m_arr = mz["mask"]
+            if op_p.is_file():
+                om = np.load(op_p, allow_pickle=True)["mask"]
+                if len(om) >= len(m_arr):
+                    m_arr = om[:len(m_arr)]
+            for idx_m, f_id in enumerate(fr_arr):
+                a4_gt_map[int(f_id)] = m_arr[idx_m]
+    except Exception:
+        a4_gt_map = {}
+
     try:
         for t in range(clip.T):
             f_num = int(clip.frames[t])
+            is_mir = bool(clip.meta.get("orig_and_mirror", False)) and (t >= int(clip.meta.get("orig_frames", clip.T)))
+            t_src = (t - int(clip.meta.get("orig_frames", 0))) if is_mir else t
+            t_cam = min(t_src, len(cam_fx) - 1)
             cap.set(cv2.CAP_PROP_POS_FRAMES, f_num)
             ok, bgr = cap.read()
             if not ok or bgr is None:
@@ -236,19 +364,32 @@ def _render_video_overlays(
                 frame_kp_list.append(0.0)
                 continue
 
+            if is_mir:
+                bgr = cv2.flip(bgr, 1)
             H0, W0 = bgr.shape[:2]
             scale = min(1.0, float(max_width) / max(W0, 1))
             W, H = max(1, int(round(W0 * scale))), max(1, int(round(H0 * scale)))
             src_img = cv2.resize(bgr, (W, H), interpolation=cv2.INTER_AREA) if scale < 1.0 else bgr.copy()
+            grays_list.append(cv2.cvtColor(src_img, cv2.COLOR_BGR2GRAY))
             img = src_img.copy()
 
             if R_cw_seq is not None and t_cw_seq is not None:
-                R_cw = R_cw_seq[t]
-                t_cw = t_cw_seq[t]
+                R_cw = R_cw_seq[t_cam]
+                t_cw = t_cw_seq[t_cam]
+                if is_mir:
+                    Mx = np.diag([-1.0, 1.0, 1.0])
+                    R_cw = Mx @ R_cw @ Mx
+                    t_cw = Mx @ t_cw
+                    # Kompenzace posunu středu (X, Z) z concat_orig_and_mirror_clip
+                    dx_m = float(clip.meta.get("mirror_shift_x", 0.0))
+                    dz_m = float(clip.meta.get("mirror_shift_z", 0.0))
+                    t_cw = t_cw - R_cw @ np.array([dx_m, 0.0, dz_m], dtype=float)
             else:
                 R_cw = np.diag([-1.0, -1.0, 1.0])
                 t_cw = np.zeros(3)
-            fx, fy, cx, cy = float(cam_fx[t]), float(cam_fy[t]), float(cam_cx[t]), float(cam_cy[t])
+            fx, fy = float(cam_fx[t_cam]), float(cam_fy[t_cam])
+            cx = (float(W0) - float(cam_cx[t_cam])) if is_mir else float(cam_cx[t_cam])
+            cy = float(cam_cy[t_cam])
 
             def _proj(pw: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
                 pc = np.asarray(pw, float) @ R_cw.T + t_cw
@@ -283,8 +424,19 @@ def _render_video_overlays(
                     cv2.circle(mask, pa, rad_px, 255, -1, lineType=cv2.LINE_AA)
                     cv2.circle(mask, pb, rad_px, 255, -1, lineType=cv2.LINE_AA)
 
-            # Presny obrys postavy z videa (ground truth) + vypocet IoU
-            if extract_clean_silhouette is not None:
+            # Presny obrys postavy z videa (ground truth):
+            # priorita 1 = přesné masky z ../ithaca-avatar4 (outline.npz / masks.npz), priorita 2 = extract_clean_silhouette
+            if f_num in a4_gt_map:
+                gm_raw = a4_gt_map[f_num]
+                gt_mask = (cv2.resize(gm_raw.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0).astype(np.uint8) * 255
+                if is_mir:
+                    gt_mask = cv2.flip(gt_mask, 1)
+                cs_gt, _ = cv2.findContours(gt_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                gt_spline = max(cs_gt, key=cv2.contourArea).reshape(-1, 2) if cs_gt else np.zeros((0, 2), dtype=np.int32)
+                inter = float(np.logical_and(mask > 0, gt_mask > 0).sum())
+                union = float(np.logical_or(mask > 0, gt_mask > 0).sum())
+                iou_pct = (100.0 * inter / union) if union > 50.0 else 0.0
+            elif extract_clean_silhouette is not None:
                 gt_mask, gt_spline = extract_clean_silhouette(src_img, hint_mask=mask)
                 inter = float(np.logical_and(mask > 0, gt_mask > 0).sum())
                 union = float(np.logical_or(mask > 0, gt_mask > 0).sum())
@@ -293,6 +445,7 @@ def _render_video_overlays(
                 gt_mask = mask
                 gt_spline = np.zeros((0, 2), dtype=np.int32)
                 iou_pct = 0.0
+            gt_masks_list.append((gt_mask > 0).astype(np.uint8))
 
             # Průhledný stínovaný 3D mesh přes video + MODRÝ přesný obrys videa + ZELENÝ obrys DQS meshe
             tint = img.copy()
@@ -320,6 +473,7 @@ def _render_video_overlays(
 
             # 2) Projekce 3D kostry
             uv_kp, z_kp = _proj(pts_world[t])
+            uv_kp_scaled_list.append((uv_kp * scale).astype(np.float32))
             for i, j in edges:
                 if z_kp[i] > 0.2 and z_kp[j] > 0.2 and np.isfinite(uv_kp[i]).all() and np.isfinite(uv_kp[j]).all():
                     p1 = (int(round(uv_kp[i, 0] * scale)), int(round(uv_kp[i, 1] * scale)))
@@ -356,38 +510,79 @@ def _render_video_overlays(
             cv2.imwrite(str(out_jpg), img, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
             overlay_paths.append(str(out_jpg.resolve()))
 
-            # 3b) 1:1 pixelově zarovnaný náhled AVATARA ve STEJNÉ pozici, kameře a velikosti jako video níže!
+            # 3b) Tříbarevný obrys (Contour) přesně podle ithaca-avatar4/video_eval.py:
+            #     C_MATCH=(110,110,110) šedě | C_GT=(230,120,40) modře | C_ERR=(40,40,230) červeně
             if aligned_dir is not None:
-                al_img = np.full((H, W, 3), (22, 26, 34), dtype=np.uint8)
-                # Jemná svislá mřížka pro snadnou 1:1 vizuální kontrolu zarovnání s videem pod ním
-                for gx in range(W // 8, W, max(1, W // 8)):
-                    cv2.line(al_img, (gx, 28), (gx, H - 22), (34, 40, 52), 1, cv2.LINE_AA)
-                for gy in range(H // 4, H, max(1, H // 4)):
-                    cv2.line(al_img, (0, gy), (W, gy), (34, 40, 52), 1, cv2.LINE_AA)
-                if clay_img is not None:
-                    m_on = mask > 0
-                    al_img[m_on] = clay_img[m_on]
+                al_full = np.zeros((H, W, 3), dtype=np.uint8)
+                m_fit = mask > 0
+                m_gt = gt_mask > 0
+                al_full[m_gt & (~m_fit)] = (230, 120, 40)    # C_GT: modře ground truth bez modelu
+                al_full[m_fit & (~m_gt)] = (40, 40, 230)     # C_ERR: červeně error (model mimo postavu)
+                al_full[m_fit & m_gt] = (110, 110, 110)      # C_MATCH: šedě shoda model = ground truth
+
+                # Tight-crop kolem postavy (stejně čitelný jako rozdil_m2y_obrys.mp4) se zachováním poměru stran
+                union_m = m_fit | m_gt
+                ys_u, xs_u = np.where(union_m)
+                if len(ys_u) >= 20:
+                    y0 = max(0, int(ys_u.min()) - int(0.08 * H))
+                    y1 = min(H, int(ys_u.max()) + int(0.08 * H))
+                    bh = max(32, y1 - y0)
+                    cx_u = 0.5 * (float(xs_u.min()) + float(xs_u.max()))
+                    bw = max(int(xs_u.max() - xs_u.min() + 0.16 * W), int(bh * 0.72))
+                    x0 = max(0, int(round(cx_u - 0.5 * bw)))
+                    x1 = min(W, x0 + bw)
+                    x0 = max(0, x1 - bw)
+                    al_img = al_full[y0:y1, x0:x1].copy()
+                    # Přiměřená šířka pro čitelnou legendu
+                    if al_img.shape[1] < 320:
+                        pad_l = (320 - al_img.shape[1]) // 2
+                        pad_r = 320 - al_img.shape[1] - pad_l
+                        al_img = cv2.copyMakeBorder(al_img, 0, 0, pad_l, pad_r, cv2.BORDER_CONSTANT, value=(0, 0, 0))
                 else:
-                    al_img[mask > 0] = (175, 195, 225)
-                if len(gt_spline) >= 8:
-                    cv2.polylines(al_img, [gt_spline.reshape(-1, 1, 2)], True, (255, 165, 60), 1, lineType=cv2.LINE_AA)
-                cv2.drawContours(al_img, contours, -1, (80, 235, 150), 1, lineType=cv2.LINE_AA)
-                # Vektory chyby fitu (červená čára od 3D bodu avatara k 2D detekci videa)
-                if kp2d_det is not None and kp2d_score is not None and t < len(kp2d_det):
-                    for ki in range(min(kp2d_det.shape[1], len(uv_kp))):
-                        if kp2d_score[t, ki] > 0.35 and np.isfinite(kp2d_det[t, ki]).all() and np.isfinite(uv_kp[ki]).all():
-                            p_det = (int(round(float(kp2d_det[t, ki, 0]) * scale)), int(round(float(kp2d_det[t, ki, 1]) * scale)))
-                            p_fit = (int(round(float(uv_kp[ki, 0]) * scale)), int(round(float(uv_kp[ki, 1]) * scale)))
-                            cv2.line(al_img, p_fit, p_det, (60, 75, 255), 2, lineType=cv2.LINE_AA)
-                            cv2.circle(al_img, p_fit, 2, (80, 240, 140), -1, cv2.LINE_AA)
-                cv2.rectangle(al_img, (0, 0), (W, 28), (18, 22, 30), -1)
-                cv2.putText(al_img, f"AVATAR 1:1 ({clip.solver}){iou_txt}{err_txt}", (10, 19),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.48, (235, 248, 255), 1, cv2.LINE_AA)
-                cv2.rectangle(al_img, (0, H - 22), (W, H), (18, 22, 30), -1)
-                cv2.putText(al_img, "same camera/size as video | red=fit diff vector", (10, H - 7),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.42, (205, 220, 238), 1, cv2.LINE_AA)
+                    al_img = al_full
+
+                aH, aW = al_img.shape[:2]
+                # Pravý doplňkový panel z ithaca-avatar4/video_eval.py: 32 vodorovných řezů šířky (hlava nahoře → nohy dole)
+                sl_w = 116
+                sl_panel = np.full((aH, sl_w, 3), 14, dtype=np.uint8)
+                ys_mk = np.nonzero(m_gt.any(1))[0]
+                if len(ys_mk) >= 32:
+                    y0_m, y1_m = int(ys_mk[0]), int(ys_mk[-1])
+                    hp_m = max(1, y1_m - y0_m)
+                    cx_bar = sl_w // 2
+                    cv2.line(sl_panel, (cx_bar, 6), (cx_bar, aH - 6), (65, 70, 80), 1)
+                    for k_s in range(32):
+                        r_s = slice(int(y0_m + k_s * hp_m / 32), int(y0_m + (k_s + 1) * hp_m / 32) + 1)
+                        a_row = m_fit[r_s].any(0)
+                        m_row = m_gt[r_s].any(0)
+                        wa = (int(np.nonzero(a_row)[0][-1] - np.nonzero(a_row)[0][0] + 1)) if a_row.any() else 0
+                        wm = (int(np.nonzero(m_row)[0][-1] - np.nonzero(m_row)[0][0] + 1)) if m_row.any() else 0
+                        diff_pct = 100.0 * (wa - wm) / hp_m  # + = model širší (červená), - = užší (modrá)
+                        by0 = int(6 + k_s * (aH - 12) / 32)
+                        by1 = max(by0 + 1, int(6 + (k_s + 1) * (aH - 12) / 32) - 1)
+                        bw_px = int(round(np.clip(diff_pct / 12.0, -1.0, 1.0) * (sl_w * 0.44)))
+                        if abs(diff_pct) <= 1.8:
+                            cv2.rectangle(sl_panel, (cx_bar - 3, by0), (cx_bar + 3, by1), (110, 110, 110), -1)
+                        elif bw_px > 0:
+                            cv2.rectangle(sl_panel, (cx_bar, by0), (cx_bar + bw_px, by1), (40, 40, 230), -1)
+                        else:
+                            cv2.rectangle(sl_panel, (cx_bar + bw_px, by0), (cx_bar, by1), (230, 120, 40), -1)
+                cv2.putText(sl_panel, "32 rezu", (6, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (185, 195, 210), 1, cv2.LINE_AA)
+                body_comb = np.hstack([al_img, sl_panel])
+                cW = body_comb.shape[1]
+                hdr_bar = np.full((24, cW, 3), 18, dtype=np.uint8)
+                src_tag = "avatar4-GT" if f_num in a4_gt_map else "auto-GT"
+                cv2.putText(hdr_bar, f"OBRYS fr {f_num} ({clip.solver}, {src_tag}){iou_txt}{err_txt}", (6, 17),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 245, 255), 1, cv2.LINE_AA)
+                leg_bar = np.full((24, cW, 3), 25, dtype=np.uint8)
+                lx = 6
+                for col_b, txt_b in (((110, 110, 110), "shoda=GT"), ((230, 120, 40), "GT bez modelu"), ((40, 40, 230), "error: mimo")):
+                    cv2.rectangle(leg_bar, (lx, 7), (lx + 10, 17), col_b, -1)
+                    cv2.putText(leg_bar, txt_b, (lx + 14, 16), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (220, 220, 220), 1, cv2.LINE_AA)
+                    lx += 14 + int(len(txt_b) * 6.8) + 10
+                al_out = np.vstack([hdr_bar, body_comb, leg_bar])
                 al_jpg = aligned_dir / f"a_{t:04d}.jpg"
-                cv2.imwrite(str(al_jpg), al_img, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+                cv2.imwrite(str(al_jpg), al_out, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
                 aligned_paths.append(str(al_jpg.resolve()))
 
             # 4) Fotorealistický 3D DQS pohled s HLADKÝM pixelovým texturováním a 3D stínováním (0 fazetek, 0 bílých okrajů!)
@@ -425,6 +620,9 @@ def _render_video_overlays(
         "kp_err_px": round(float(np.median(kp_err_vals)), 2) if kp_err_vals else 0.0,
         "frame_iou": frame_iou_list,
         "frame_kp_err": frame_kp_list,
+        "gt_masks": gt_masks_list,
+        "uv_kp_scaled": uv_kp_scaled_list,
+        "grays": grays_list,
     }
     return overlay_paths, textured_paths, aligned_paths, outlines_2d, stats
 
@@ -442,6 +640,8 @@ def export_clip_preview(
     girth_shape: np.ndarray | None = None,
 ) -> dict:
     """Vyexportuje 3D klouby, objemové kapsle těla, 2D konturu a volitelně video overlay do `ithaca-preview/1`."""
+    out_path = pathlib.Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     T = clip.T
     kp_names = [k.name for k in tpl.keypoints]
     edges = skeleton_edges(tpl)
@@ -485,22 +685,17 @@ def export_clip_preview(
                     t_hw = np.asarray(d["head_pos_world"], float)
                     t_hc = np.asarray(d["head_pos_cam"], float)
                     t_cw_seq = t_hc - np.einsum("tij,tj->ti", R_cw_seq, t_hw)
+                elif {"R_cw", "t_cw"} <= files:
+                    R_cw_seq = np.asarray(d["R_cw"], float)
+                    t_cw_seq = np.asarray(d["t_cw"], float)
                 # Načtení uloženého tvaru těla (per-video `body/shapes/<video>.json` nebo `body/body_shape.json`)
                 if bone_shape is None and girth_shape is None:
                     v_stem = vp_resolved.stem
-                    for bs_p in [
-                        pathlib.Path(out_path).parent / "body" / "shapes" / f"{v_stem}.json",
-                        pathlib.Path(out_path).parent / "body" / "body_shape.json",
-                    ]:
-                        if bs_p.is_file():
-                            try:
-                                bs = json.loads(bs_p.read_text(encoding="utf-8"))
-                                if bs.get("video") == v_stem or bs_p.parent.name == "shapes":
-                                    bone_shape = np.asarray(bs["bone_vec"], dtype=np.float32)
-                                    girth_shape = np.asarray(bs["girth_vec"], dtype=np.float32)
-                                    break
-                            except Exception:
-                                pass
+                    bone_shape, girth_shape, _ = resolve_body_shape(
+                        base_dir=pathlib.Path(out_path).parent,
+                        video_stem=v_stem,
+                        strict_video=True,
+                    )
                 from avatar_one.sdk.fit.body_shape import sanitize_body_shape
                 bone_shape, girth_shape = sanitize_body_shape(bone_shape, girth_shape)
                 dqs_V, dqs_F = _compute_dqs_mesh(clip, bone=bone_shape, girth=girth_shape)
@@ -530,52 +725,66 @@ def export_clip_preview(
                     dqs_F=dqs_F,
                 )
 
-    # 3) Zarovnání 3D pohledu 1:1 se směrem a orientací kamery videa (doprava ve videu = doprava ve 3D!)
-    # V OpenCV kameře je +X doprava, +Y dolů, +Z od kamery -> v 3D náhledu je +X doprava, +Y nahoru, +Z ke kameře.
-    S_cv_to_gl = np.diag([1.0, -1.0, -1.0])
+    # 3) Zarovnání 3D pohledu 1:1 se směrem kamery videa (čistá Y-rotace -> podlaha zůstává vždy vodorovná!)
     if R_cw_seq is not None and len(R_cw_seq) > 0:
-        M_view = S_cv_to_gl @ R_cw_seq[0]
+        M_view = _yaw_only_view_matrix(R_cw_seq[0])
     else:
-        M_view = S_cv_to_gl @ np.diag([-1.0, -1.0, 1.0])  # diag(-1, +1, -1)
+        M_view = _yaw_only_view_matrix(None)
 
-    # 3b) Pokud existuje zapečená UV textura celého 3D těla (`body_texture_uv.png`),
-    # přepíšeme `textured_paths` 100 % NÁMI GENEROVANÝM 3D UV renderem tohoto pohybu
-    # a vyexportujeme binární `preview_mesh.bin` (`ITHM` v1) pro real-time OpenGL render!
-    body_uv_path = pathlib.Path(out_path).parent / "body_texture_uv.png"
+    # 3b) VŽDY vyexportujeme binární 3D mesh `preview_mesh.bin` (`ITHM` v1) pro real-time OpenGL
+    #     (Wireframe, Textured Avatar, Contour, Just Meshes — nikdy nezůstane jen kapslový panák!).
+    #     Pokud v cílovém adresáři chybí `body_texture_uv.png`, použijeme fallback z editor/ nebo avatars/.
+    out_dir_p = pathlib.Path(out_path).parent
+    body_uv_path = out_dir_p / "body_texture_uv.png"
+    if not body_uv_path.is_file():
+        editor_root = out_dir_p.parent.parent if out_dir_p.parent.name == "cache" else out_dir_p
+        for cand_uv in (
+            editor_root / "body_texture_uv.png",
+            editor_root / "avatars" / "avatar_101.png",
+            editor_root / "avatars" / "avatar_100.png",
+        ):
+            if cand_uv.is_file():
+                body_uv_path = cand_uv
+                break
     rig_p_uv = _find_base_rig()
     mesh_meta_file = ""
-    if body_uv_path.is_file() and rig_p_uv is not None:
+    if rig_p_uv is not None:
         try:
             import cv2
             from avatar_one.sdk.fit.texture.body_bake import (
                 export_preview_mesh_bin,
                 render_textured_dqs_sequence,
             )
-            tex_bgr = cv2.imread(str(body_uv_path), cv2.IMREAD_COLOR)
-            if tex_bgr is not None:
-                # Načteme uložený tvar těla z `body_shape.json` (pokud není předán)
-                b_sh, g_sh = bone_shape, girth_shape
-                if b_sh is None and g_sh is None:
-                    bs_p = pathlib.Path(out_path).parent / "body" / "body_shape.json"
-                    if bs_p.is_file():
-                        bs_d = json.loads(bs_p.read_text(encoding="utf-8"))
-                        b_sh = np.asarray(bs_d["bone_vec"], dtype=np.float32)
-                        g_sh = np.asarray(bs_d["girth_vec"], dtype=np.float32)
-                from avatar_one.sdk.fit.body_shape import sanitize_body_shape
-                b_sh, g_sh = sanitize_body_shape(b_sh, g_sh)
-                textured_paths = render_textured_dqs_sequence(
-                    rig_p_uv, tex_bgr, clip,
-                    out_dir=pathlib.Path(out_path).parent / "textured_frames",
-                    bone=b_sh, girth=g_sh, M_view=M_view,
-                    label=label or clip.solver,
+            # Načteme uložený tvar těla (s ověřením `video == v_stem`, aby nedošlo k přenosu tvaru jiné osoby!)
+            b_sh, g_sh = bone_shape, girth_shape
+            if b_sh is None and g_sh is None:
+                v_stem_uv = vp_resolved.stem if vp_resolved is not None else (
+                    (arrays_npz.parent.parent.name if arrays_npz.parent.name == "segments" else arrays_npz.parent.name)
+                    if arrays_npz is not None else None
                 )
-                mesh_bin_p = pathlib.Path(out_path).parent / "preview_mesh.bin"
-                export_preview_mesh_bin(
-                    rig_p_uv, clip, mesh_bin_p,
-                    texture_path=body_uv_path,
-                    bone=b_sh, girth=g_sh, M_view=M_view,
+                b_sh, g_sh, _ = resolve_body_shape(
+                    base_dir=out_dir_p,
+                    video_stem=v_stem_uv,
+                    strict_video=bool(v_stem_uv),
                 )
-                mesh_meta_file = str(mesh_bin_p.with_suffix(".json").resolve())
+            from avatar_one.sdk.fit.body_shape import sanitize_body_shape
+            b_sh, g_sh = sanitize_body_shape(b_sh, g_sh)
+            if body_uv_path.is_file():
+                tex_bgr = cv2.imread(str(body_uv_path), cv2.IMREAD_COLOR)
+                if tex_bgr is not None:
+                    textured_paths = render_textured_dqs_sequence(
+                        rig_p_uv, tex_bgr, clip,
+                        out_dir=out_dir_p / "textured_frames",
+                        bone=b_sh, girth=g_sh, M_view=M_view,
+                        label=label or clip.solver,
+                    )
+            mesh_bin_p = out_dir_p / "preview_mesh.bin"
+            export_preview_mesh_bin(
+                rig_p_uv, clip, mesh_bin_p,
+                texture_path=body_uv_path if body_uv_path.is_file() else None,
+                bone=b_sh, girth=g_sh, M_view=M_view,
+            )
+            mesh_meta_file = str(mesh_bin_p.with_suffix(".json").resolve())
         except Exception:
             pass
 
@@ -677,8 +886,129 @@ def export_clip_preview(
             frame_obj["outline_2d"] = outlines_2d[t]
         frames_out.append(frame_obj)
 
+    # 4c) 3D adaptivní vyhlazovací spline křivky kloubů — každý bod má vlastní sílu vyhlazení
+    #     odvozenou REVERZNĚ z odečtené plochy konturové siluety mezi sousedními snímky videa!
+    joint_splines_out: list[dict] = []
+    w_still_fl_diag: np.ndarray | None = None
+    if T >= 4:
+        try:
+            from avatar_one.sdk.fit.physics_losses import (
+                compute_grid_pixel_flow_stillness,
+                compute_joint_silhouette_dynamics,
+                fit_adaptive_3d_joint_splines,
+            )
+            gt_masks = render_stats.get("gt_masks") or []
+            uv_kp_s = render_stats.get("uv_kp_scaled") or []
+            vid_grays = render_stats.get("grays") or []
+            w_still_fl = np.zeros((T, len(kp_names)), dtype=np.float32)
+            if len(gt_masks) == T and len(uv_kp_s) == T:
+                uv_arr = np.stack(uv_kp_s, axis=0)  # (T, K, 2) v rozlišení gt_masks
+                sil_change, smooth_strength, lam_tk, a_max_tk = compute_joint_silhouette_dynamics(
+                    gt_masks,
+                    uv_arr,
+                    grays=vid_grays if len(vid_grays) == T else None,
+                    ref_change=0.12,
+                    lam_min=0.04,
+                    lam_max=22.0,
+                )
+                if len(vid_grays) == T:
+                    _, w_still_fl = compute_grid_pixel_flow_stillness(
+                        vid_grays, uv_arr, silhouette_masks=gt_masks,
+                    )
+                    w_still_fl_diag = w_still_fl
+                    smooth_strength = np.maximum(smooth_strength, w_still_fl)
+                    lam_tk = np.maximum(lam_tk, 0.5 + 65.0 * (w_still_fl ** 2)).astype(np.float32)
+                    a_max_tk = np.minimum(a_max_tk, 0.15 + 14.0 * (1.0 - w_still_fl)).astype(np.float32)
+            else:
+                vel = np.zeros((T, len(kp_names)), dtype=np.float32)
+                dv = np.linalg.norm(np.diff(pts, axis=0), axis=-1) * float(clip.fps)
+                vel[0], vel[-1] = dv[0], dv[-1]
+                vel[1:-1] = 0.5 * (dv[:-1] + dv[1:])
+                sil_change = np.clip(vel / 1.5, 0.0, 1.0).astype(np.float32)
+                smooth_strength = (1.0 / (1.0 + (vel / 0.45) ** 2)).astype(np.float32)
+                lam_tk = (0.04 * np.power(22.0 / 0.04, smooth_strength)).astype(np.float32)
+                a_max_tk = (0.65 + 18.0 * sil_change).astype(np.float32)
+
+            spline_joint_names = (
+                "head_top", "wrist_l", "wrist_r", "elbow_l", "elbow_r",
+                "ankle_l", "ankle_r", "knee_l", "knee_r", "hip_l", "hip_r",
+            )
+            t_split = int(clip.meta.get("orig_frames", T)) if clip.meta.get("orig_and_mirror") else T
+            segs = [(0, t_split, ""), (t_split, T, "_mirror")] if (0 < t_split < T) else [(0, T, "")]
+            for s0, s1, suf in segs:
+                if (s1 - s0) < 2:
+                    continue
+                P_seg_sm = fit_adaptive_3d_joint_splines(
+                    pts[s0:s1], lam_tk[s0:s1], a_max_tk=a_max_tk[s0:s1], fps=float(clip.fps), irls_iters=3,
+                )
+                for jn in spline_joint_names:
+                    if jn not in kp_names:
+                        continue
+                    ji = kp_names.index(jn)
+                    P_sm = P_seg_sm[:, ji, :]
+                    n_seg = len(P_sm)
+                    vc = np.zeros(n_seg, dtype=np.float32)
+                    if n_seg >= 3:
+                        # Prudká změna rychlosti (zrychlení [m/s²]) na 3D křivce:
+                        # tam, kde NENÍ DIS pixel-flow (w_still_fl -> 1), červená svítí už od 1.2 m/s² (falešný pohyb = loss!),
+                        # tam, kde pixel-flow JE (skutečný pohyb), jen u extrémních špiček > 4.5 m/s².
+                        acc_mps2 = np.linalg.norm(P_sm[2:] - 2.0 * P_sm[1:-1] + P_sm[:-2], axis=-1) * (float(clip.fps) ** 2)
+                        ws_seg = w_still_fl[s0:s1, ji][1:-1]
+                        thr_seg = 4.5 - 3.3 * ws_seg  # 1.2 m/s² bez pixel-flow vs 4.5 m/s² s pixel-flow
+                        vc[1:-1] = np.clip((acc_mps2 - thr_seg) / (6.5 - 3.5 * ws_seg), 0.0, 1.0)
+                        vc[0] = vc[1] * 0.5
+                        vc[-1] = vc[-2] * 0.5
+                    joint_splines_out.append({
+                        "name": jn + suf,
+                        "mean_smooth": round(float(smooth_strength[s0:s1, ji].mean()), 3),
+                        "mean_sil_change": round(float(sil_change[s0:s1, ji].mean()), 3),
+                        "smooth_strength": [round(float(s), 3) for s in smooth_strength[s0:s1, ji]],
+                        "vel_change": [round(float(v), 3) for v in vc],
+                        "points": [[round(float(x), 4), round(float(y), 4), round(float(z), 4)] for x, y, z in P_sm],
+                    })
+            # Pokud má klip prodlouženou spline promítnutého centra těžiště (CoM) na podlaze, vykreslit ji také!
+            com_sp_raw = clip.meta.get("com_floor_spline_xz") if isinstance(clip.meta, dict) else None
+            if com_sp_raw is not None and len(com_sp_raw) >= 2:
+                com_xz_arr = np.asarray(com_sp_raw, dtype=np.float64)
+                com_w = np.stack([com_xz_arr[:, 0], np.zeros(len(com_xz_arr)), com_xz_arr[:, 1]], axis=-1)
+                com_v = np.einsum("ij,tj->ti", M_view, com_w)
+                com_v[:, 0] -= offset[0]
+                com_v[:, 1] = 0.015
+                com_v[:, 2] -= offset[2]
+                joint_splines_out.append({
+                    "name": "com_floor_spline",
+                    "mean_smooth": 1.0,
+                    "mean_sil_change": 0.0,
+                    "smooth_strength": [1.0] * len(com_v),
+                    "vel_change": [0.0] * len(com_v),
+                    "points": [[round(float(x), 4), round(float(y), 4), round(float(z), 4)] for x, y, z in com_v],
+                })
+        except Exception:
+            joint_splines_out = []
+
+    # 4d) 7 klíčových 3D diagnostických metrik postoje (Tabulka B) + jednoznačné deterministické fit_id
+    import hashlib
+    from avatar_one.sdk.fit.physics_losses import compute_3d_posture_diagnostics
+    diagnostics_3d = compute_3d_posture_diagnostics(
+        pts, clip.q, kp_names, [d.name for d in tpl.dofs],
+        w_still_fl=w_still_fl_diag, fps=float(clip.fps),
+    )
+    h_obj = hashlib.sha1()
+    h_obj.update(np.asarray(clip.q, dtype=np.float32).tobytes())
+    h_obj.update(np.asarray(clip.root_pos, dtype=np.float32).tobytes())
+    h_obj.update(f"{T}:{clip.solver}".encode("utf-8"))
+    fit_hash = h_obj.hexdigest()[:6]
+    vid_tag = vp_resolved.stem if vp_resolved is not None else (
+        (arrays_npz.parent.parent.name if arrays_npz.parent.name == "segments" else arrays_npz.parent.name)
+        if arrays_npz is not None else "clip"
+    )
+    seg_tag = (arrays_npz.name.replace(".arrays.npz", "") if arrays_npz is not None else (label or "demo"))
+    solver_tag = str(clip.solver).replace("/", "")
+    fit_id = f"{vid_tag}/{seg_tag}@{solver_tag}#{fit_hash}"
+
     payload = {
         "format": PREVIEW_FORMAT,
+        "fit_id": fit_id,
         "label": label or clip.solver,
         "solver": clip.solver,
         "fps": float(clip.fps),
@@ -693,7 +1023,9 @@ def export_clip_preview(
         "foot_slip_mm": foot_stats["slip_mm"],
         "foot_linearity_mm": foot_stats["linearity_mm"],
         "walk_map_score": foot_stats["walk_map_score"],
+        "diagnostics_3d": diagnostics_3d,
         "footprints": footprints_out,
+        "joint_splines": joint_splines_out,
         "has_video_overlay": bool(any(overlay_paths)),
         "has_textured_preview": bool(any(textured_paths)),
         "mesh_meta_file": mesh_meta_file,
@@ -705,7 +1037,37 @@ def export_clip_preview(
     }
     p = pathlib.Path(out_path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    # Atomický zápis až po zapsání preview_mesh.bin a overlay_frames/ -> GUI nikdy neuvidí napůl zapsaný fit!
+    tmp_p = p.with_suffix(p.suffix + ".tmp")
+    tmp_p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    tmp_p.replace(p)
+
+    # Registrace do stálého indexu uložených fitů (data/derived/editor/fits_index.json)
+    try:
+        editor_root = p.parent.parent.parent if p.parent.parent.name == "cache" else p.parent
+        idx_p = editor_root / "fits_index.json"
+        if idx_p.is_file():
+            reg = json.loads(idx_p.read_text(encoding="utf-8"))
+        else:
+            reg = {"format": "ithaca-fits-index/1", "fits": []}
+        fits_list = [f for f in reg.get("fits", []) if isinstance(f, dict) and f.get("preview_path") != str(p.resolve())]
+        fits_list.insert(0, {
+            "fit_id": fit_id,
+            "label": str(label or clip.solver),
+            "solver": str(clip.solver),
+            "frames": int(T),
+            "iou_pct": payload["iou_pct"],
+            "kp_err_px": payload["kp_err_px"],
+            "has_video_overlay": payload["has_video_overlay"],
+            "preview_path": str(p.resolve()),
+            "mesh_meta_file": mesh_meta_file,
+        })
+        reg["fits"] = fits_list[:64]
+        tmp_idx = idx_p.with_suffix(".json.tmp")
+        tmp_idx.write_text(json.dumps(reg, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_idx.replace(idx_p)
+    except Exception:
+        pass
     return payload
 
 
@@ -736,7 +1098,7 @@ def scan_available_clips(search_roots: list[pathlib.Path]) -> dict:
                 with np.load(npz_p, allow_pickle=False) as d:
                     files = set(d.files)
                     has_q_fit = "q_fit" in files
-                    key = "q_fit" if has_q_fit else ("q_track" if "q_track" in files else None)
+                    key = next((k for k in ("q_fit", "q_track", "q", "frame", "frames") if k in files), None)
                     if key:
                         n_frames = int(d[key].shape[0])
                     has_head = "head_pos_cam" in files

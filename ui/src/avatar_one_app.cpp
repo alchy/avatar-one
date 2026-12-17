@@ -25,12 +25,6 @@ std::string resolveOutPath(const std::string& repo_root, const std::string& rel)
     return (std::filesystem::path(repo_root) / rel).string();
 }
 
-std::string truncateText(const std::string& s, size_t max_chars) {
-    if (s.size() <= max_chars) return s;
-    if (max_chars <= 3) return s.substr(0, max_chars);
-    return s.substr(0, max_chars - 3) + "...";
-}
-
 bool drawMatrixSlider(
     Ui& ui,
     const char* id,
@@ -46,6 +40,68 @@ bool drawMatrixSlider(
     return ui.sliderFloat(id, "", val, spec).changed;
 }
 
+Box drawGroupCard(Ui& ui, const char* id, const char* title, const char* subtitle, Box box) {
+    Canvas& c = ui.canvas(id, box);
+    c.rect(box, Ink::Panel, 6.f);
+    c.frame(box, Ink::LineSoft, 6.f, 1.f);
+    c.textFit({box.x + 10.f, box.y + 5.f}, title, box.w - 20.f, Ink::Aqua, Font::Label, Align::Left);
+    float top_off = 25.f;
+    if (subtitle != nullptr && subtitle[0] != '\0') {
+        c.textFit({box.x + 10.f, box.y + 21.f}, subtitle, box.w - 20.f, Ink::Hint, Font::Label, Align::Left);
+        c.line({box.x + 10.f, box.y + 37.f}, {box.x + box.w - 10.f, box.y + 37.f}, Ink::LineSoft, 1.f);
+        top_off = 42.f;
+    } else {
+        c.line({box.x + 10.f, box.y + 22.f}, {box.x + box.w - 10.f, box.y + 22.f}, Ink::LineSoft, 1.f);
+        top_off = 27.f;
+    }
+    return {box.x + 10.f, box.y + top_off, std::max(10.f, box.w - 20.f), std::max(10.f, box.h - top_off - 6.f)};
+}
+
+std::string actionDisplayName(const std::string& tag) {
+    if (tag == "fit-motion") return "Spacetime/1 Motion Fit";
+    if (tag == "infer-nn") return "FitNet Neural Inference";
+    if (tag == "fit-body") return "Body Shape & Proportions Fit";
+    if (tag == "bake-body") return "Body UV Texture Bake";
+    if (tag == "fit-head") return "3D Head & 4K UV Fit";
+    if (tag == "render-head") return "Head Mimic Render";
+    if (tag == "train-nn") return "FitNet Neural Training";
+    if (tag == "train-muscle-rl") return "Physics Muscle RL (20 Muscles)";
+    if (tag == "gen-motion") return "MotionGen Neural Synthesis";
+    if (tag == "export-preview") return "Contour & 3D Preview Build";
+    if (tag == "import-video") return "Video Import & 2D/Cam Extract";
+    if (tag == "scan-clips") return "Scanning Real Clips";
+    if (tag == "run-behavior") return "Behavior Cue Synthesis";
+    if (tag == "export-video") return "Exporting Studio MP4";
+    if (tag == "export-glb") return "Exporting 3D GLB Avatar";
+    return tag.empty() ? "Background Task" : tag;
+}
+
+double effectiveJobProgress(const WorkflowState& snap) {
+    double p = snap.training().progress;
+    for (const auto& st : snap.stages()) {
+        if (st.status == "running" || st.status == "ok") {
+            p = std::max(p, st.progress);
+        }
+    }
+    return std::clamp(p, 0.0, 1.0);
+}
+
+std::string activeStageDetail(const WorkflowState& snap) {
+    const auto& stages = snap.stages();
+    for (auto it = stages.rbegin(); it != stages.rend(); ++it) {
+        if (it->status == "running" && !it->detail.empty()) {
+            return it->stage + " — " + it->detail;
+        }
+    }
+    if (!snap.training().active_detail.empty()) {
+        return snap.training().active_detail;
+    }
+    if (!stages.empty() && !stages.back().detail.empty()) {
+        return stages.back().stage + " — " + stages.back().detail;
+    }
+    return "Processing pipeline stage...";
+}
+
 }  // namespace
 
 AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig config)
@@ -56,7 +112,7 @@ AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig co
            resolveOutPath(config_.repo_root, "data/derived/editor/ctl_state.json")) {
     clips_index_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/clips_index.json");
     preview_json_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/preview_frames.json");
-    gestures_json_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/gestures.json");
+    gestures_json_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/body/gestures.json");
     head_summary_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/head_fit_summary.json");
     head_texture_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/head_texture.png");
     head_render_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/head_render.png");
@@ -280,6 +336,7 @@ void AvatarOneApp::reloadMesh3DFromDisk() {
     auto added = viewport_3d_->addMesh(mv, st);
     if (added.ok()) {
         body_mesh_layer_ = added.value();
+        body_base_style_ = st;
         last_uploaded_mesh_frame_ = playback_.frame_index;
         last_uploaded_mesh_treadmill_ = controls_.treadmill_mode;
     }
@@ -368,6 +425,7 @@ void AvatarOneApp::reloadMesh3DFromDisk() {
         auto ares = viewport_3d_->addMesh(amv, ast);
         if (ares.ok()) {
             aux.layer_id = ares.value();
+            aux_base_styles_[li] = ast;
         }
     }
 
@@ -376,10 +434,202 @@ void AvatarOneApp::reloadMesh3DFromDisk() {
         (void)head_expr_.load(mesh_clip_.headExprBin());
         last_expr_jaw_ = -1.0f;  // force immediate expression upload on next draw
     }
+    style_dirty_ = true;
+    applySceneModeStyles();
+}
+
+std::string AvatarOneApp::clipCachePreviewPath(const ClipEntry& entry) const {
+    std::string raw = entry.id.empty() ? entry.name : entry.id;
+    raw += "_";
+    raw += currentAvatarId();
+    std::string safe;
+    safe.reserve(raw.size());
+    for (char ch : raw) {
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+            (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
+            safe.push_back(ch);
+        } else {
+            safe.push_back('_');
+        }
+    }
+    if (safe.empty()) safe = "clip";
+    return resolveOutPath(config_.repo_root, "data/derived/editor/cache/" + safe + "/preview.json");
+}
+
+void AvatarOneApp::clearActivePreview() {
+    preview_clip_ = PreviewClip{};
+    mesh_clip_.clear();
+    if (viewport_3d_ && body_mesh_layer_ != 0) {
+        viewport_3d_->removeMesh(body_mesh_layer_);
+        body_mesh_layer_ = 0;
+    }
+    if (body_uv_tex_id_.valid()) {
+        services_.images().release(body_uv_tex_id_);
+        body_uv_tex_id_ = {};
+    }
+    if (body_bump_tex_id_.valid()) {
+        services_.images().release(body_bump_tex_id_);
+        body_bump_tex_id_ = {};
+    }
+    for (auto& aux : aux_layers_) {
+        if (viewport_3d_ && aux.layer_id != 0) {
+            viewport_3d_->removeMesh(aux.layer_id);
+            aux.layer_id = 0;
+        }
+        if (aux.tex_id.valid()) {
+            services_.images().release(aux.tex_id);
+            aux.tex_id = {};
+        }
+        if (aux.bump_id.valid()) {
+            services_.images().release(aux.bump_id);
+            aux.bump_id = {};
+        }
+        aux.clip.clear();
+    }
+    if (overlay_image_id_.valid()) {
+        services_.images().release(overlay_image_id_);
+        overlay_image_id_ = {};
+    }
+    if (aligned_avatar_image_id_.valid()) {
+        services_.images().release(aligned_avatar_image_id_);
+        aligned_avatar_image_id_ = {};
+    }
+    if (textured_image_id_.valid()) {
+        services_.images().release(textured_image_id_);
+        textured_image_id_ = {};
+    }
+    loaded_overlay_path_.clear();
+    loaded_aligned_path_.clear();
+    loaded_textured_path_.clear();
+    last_uploaded_mesh_frame_ = -1;
+    has_preview_mtime_ = false;
+    has_mesh_bin_mtime_ = false;
+    style_dirty_ = true;
+}
+
+void AvatarOneApp::selectClipEntry(int idx, bool busy, bool force_rebuild) {
+    if (idx < 0 || idx >= static_cast<int>(catalog_.clips.size())) return;
+    catalog_.selected_index = idx;
+    const auto& c = catalog_.clips[static_cast<size_t>(idx)];
+    controls_.clip_path = c.arrays_path;
+
+    const std::string cache_json = clipCachePreviewPath(c);
+    const std::filesystem::path cache_dir = std::filesystem::path(cache_json).parent_path();
+    preview_json_path_ = cache_json;
+    preview_mesh_bin_path_ = (cache_dir / "preview_mesh.bin").string();
+    preview_mesh_json_path_ = (cache_dir / "preview_mesh.json").string();
+
+    std::error_code ec;
+    const bool cache_valid =
+        !force_rebuild &&
+        std::filesystem::exists(preview_json_path_, ec) &&
+        std::filesystem::exists(preview_mesh_bin_path_, ec);
+    if (cache_valid) {
+        // Instant per-clip cache hit (<50ms, guaranteed 3D mesh, zero stale video)
+        loading_clip_label_.clear();
+        clearActivePreview();
+        reloadOutputsFromDisk();
+        reloadMesh3DFromDisk();
+        return;
+    }
+
+    if (!busy && !c.arrays_path.empty()) {
+        // Clear old preview immediately so stale video from previous clip is NEVER shown
+        loading_clip_label_ = c.name;
+        clearActivePreview();
+        startAction("export-preview", {
+            "export-preview",
+            "--arrays", c.arrays_path,
+            "--avatar", currentAvatarId(),
+            "--out", preview_json_path_,
+        });
+    }
+}
+
+void AvatarOneApp::applySceneModeStyles() {
+    if (!viewport_3d_ || body_mesh_layer_ == 0) return;
+
+    auto makeWireStyle = [](ithaca::view::Rgba wc, float ww) {
+        ithaca::view3d::MeshStyle st;
+        st.shading = ithaca::view3d::Shading::Unlit;
+        st.color = {0.10f, 0.14f, 0.20f, 1.0f};
+        st.surface = false;
+        st.wireframe = true;
+        st.wire_color = wc;
+        st.wire_width_px = ww;
+        return st;
+    };
+
+    auto makeClayStyle = [](ithaca::view::Rgba col) {
+        ithaca::view3d::MeshStyle st;
+        st.shading = ithaca::view3d::Shading::Lit;
+        st.color = col;
+        st.surface = true;
+        st.wireframe = false;
+        st.specular = 0.08f;
+        st.shininess = 28.0f;
+        return st;
+    };
+
+    if (view_mode_ == ViewMode::Wireframe) {
+        viewport_3d_->setVisible(body_mesh_layer_, true);
+        viewport_3d_->setStyle(body_mesh_layer_, makeWireStyle({0.32f, 0.86f, 0.96f, 0.90f}, 1.15f));
+        for (size_t li = 0; li < aux_layers_.size(); ++li) {
+            if (aux_layers_[li].layer_id == 0) continue;
+            if (li == 0) {
+                viewport_3d_->setVisible(aux_layers_[li].layer_id, true);
+                viewport_3d_->setStyle(aux_layers_[li].layer_id, makeWireStyle({0.42f, 0.92f, 0.98f, 0.80f}, 1.0f));
+            } else {
+                viewport_3d_->setVisible(aux_layers_[li].layer_id, false);
+            }
+        }
+    } else if (view_mode_ == ViewMode::Textured) {
+        viewport_3d_->setVisible(body_mesh_layer_, true);
+        viewport_3d_->setStyle(body_mesh_layer_, body_base_style_);
+        for (size_t li = 0; li < aux_layers_.size(); ++li) {
+            if (aux_layers_[li].layer_id == 0) continue;
+            viewport_3d_->setVisible(aux_layers_[li].layer_id, true);
+            viewport_3d_->setStyle(aux_layers_[li].layer_id, aux_base_styles_[li]);
+        }
+    } else if (view_mode_ == ViewMode::Contour) {
+        // Distinct from Wireframe: smooth warm amber 3D figure (matching rozdil_m2y_obrys.mp4 3D render, NO wireframe!)
+        viewport_3d_->setVisible(body_mesh_layer_, true);
+        viewport_3d_->setStyle(body_mesh_layer_, makeClayStyle({0.88f, 0.54f, 0.22f, 1.0f}));
+        for (size_t li = 0; li < aux_layers_.size(); ++li) {
+            if (aux_layers_[li].layer_id == 0) continue;
+            if (li == 0) {
+                viewport_3d_->setVisible(aux_layers_[li].layer_id, true);
+                viewport_3d_->setStyle(aux_layers_[li].layer_id, makeClayStyle({0.90f, 0.56f, 0.24f, 1.0f}));
+            } else {
+                viewport_3d_->setVisible(aux_layers_[li].layer_id, false);
+            }
+        }
+    } else {  // ViewMode::JustMeshes
+        viewport_3d_->setVisible(body_mesh_layer_, true);
+        viewport_3d_->setStyle(body_mesh_layer_, makeClayStyle({0.80f, 0.78f, 0.75f, 1.0f}));
+        for (size_t li = 0; li < aux_layers_.size(); ++li) {
+            if (aux_layers_[li].layer_id == 0) continue;
+            if (li == 2) {
+                viewport_3d_->setVisible(aux_layers_[li].layer_id, false);  // hide cornea in clay mode
+            } else {
+                viewport_3d_->setVisible(aux_layers_[li].layer_id, true);
+                const ithaca::view::Rgba col = (li == 3) ? ithaca::view::Rgba{0.66f, 0.64f, 0.62f, 1.0f}
+                                                         : ithaca::view::Rgba{0.82f, 0.80f, 0.77f, 1.0f};
+                viewport_3d_->setStyle(aux_layers_[li].layer_id, makeClayStyle(col));
+            }
+        }
+    }
+
+    applied_style_mode_ = view_mode_;
+    style_dirty_ = false;
 }
 
 void AvatarOneApp::drawViewport3D(Ui& ui, Box box) {
     if (!viewport_3d_ || body_mesh_layer_ == 0 || mesh_clip_.empty()) return;
+
+    if (style_dirty_ || applied_style_mode_ != view_mode_) {
+        applySceneModeStyles();
+    }
 
     // Sync sliders -> camera if sliders were moved
     if (std::abs(controls_.cam_yaw_deg - last_slider_cam_yaw_) > 1e-3f ||
@@ -439,6 +689,8 @@ void AvatarOneApp::drawViewport3D(Ui& ui, Box box) {
     }
 
     // Build 3D studio floor grid (scrolls smoothly in Treadmill mode)
+    const bool show_analytics = (view_mode_ == ViewMode::Wireframe || view_mode_ == ViewMode::Contour);
+    const float grid_alpha = (view_mode_ == ViewMode::JustMeshes) ? 0.25f : 0.55f;
     constexpr int kHalf = 4;
     constexpr float kStep = 0.45f;
     const float ext = static_cast<float>(kHalf) * kStep;
@@ -449,30 +701,138 @@ void AvatarOneApp::drawViewport3D(Ui& ui, Box box) {
     pts.reserve(static_cast<size_t>((2 * kHalf + 1) * 4));
     lines.reserve(static_cast<size_t>((2 * kHalf + 1) * 2));
     uint32_t lid = 1;
+    std::vector<size_t> line_offsets;
+    std::vector<size_t> line_counts;
+    line_offsets.reserve(static_cast<size_t>((2 * kHalf + 1) * 2) + preview_clip_.joint_splines.size() + preview_clip_.edges.size());
+    line_counts.reserve(static_cast<size_t>((2 * kHalf + 1) * 2) + preview_clip_.joint_splines.size() + preview_clip_.edges.size());
     for (int i = -kHalf; i <= kHalf; ++i) {
         const float ux = static_cast<float>(i) * kStep - ox;
         if (ux >= -ext && ux <= ext) {
-            const size_t base = pts.size();
+            line_offsets.push_back(pts.size());
+            line_counts.push_back(2);
             pts.push_back({ux, 0.0f, -ext});
             pts.push_back({ux, 0.0f, ext});
-            lines.push_back({lid++, nullptr, 2, {0.26f, 0.34f, 0.44f, 0.55f}, 1.0f, false, false});
-            (void)base;
+            lines.push_back({lid++, nullptr, 2, {0.26f, 0.34f, 0.44f, grid_alpha}, 1.0f, false, false});
         }
         const float uz = static_cast<float>(i) * kStep - oz;
         if (uz >= -ext && uz <= ext) {
+            line_offsets.push_back(pts.size());
+            line_counts.push_back(2);
             pts.push_back({-ext, 0.0f, uz});
             pts.push_back({ext, 0.0f, uz});
-            lines.push_back({lid++, nullptr, 2, {0.26f, 0.34f, 0.44f, 0.55f}, 1.0f, false, false});
+            lines.push_back({lid++, nullptr, 2, {0.26f, 0.34f, 0.44f, grid_alpha}, 1.0f, false, false});
+        }
+    }
+    // In Wireframe & Contour modes, draw 3D skeleton bone segments over the mesh
+    if (show_analytics && !preview_clip_.empty() && !preview_clip_.edges.empty()) {
+        const int p_idx = std::clamp(playback_.frame_index, 0, preview_clip_.frameCount() - 1);
+        const auto& pfr = preview_clip_.frames[static_cast<size_t>(p_idx)];
+        float shift_x = 0.0f, shift_z = 0.0f;
+        if (controls_.treadmill_mode) {
+            mesh_clip_.frameCenterXZ(fidx, shift_x, shift_z);
+        }
+        const ithaca::view::Rgba bone_col = (view_mode_ == ViewMode::Wireframe)
+                                                ? ithaca::view::Rgba{0.98f, 0.80f, 0.28f, 0.92f}
+                                                : ithaca::view::Rgba{0.28f, 0.96f, 0.62f, 0.85f};
+        for (const auto& e : preview_clip_.edges) {
+            if (e.first < 0 || e.second < 0) continue;
+            if (static_cast<size_t>(e.first) >= pfr.joints.size() ||
+                static_cast<size_t>(e.second) >= pfr.joints.size()) {
+                continue;
+            }
+            const auto& ja = pfr.joints[static_cast<size_t>(e.first)];
+            const auto& jb = pfr.joints[static_cast<size_t>(e.second)];
+            line_offsets.push_back(pts.size());
+            line_counts.push_back(2);
+            pts.push_back({ja[0] - shift_x, ja[1], ja[2] - shift_z});
+            pts.push_back({jb[0] - shift_x, jb[1], jb[2] - shift_z});
+            lines.push_back({lid++, nullptr, 2, bone_col, 2.2f, false, true});
+        }
+    }
+    // Render smoothed 3D joint spline curves (only in Wireframe & Contour modes):
+    // translucent opalescent pearl-white on smooth segments, transitioning to vivid red at sharp velocity changes
+    if (show_analytics && !preview_clip_.joint_splines.empty()) {
+        float shift_x = 0.0f, shift_z = 0.0f;
+        if (controls_.treadmill_mode) {
+            mesh_clip_.frameCenterXZ(fidx, shift_x, shift_z);
+        }
+        for (size_t si = 0; si < preview_clip_.joint_splines.size(); ++si) {
+            const auto& sp = preview_clip_.joint_splines[si];
+            const size_t n_pts = sp.points.size();
+            if (n_pts < 2) continue;
+
+            // Base opalescent pearl-white color modulated by silhouette smooth_strength
+            const float s_cur = (fidx >= 0 && static_cast<size_t>(fidx) < sp.smooth_strength.size())
+                                    ? sp.smooth_strength[static_cast<size_t>(fidx)]
+                                    : sp.mean_smooth;
+            const float sc = std::clamp(s_cur, 0.0f, 1.0f);
+            const float base_r = 0.98f - 0.10f * sc;
+            const float base_g = 0.94f + 0.04f * sc;
+            const float base_b = 0.96f + 0.04f * sc;
+            const float base_a = 0.22f + 0.18f * sc;
+            const float base_w = 1.3f + 0.6f * sc;
+
+            const bool has_vc = (sp.vel_change.size() == n_pts);
+            if (!has_vc) {
+                line_offsets.push_back(pts.size());
+                line_counts.push_back(n_pts);
+                for (const auto& p3 : sp.points) {
+                    pts.push_back({p3[0] - shift_x, p3[1], p3[2] - shift_z});
+                }
+                lines.push_back({lid++, nullptr, static_cast<uint32_t>(n_pts), {base_r, base_g, base_b, base_a}, base_w, false, false});
+                continue;
+            }
+
+            // Group consecutive smooth segments, split into per-segment red-blended strokes where velocity changes sharply
+            size_t seg_start = 0;
+            while (seg_start + 1 < n_pts) {
+                const float vc0 = std::clamp(0.5f * (sp.vel_change[seg_start] + sp.vel_change[seg_start + 1]), 0.0f, 1.0f);
+                if (vc0 < 0.08f) {
+                    // Merge consecutive smooth pearl-white segments
+                    size_t seg_end = seg_start + 1;
+                    while (seg_end + 1 < n_pts) {
+                        const float vcn = std::clamp(0.5f * (sp.vel_change[seg_end] + sp.vel_change[seg_end + 1]), 0.0f, 1.0f);
+                        if (vcn >= 0.08f) break;
+                        ++seg_end;
+                    }
+                    const size_t cnt = seg_end - seg_start + 1;
+                    line_offsets.push_back(pts.size());
+                    line_counts.push_back(cnt);
+                    for (size_t k = seg_start; k <= seg_end; ++k) {
+                        const auto& p3 = sp.points[k];
+                        pts.push_back({p3[0] - shift_x, p3[1], p3[2] - shift_z});
+                    }
+                    lines.push_back({lid++, nullptr, static_cast<uint32_t>(cnt), {base_r, base_g, base_b, base_a}, base_w, false, false});
+                    seg_start = seg_end;
+                } else {
+                    // Sharp velocity change segment -> smoothly blends from pearl-white into vivid red
+                    const float t_red = std::clamp((vc0 - 0.08f) / 0.72f, 0.0f, 1.0f);
+                    const float cr = base_r + (1.00f - base_r) * t_red;
+                    const float cg = base_g + (0.14f - base_g) * t_red;
+                    const float cb = base_b + (0.12f - base_b) * t_red;
+                    const float ca = base_a + (0.90f - base_a) * t_red;
+                    const float lw = base_w + 1.8f * t_red;
+                    line_offsets.push_back(pts.size());
+                    line_counts.push_back(2);
+                    const auto& pa = sp.points[seg_start];
+                    const auto& pb = sp.points[seg_start + 1];
+                    pts.push_back({pa[0] - shift_x, pa[1], pa[2] - shift_z});
+                    pts.push_back({pb[0] - shift_x, pb[1], pb[2] - shift_z});
+                    lines.push_back({lid++, nullptr, 2, {cr, cg, cb, ca}, lw, false, false});
+                    ++seg_start;
+                }
+            }
         }
     }
     for (size_t i = 0; i < lines.size(); ++i) {
-        lines[i].points = pts.data() + i * 2;
+        lines[i].points = pts.data() + line_offsets[i];
+        lines[i].count = static_cast<uint32_t>(line_counts[i]);
     }
     viewport_3d_->setPolylines(lines.data(), lines.size());
 
-    // Render Footprint Map (L/R footsteps on the 3D floor Y=0.006m) via PointMarker
+    // Render Footprint Map (L/R footsteps on the 3D floor Y=0.006m) via PointMarker (Wireframe & Contour only)
     std::vector<ithaca::view3d::PointMarker> fp_markers;
-    if (!preview_clip_.footprints.empty()) {
+    if (show_analytics && !preview_clip_.footprints.empty()) {
         const float cx = controls_.treadmill_mode ? 0.0f : preview_clip_.center_x;
         const float cz = controls_.treadmill_mode ? 0.0f : preview_clip_.center_z;
         fp_markers.reserve(preview_clip_.footprints.size());
@@ -502,6 +862,32 @@ void AvatarOneApp::drawViewport3D(Ui& ui, Box box) {
         last_slider_cam_yaw_ = controls_.cam_yaw_deg;
         last_slider_cam_pitch_ = controls_.cam_pitch_deg;
     }
+    if (runner_.running()) {
+        drawViewportComputingBadge(viewport_3d_->overlay(), box, runner_.snapshotState(), true);
+    }
+}
+
+void AvatarOneApp::drawViewportComputingBadge(Canvas* ov, Box vp_box, const WorkflowState& snap, bool busy) {
+    if (!ov || !busy) return;
+    const double elapsed = std::max(0.0, last_time_ - job_start_time_);
+    const double prog = effectiveJobProgress(snap);
+    char txt[160];
+    if (prog > 0.01) {
+        std::snprintf(txt, sizeof(txt), "COMPUTING: %s (%3.0f%% · %.1fs)",
+                      active_action_label_.c_str(), prog * 100.0, elapsed);
+    } else {
+        std::snprintf(txt, sizeof(txt), "COMPUTING: %s (%.1fs)",
+                      active_action_label_.c_str(), elapsed);
+    }
+    const float pill_w = std::min(vp_box.w - 24.f, std::max(210.f, ov->textWidth(txt, Font::Label) + 42.f));
+    const Box pill{vp_box.x + vp_box.w - pill_w - 10.f, vp_box.y + 10.f, pill_w, 28.f};
+    ov->glow(pill, Paint(Ink::Apricot, 0.35f), 8.f, 0.55f);
+    ov->rect(pill, Paint(Ink::Panel, 0.92f), 14.f);
+    ov->frame(pill, Ink::Apricot, 14.f, 1.5f);
+    const float t = static_cast<float>(last_time_);
+    const float a0 = t * 5.0f;
+    ov->arc({pill.x + 16.f, pill.y + 14.f}, 6.5f, a0, a0 + 4.3f, Ink::Apricot, 2.2f);
+    ov->textFit({pill.x + 28.f, pill.y + 7.f}, txt, pill_w - 36.f, Ink::Text, Font::Label, Align::Left);
 }
 
 void AvatarOneApp::syncOverlayImage() {
@@ -511,11 +897,11 @@ void AvatarOneApp::syncOverlayImage() {
     if (!preview_clip_.empty()) {
         const int idx = std::clamp(playback_.frame_index, 0, preview_clip_.frameCount() - 1);
         const auto& fr = preview_clip_.frames[static_cast<size_t>(idx)];
-        if ((view_mode_ == ViewMode::VideoCompare || view_mode_ == ViewMode::Outline) && !fr.overlay_image.empty()) {
+        if (!fr.overlay_image.empty()) {
             const std::filesystem::path p(fr.overlay_image);
             want_overlay = p.is_absolute() ? fr.overlay_image : resolveOutPath(config_.repo_root, fr.overlay_image);
         }
-        if (view_mode_ == ViewMode::VideoCompare && !fr.aligned_avatar_image.empty()) {
+        if (view_mode_ == ViewMode::Contour && !fr.aligned_avatar_image.empty()) {
             const std::filesystem::path p(fr.aligned_avatar_image);
             want_aligned = p.is_absolute() ? fr.aligned_avatar_image : resolveOutPath(config_.repo_root, fr.aligned_avatar_image);
         }
@@ -564,7 +950,7 @@ void AvatarOneApp::syncOverlayImage() {
         }
     }
 
-    if (selected_tab_ == 2 && std::filesystem::exists(head_texture_path_) && loaded_head_tex_path_ != head_texture_path_) {
+    if (selected_tab_ == 3 && std::filesystem::exists(head_texture_path_) && loaded_head_tex_path_ != head_texture_path_) {
         if (head_texture_id_.valid()) {
             services_.images().release(head_texture_id_);
             head_texture_id_ = {};
@@ -575,7 +961,7 @@ void AvatarOneApp::syncOverlayImage() {
             head_texture_id_ = res.value();
         }
     }
-    if (selected_tab_ == 2 && std::filesystem::exists(head_render_path_) && loaded_head_render_path_ != head_render_path_) {
+    if (selected_tab_ == 3 && std::filesystem::exists(head_render_path_) && loaded_head_render_path_ != head_render_path_) {
         if (head_render_id_.valid()) {
             services_.images().release(head_render_id_);
             head_render_id_ = {};
@@ -595,25 +981,30 @@ const char* AvatarOneApp::currentAvatarId() const {
 
 void AvatarOneApp::cycleAvatar(bool busy) {
     avatar_index_ = (avatar_index_ + 1) % 3;
-    if (busy) return;
-    if (const ClipEntry* sel = catalog_.selected(); sel != nullptr && !sel->arrays_path.empty()) {
-        startAction("export-preview", {
-            "export-preview",
-            "--arrays", sel->arrays_path,
-            "--avatar", currentAvatarId(),
-            "--out", preview_json_path_,
-        });
+    if (catalog_.selected() != nullptr) {
+        selectClipEntry(catalog_.selected_index, busy);
     }
 }
 
 void AvatarOneApp::startAction(const std::string& tag, const std::vector<std::string>& args) {
     if (runner_.running()) return;
     active_action_tag_ = tag;
+    active_action_label_ = actionDisplayName(tag);
+    active_job_step_ = selected_tab_;
+    job_start_time_ = last_time_;
+    last_failed_tag_.clear();
     (void)runner_.startAsync(args);
     was_running_ = runner_.running();
 }
 
 void AvatarOneApp::reloadOutputsFromDisk() {
+    // Invalidate cached frame & head texture paths so newly written files at the same path reload immediately
+    loaded_overlay_path_.clear();
+    loaded_aligned_path_.clear();
+    loaded_textured_path_.clear();
+    loaded_head_tex_path_.clear();
+    loaded_head_render_path_.clear();
+
     if (std::filesystem::exists(clips_index_path_)) {
         if (catalog_.loadFromFile(clips_index_path_)) {
             if (const ClipEntry* sel = catalog_.selected(); sel != nullptr) {
@@ -651,8 +1042,15 @@ void AvatarOneApp::reloadOutputsFromDisk() {
             }
         }
     }
-    if (std::filesystem::exists(gestures_json_path_)) {
-        (void)gestures_.loadFromFile(gestures_json_path_);
+    const std::array<std::string, 3> gesture_candidates = {
+        gestures_json_path_,
+        resolveOutPath(config_.repo_root, "data/derived/editor/gestures.json"),
+        resolveOutPath(config_.repo_root, "out/gestures.json"),
+    };
+    for (const auto& gp : gesture_candidates) {
+        if (std::filesystem::exists(gp) && gestures_.loadFromFile(gp)) {
+            break;
+        }
     }
     if (std::filesystem::exists(head_summary_path_)) {
         std::error_code ec;
@@ -695,23 +1093,25 @@ void AvatarOneApp::checkDiskAutoReload() {
 }
 
 void AvatarOneApp::applyTabViewDefaults(int tab) {
-    selected_tab_ = tab;
-    if (tab == 1) {
-        // 2. Body & Motion: 1:1 camera match with real video (Yaw=0, Pitch=0, Treadmill=OFF)
-        view_mode_ = ViewMode::VideoCompare;
-        show_capsules_ = true;
-        show_video_compare_ = true;
-        controls_.treadmill_mode = false;
-        controls_.cam_yaw_deg = 0.0f;
-        controls_.cam_pitch_deg = 0.0f;
-    } else if (tab == 4) {
-        // 5. 3D Studio: infinite treadmill mode ON
+    selected_tab_ = std::clamp(tab, 0, 5);
+    if (selected_tab_ == 5) {
+        // 6. 3D Studio: enable treadmill convenience; preserve user's selected Scene Mode
         controls_.treadmill_mode = true;
     }
 }
 
 void AvatarOneApp::onJobFinished() {
     const WorkflowState snap = runner_.snapshotState();
+    const int exit_code = runner_.lastExitCode();
+    job_done_time_ = last_time_;
+    last_job_duration_ = std::max(0.0, last_time_ - job_start_time_);
+    last_done_label_ = active_action_label_.empty() ? active_action_tag_ : active_action_label_;
+    active_job_step_ = -1;
+    if (exit_code != 0) {
+        last_failed_tag_ = active_action_tag_;
+    } else {
+        last_failed_tag_.clear();
+    }
     if (active_action_tag_ == "scan-clips") {
         if (!catalog_.loadFromFile(clips_index_path_)) {
             std::string joined;
@@ -738,8 +1138,13 @@ void AvatarOneApp::onJobFinished() {
                active_action_tag_ == "run-behavior" ||
                active_action_tag_ == "infer-nn" ||
                active_action_tag_ == "gen-motion" ||
+               active_action_tag_ == "train-muscle-rl" ||
+               active_action_tag_ == "import-video" ||
                active_action_tag_ == "fit-head" ||
                active_action_tag_ == "render-head") {
+        loaded_overlay_path_.clear();
+        loaded_aligned_path_.clear();
+        loaded_textured_path_.clear();
         loaded_head_tex_path_.clear();
         loaded_head_render_path_.clear();
         reloadOutputsFromDisk();
@@ -775,22 +1180,13 @@ void AvatarOneApp::pollControlApi() {
     if (cmds.empty()) return;
     for (const auto& c : cmds) {
         ++ctl_commands_processed_;
-        if (c.cmd == "tab" && c.tab_index >= 0 && c.tab_index < 5) {
+        if (c.cmd == "tab" && c.tab_index >= 0 && c.tab_index < 6) {
             applyTabViewDefaults(c.tab_index);
         } else if (c.cmd == "select_clip" && !c.id.empty()) {
             for (int i = 0; i < static_cast<int>(catalog_.clips.size()); ++i) {
                 const auto& entry = catalog_.clips[static_cast<size_t>(i)];
                 if (entry.id == c.id || entry.name == c.id) {
-                    catalog_.selected_index = i;
-                    controls_.clip_path = entry.arrays_path;
-                    if (!runner_.running() && !entry.arrays_path.empty()) {
-                        startAction("export-preview", {
-                            "export-preview",
-                            "--arrays", entry.arrays_path,
-                            "--avatar", currentAvatarId(),
-                            "--out", preview_json_path_,
-                        });
-                    }
+                    selectClipEntry(i, runner_.running());
                     break;
                 }
             }
@@ -798,12 +1194,8 @@ void AvatarOneApp::pollControlApi() {
             ViewMode parsed;
             if (parseViewMode(c.mode, parsed)) {
                 view_mode_ = parsed;
-                show_video_compare_ = (view_mode_ == ViewMode::VideoCompare || view_mode_ == ViewMode::Outline);
-                if (view_mode_ == ViewMode::VideoCompare || view_mode_ == ViewMode::Outline) {
-                    controls_.treadmill_mode = false;
-                    controls_.cam_yaw_deg = 0.0f;
-                    controls_.cam_pitch_deg = 0.0f;
-                }
+                style_dirty_ = true;
+                show_video_compare_ = (view_mode_ == ViewMode::Contour);
             }
         } else if (c.cmd == "set") {
             if (c.has_treadmill) controls_.treadmill_mode = c.treadmill;
@@ -825,6 +1217,9 @@ void AvatarOneApp::pollControlApi() {
                 sel != nullptr && !sel->arrays_path.empty()) {
                 args.push_back("--arrays");
                 args.push_back(sel->arrays_path);
+                if (c.id == "fit-motion") {
+                    args.push_back("--in-place");
+                }
             }
             if (c.id == "infer-nn") {
                 args.push_back("--out");
@@ -930,13 +1325,15 @@ void AvatarOneApp::drawClipSelector(Ui& ui, Box box, bool busy) {
     const float rx = box.x + box.w - 380.f;
     ui.place({rx, box.y, 56.f, 26.f});
     if (ui.button("btn_clip_prev", "< Prev").clicked && !catalog_.clips.empty()) {
-        catalog_.selectPrev();
-        if (const ClipEntry* c = catalog_.selected()) controls_.clip_path = c->arrays_path;
+        const int n = static_cast<int>(catalog_.clips.size());
+        const int prev_idx = (catalog_.selected_index <= 0) ? (n - 1) : (catalog_.selected_index - 1);
+        selectClipEntry(prev_idx, busy);
     }
     ui.place({rx + 60.f, box.y, 56.f, 26.f});
     if (ui.button("btn_clip_next", "Next >").clicked && !catalog_.clips.empty()) {
-        catalog_.selectNext();
-        if (const ClipEntry* c = catalog_.selected()) controls_.clip_path = c->arrays_path;
+        const int n = static_cast<int>(catalog_.clips.size());
+        const int next_idx = (catalog_.selected_index + 1) % n;
+        selectClipEntry(next_idx, busy);
     }
     char av_lbl[32];
     std::snprintf(av_lbl, sizeof(av_lbl), "Av: %s", currentAvatarId() + 7);
@@ -945,13 +1342,8 @@ void AvatarOneApp::drawClipSelector(Ui& ui, Box box, bool busy) {
         cycleAvatar(busy);
     }
     ui.place({rx + 206.f, box.y, 174.f, 26.f});
-    if (ui.button("btn_load_3d", "Load 3D Preview").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
-        startAction("export-preview", {
-            "export-preview",
-            "--arrays", sel->arrays_path,
-            "--avatar", currentAvatarId(),
-            "--out", preview_json_path_,
-        });
+    if (ui.button("btn_load_3d", "Rebuild Fit").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
+        selectClipEntry(catalog_.selected_index, busy, /*force_rebuild=*/true);
     }
 }
 
@@ -1068,204 +1460,563 @@ void AvatarOneApp::drawGestureController(Ui& ui, Box box, bool busy) {
     }
 }
 
-void AvatarOneApp::drawTabControls(Ui& ui, Box box, bool busy) {
-    if (busy) {
-        ui.place({box.x, box.y, 180.f, 30.f});
-        if (ui.button("btn_cancel", "Cancel Active Job").clicked) {
-            runner_.cancel();
-        }
-        return;
+void AvatarOneApp::drawStepVideo(Ui& ui, Box box, bool busy) {
+    // Card 1: Add / Scan source videos
+    const Box c1 = drawGroupCard(
+        ui, "card_src_videos",
+        "1. Přidat nebo najít zdrojová videa",
+        "Vyber MP4/MOV z disku (spustí extrakci) nebo naskenuj složku data/. Další krok -> 2. Contours.",
+        {box.x, box.y, box.w, 104.f});
+    const float b4 = std::min(156.f, (c1.w - 18.f) / 4.f);
+    ui.place({c1.x, c1.y, b4, 24.f});
+    if (ui.button("btn_import_vid", "+ Add Video").clicked && !busy && import_dialog_id_ == 0) {
+        import_dialog_id_ = services_.dialogs().openFile(
+            {{"Videos", "mp4;mov;mkv;avi"}},
+            resolveOutPath(config_.repo_root, "data/raw"),
+            false);
+    }
+    ui.place({c1.x + (b4 + 6.f), c1.y, b4, 24.f});
+    if (ui.button("btn_scan_clips", "Scan Videos").clicked && !busy) {
+        startAction("scan-clips", {"scan-clips"});
+    }
+    ui.place({c1.x + 2.f * (b4 + 6.f), c1.y, b4, 24.f});
+    if (ui.button("btn_go_contours", "Další: 2. Contours ->").clicked) {
+        applyTabViewDefaults(1);
+    }
+    ui.place({c1.x + 3.f * (b4 + 6.f), c1.y, b4, 24.f});
+    if (ui.button("btn_sdk_ver", "SDK Info").clicked && !busy) {
+        startAction("version", {"--version"});
     }
 
-    const ClipEntry* sel = catalog_.selected();
-    if (selected_tab_ == 0) {
-        const float b4 = std::min(138.f, (box.w - 18.f) / 4.f);
-        ui.place({box.x, box.y, b4, 30.f});
-        if (ui.button("btn_import_vid", "+ Add Video").clicked && import_dialog_id_ == 0) {
-            import_dialog_id_ = services_.dialogs().openFile(
-                {{"Videos", "mp4;mov;mkv;avi"}},
-                resolveOutPath(config_.repo_root, "data/raw"),
-                false);
-        }
-        ui.place({box.x + (b4 + 6.f), box.y, b4, 30.f});
-        if (ui.button("btn_scan_clips", "Scan Videos").clicked) {
-            startAction("scan-clips", {"scan-clips"});
-        }
-        ui.place({box.x + 2.f * (b4 + 6.f), box.y, b4, 30.f});
-        if (ui.button("btn_go_fit", "NN Fitting ->").clicked) {
-            applyTabViewDefaults(1);
-        }
-        ui.place({box.x + 3.f * (b4 + 6.f), box.y, b4, 30.f});
-        if (ui.button("btn_sdk_ver", "SDK Info").clicked) {
-            startAction("version", {"--version"});
-        }
-    } else if (selected_tab_ == 1) {
-        const float b5 = std::min(118.f, (box.w - 20.f) / 5.f);
-        ui.place({box.x, box.y, b5, 30.f});
-        if (ui.button("btn_wf_fn_fast", "FitNet Fast").clicked && sel != nullptr && !sel->arrays_path.empty()) {
-            view_mode_ = ViewMode::VideoCompare;
-            startAction("infer-nn", {"infer-nn", "--arrays", sel->arrays_path, "--refine", "0", "--out", preview_json_path_});
-        }
-        ui.place({box.x + (b5 + 5.f), box.y, b5, 30.f});
-        if (ui.button("btn_wf_fn_ik", "FitNet + IK").clicked && sel != nullptr && !sel->arrays_path.empty()) {
-            view_mode_ = ViewMode::VideoCompare;
-            startAction("infer-nn", {"infer-nn", "--arrays", sel->arrays_path, "--refine", "35", "--out", preview_json_path_});
-        }
-        ui.place({box.x + 2.f * (b5 + 5.f), box.y, b5, 30.f});
-        if (ui.button("btn_fit_motion", "Spacetime/1").clicked) {
-            view_mode_ = ViewMode::VideoCompare;
-            std::vector<std::string> args = {"fit-motion"};
-            if (sel != nullptr && !sel->arrays_path.empty()) {
-                args.push_back("--arrays");
-                args.push_back(sel->arrays_path);
-            }
-            startAction("fit-motion", args);
-        }
-        ui.place({box.x + 3.f * (b5 + 5.f), box.y, b5, 30.f});
-        if (ui.button("btn_fit_body", "Fit Shape").clicked) {
-            std::vector<std::string> args = {"fit-body", "--out-dir", resolveOutPath(config_.repo_root, "out")};
-            if (sel != nullptr && !sel->arrays_path.empty()) {
-                args.push_back("--arrays");
-                args.push_back(sel->arrays_path);
-            }
-            startAction("fit-body", args);
-        }
-        ui.place({box.x + 4.f * (b5 + 5.f), box.y, b5, 30.f});
-        if (ui.button("btn_bake_body", "Bake UV").clicked) {
-            std::vector<std::string> args = {"bake-body"};
-            if (sel != nullptr && !sel->arrays_path.empty()) {
-                args.push_back("--arrays");
-                args.push_back(sel->arrays_path);
-            }
-            startAction("bake-body", args);
-        }
-    } else if (selected_tab_ == 2) {
-        const float b3 = std::min(170.f, (box.w - 12.f) / 3.f);
-        ui.place({box.x, box.y, b3, 30.f});
-        if (ui.button("btn_fit_head", "Fit Head + 4K UV").clicked) {
-            std::vector<std::string> args = {
-                "fit-head",
-                "--out-dir", resolveOutPath(config_.repo_root, "data/derived/editor"),
-                "--bake-res", "1024",
-            };
-            if (sel != nullptr) {
-                if (!sel->meta_dir.empty()) {
-                    args.push_back("--meta-dir");
-                    args.push_back(sel->meta_dir);
-                }
-                if (!sel->video_path.empty()) {
-                    args.push_back("--video");
-                    args.push_back(sel->video_path);
-                }
-            }
-            startAction("fit-head", args);
-        }
-        ui.place({box.x + (b3 + 6.f), box.y, b3, 30.f});
-        if (ui.button("btn_apply_mimic", "Apply Mimic -> 3D").clicked) {
-            char j_s[16], sm_s[16], br_s[16], bl_s[16], gy_s[16], gp_s[16];
-            std::snprintf(j_s, sizeof(j_s), "%.3f", controls_.jaw_open);
-            std::snprintf(sm_s, sizeof(sm_s), "%.3f", controls_.smile);
-            std::snprintf(br_s, sizeof(br_s), "%.3f", controls_.brow_raise);
-            std::snprintf(bl_s, sizeof(bl_s), "%.3f", controls_.blink);
-            std::snprintf(gy_s, sizeof(gy_s), "%.3f", controls_.gaze_yaw);
-            std::snprintf(gp_s, sizeof(gp_s), "%.3f", controls_.gaze_pitch);
-            startAction("render-head", {
-                "render-head",
-                "--jaw-open", j_s,
-                "--smile", sm_s,
-                "--brow-raise", br_s,
-                "--blink", bl_s,
-                "--gaze-yaw", gy_s,
-                "--gaze-pitch", gp_s,
-            });
-        }
-        ui.place({box.x + 2.f * (b3 + 6.f), box.y, b3, 30.f});
-        const char* hv_lbl = head_view_mode_ == 0 ? "View: 3D Render" : (head_view_mode_ == 1 ? "View: 4K UV" : "View: 3D Points");
-        if (ui.button("btn_head_view", hv_lbl).clicked) {
-            head_view_mode_ = (head_view_mode_ + 1) % 3;
-        }
-    } else if (selected_tab_ == 3) {
-        const auto checked = catalog_.checkedArraysPaths();
-        const float b4 = std::min(138.f, (box.w - 18.f) / 4.f);
-        char tlbl[64];
-        if (!checked.empty()) {
-            std::snprintf(tlbl, sizeof(tlbl), "Train All (+%zu)", checked.size());
-        } else {
-            std::snprintf(tlbl, sizeof(tlbl), "Train FitNet (All)");
-        }
-        ui.place({box.x, box.y, b4, 30.f});
-        if (ui.button("btn_train_nn", tlbl).clicked) {
-            std::vector<std::string> args = {"train-nn", "--all", "--steps", "40"};
-            if (!checked.empty()) {
-                args.push_back("--arrays");
-                for (const auto& p : checked) args.push_back(p);
-            }
-            startAction("train-nn", args);
-        }
-        ui.place({box.x + (b4 + 6.f), box.y, b4, 30.f});
-        if (ui.button("btn_train_mg", "Train MotionGen").clicked) {
-            startAction("gen-motion", {
-                "gen-motion", "--train-all", "--train-steps", "120",
-                "--frames", "60", "--out", preview_json_path_,
-            });
-        }
-        ui.place({box.x + 2.f * (b4 + 6.f), box.y, b4, 30.f});
-        if (ui.button("btn_infer_nn", "Infer FitNet").clicked && sel != nullptr && !sel->arrays_path.empty()) {
-            startAction("infer-nn", {"infer-nn", "--arrays", sel->arrays_path, "--out", preview_json_path_});
-        }
-        ui.place({box.x + 3.f * (b4 + 6.f), box.y, b4, 30.f});
-        if (ui.button("btn_cmp_st", "Compare ST/1").clicked && sel != nullptr && !sel->arrays_path.empty()) {
-            startAction("export-preview", {
-                "export-preview",
-                "--arrays", sel->arrays_path,
-                "--avatar", currentAvatarId(),
-                "--out", preview_json_path_,
-            });
-        }
-    } else if (selected_tab_ == 4) {
-        const float b4 = std::min(132.f, (box.w - 18.f) / 4.f);
-        ui.place({box.x, box.y, b4, 30.f});
-        if (ui.button("btn_gen_motion", "Gen Neural").clicked) {
-            char ws[16], al[16], ar[16];
-            std::snprintf(ws, sizeof(ws), "%.2f", controls_.walk_speed);
-            std::snprintf(al, sizeof(al), "%.2f", controls_.arm_l_lift);
-            std::snprintf(ar, sizeof(ar), "%.2f", controls_.arm_r_lift);
-            startAction("gen-motion", {
-                "gen-motion",
-                "--walk-speed", ws,
-                "--arm-l", al,
-                "--arm-r", ar,
-                "--frames", "60",
-                "--out", preview_json_path_,
-            });
-        }
-        ui.place({box.x + (b4 + 6.f), box.y, b4, 30.f});
-        if (ui.button("btn_run_beh", "Studio Cue").clicked) {
-            std::vector<std::string> args = {
-                "run-behavior",
-                "--program", resolveOutPath(config_.repo_root, "examples/behaviors/studio_welcome.json"),
-                "--out", preview_json_path_,
-            };
-            if (sel != nullptr && !sel->arrays_path.empty()) {
-                args.push_back("--clip");
-                args.push_back(sel->arrays_path);
-            }
-            startAction("run-behavior", args);
-        }
-        ui.place({box.x + 2.f * (b4 + 6.f), box.y, b4, 30.f});
-        if (ui.button("btn_rt_demo", "RT Demo").clicked) {
-            startAction("runtime-demo", {"runtime-demo", "--frames", "60"});
-        }
-        ui.place({box.x + 3.f * (b4 + 6.f), box.y, b4, 30.f});
-        if (ui.button("btn_export_mp4", "Export MP4").clicked) {
-            std::vector<std::string> args = {"export-video", "--avatar", currentAvatarId()};
-            if (sel != nullptr && !sel->arrays_path.empty()) {
-                args.push_back("--arrays");
-                args.push_back(sel->arrays_path);
-            }
-            startAction("export-video", args);
+    const float fy = c1.y + 30.f;
+    const char* f_ids[4] = {"flt_all", "flt_body", "flt_head", "flt_gest"};
+    const char* f_vals[4] = {"all", "body_motion", "face_head", "gesture"};
+    const char* f_lbls[4] = {"All", "Body", "Head", "Gesture"};
+    for (int i = 0; i < 4; ++i) {
+        char lbl[24];
+        std::snprintf(lbl, sizeof(lbl), catalog_.category_filter == f_vals[i] ? "[%s]" : "%s", f_lbls[i]);
+        ui.place({c1.x + static_cast<float>(i) * 68.f, fy, 64.f, 22.f});
+        if (ui.button(f_ids[i], lbl).clicked) {
+            catalog_.category_filter = f_vals[i];
+            video_page_ = 0;
         }
     }
+    ui.place({c1.x + 276.f, fy, 66.f, 22.f});
+    if (ui.button("btn_chk_all", "Chk All").clicked) {
+        catalog_.checkAllFiltered(true);
+    }
+    ui.place({c1.x + 346.f, fy, 48.f, 22.f});
+    if (ui.button("btn_chk_clr", "Clr").clicked) {
+        catalog_.checkAllFiltered(false);
+    }
+
+    const auto filt = catalog_.filteredIndices();
+    constexpr int kPerPage = 7;
+    const int total_pages = std::max(1, (static_cast<int>(filt.size()) + kPerPage - 1) / kPerPage);
+    video_page_ = std::clamp(video_page_, 0, total_pages - 1);
+
+    ui.place({c1.x + 400.f, fy, 42.f, 22.f});
+    if (ui.button("btn_vpg_prev", "<Pg").clicked && video_page_ > 0) {
+        --video_page_;
+    }
+    char pglbl[32];
+    std::snprintf(pglbl, sizeof(pglbl), "%d/%d", video_page_ + 1, total_pages);
+    ui.place({c1.x + 446.f, fy + 2.f, 44.f, 18.f});
+    ui.text(pglbl);
+    ui.place({c1.x + 492.f, fy, 42.f, 22.f});
+    if (ui.button("btn_vpg_next", "Pg>").clicked && video_page_ + 1 < total_pages) {
+        ++video_page_;
+    }
+
+    // Card 2: Clip Browser
+    const float list_y = box.y + 110.f;
+    const float list_h = std::max(120.f, box.h - 110.f);
+    const Box c2 = drawGroupCard(
+        ui, "card_clip_browser",
+        "2. Vyber klip ke zpracování",
+        "Klik na řádek načte jeho 3D mesh + video z oddělené cache (nikdy staré video). [x] = zařadit do tréninku.",
+        {box.x, list_y, box.w, list_h});
+    if (catalog_.clips.empty()) {
+        ui.place({c2.x, c2.y + 8.f, c2.w, 22.f});
+        ui.textFont(Font::Label, "Zatím žádné klipy — klikni 'Scan Videos' nebo '+ Add Video'.", Ink::Hint);
+        return;
+    }
+    const int start_row = video_page_ * kPerPage;
+    const int end_row = std::min<int>(static_cast<int>(filt.size()), start_row + kPerPage);
+    float ry = c2.y;
+    for (int row = start_row; row < end_row && ry + 24.f <= c2.y + c2.h + 4.f; ++row) {
+        const int ci = filt[static_cast<size_t>(row)];
+        const auto& c = catalog_.clips[static_cast<size_t>(ci)];
+        char chk_id[32], cid[32], clbl[180];
+        std::snprintf(chk_id, sizeof(chk_id), "chk_%d", ci);
+        std::snprintf(cid, sizeof(cid), "clip_row_%d", ci);
+        std::snprintf(clbl, sizeof(clbl), "%s[%s] %s (%d fr, Q%.0f)",
+                      ci == catalog_.selected_index ? "> " : "  ",
+                      c.category.c_str(), c.name.c_str(), c.frames, c.quality_score);
+        ui.place({c2.x, ry, 36.f, 22.f});
+        if (ui.button(chk_id, c.checked ? "[x]" : "[ ]").clicked) {
+            catalog_.toggleChecked(ci);
+        }
+        ui.place({c2.x + 40.f, ry, std::max(120.f, c2.w - 40.f), 22.f});
+        if (ui.button(cid, clbl).clicked) {
+            selectClipEntry(ci, busy);
+        }
+        ry += 25.f;
+    }
+}
+
+void AvatarOneApp::drawStepContours(Ui& ui, Box box, bool busy) {
+    const ClipEntry* sel = catalog_.selected();
+    // Card 1: 2D Pose & Camera Extraction
+    const Box c1 = drawGroupCard(
+        ui, "card_cnt_extract",
+        "1. Extrakce 2D kloubů a kamery (RTMW)",
+        "Z originálního videa vytáhne 2D pozice kloubů a matici kamery. Stačí spustit 1x pro nové video.",
+        {box.x, box.y, box.w, 82.f});
+    const float b2 = (c1.w - 8.f) * 0.5f;
+    ui.place({c1.x, c1.y, b2, 26.f});
+    if (ui.button("btn_reextract", "Extract 2D + Cam z videa").clicked && !busy && sel != nullptr && !sel->video_path.empty()) {
+        startAction("import-video", {"import-video", "--video", sel->video_path, "--extract"});
+    }
+    ui.place({c1.x + b2 + 8.f, c1.y, b2, 26.f});
+    if (ui.button("btn_cnt_next", "Další krok: 3. Motion Fit ->").clicked) {
+        applyTabViewDefaults(2);
+    }
+
+    // Card 2: Silhouette, DIS Flow & 3D Mesh Build
+    const Box c2 = drawGroupCard(
+        ui, "card_cnt_build",
+        "2. Zaměření kontur siluety, DIS pixel-flow a 3D meshe",
+        "Vytvoří čistou siluetu postavy, mapu pohybu pixelů (DIS) a vygeneruje 3D mesh (Wireframe/Textured/Contour).",
+        {box.x, box.y + 88.f, box.w, 82.f});
+    ui.place({c2.x, c2.y, b2, 26.f});
+    if (ui.button("btn_build_cnt", "Build Contour + 3D Mesh").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
+        selectClipEntry(catalog_.selected_index, busy, /*force_rebuild=*/true);
+    }
+    ui.place({c2.x + b2 + 8.f, c2.y, b2, 26.f});
+    if (ui.button("btn_build_mirror", "Build Orig + Mirror Loop").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
+        loading_clip_label_ = sel->name + " (orig+mirror)";
+        clearActivePreview();
+        startAction("export-preview", {
+            "export-preview",
+            "--arrays", sel->arrays_path,
+            "--with-mirror",
+            "--avatar", currentAvatarId(),
+            "--out", preview_json_path_,
+        });
+    }
+
+    // Card 3: 1:1 Contour Inspection
+    const Box c3 = drawGroupCard(
+        ui, "card_cnt_inspect",
+        "3. Vizuální kontrola 1:1 proti videu",
+        "Přepne pravé okno na Contour (3D silueta nahoře + video s konturou dole) nebo srovná kameru 1:1.",
+        {box.x, box.y + 176.f, box.w, 82.f});
+    const float b3 = (c3.w - 12.f) / 3.f;
+    ui.place({c3.x, c3.y, b3, 26.f});
+    if (ui.button("btn_cnt_split", "Open Contour Split").clicked) {
+        view_mode_ = ViewMode::Contour;
+        style_dirty_ = true;
+        show_video_compare_ = true;
+    }
+    ui.place({c3.x + (b3 + 6.f), c3.y, b3, 26.f});
+    if (ui.button("btn_cnt_wire", "Open Wireframe").clicked) {
+        view_mode_ = ViewMode::Wireframe;
+        style_dirty_ = true;
+    }
+    ui.place({c3.x + 2.f * (b3 + 6.f), c3.y, b3, 26.f});
+    if (ui.button("btn_cnt_cam11", "Reset Cam 1:1").clicked) {
+        controls_.treadmill_mode = false;
+        controls_.cam_yaw_deg = 0.0f;
+        controls_.cam_pitch_deg = 0.0f;
+    }
+
+    // Card 4: Diagnostics Summary
+    const Box c4 = drawGroupCard(
+        ui, "card_cnt_summary",
+        "4. Diagnostika kontury a klidu (DIS pixel-flow)",
+        nullptr,
+        {box.x, box.y + 264.f, box.w, 72.f});
+    char l1[200], l2[200];
+    std::snprintf(l1, sizeof(l1), "Fit ID: %s  |  Snímky: %d (%.1f fps)  |  Video overlay: %s  |  3D Mesh: %s",
+                  preview_clip_.fit_id.empty() ? "žádný" : preview_clip_.fit_id.c_str(),
+                  preview_clip_.frameCount(), preview_clip_.fps,
+                  overlay_image_id_.valid() ? "ANO" : "NE",
+                  mesh_clip_.empty() ? "CHYBÍ" : "OK");
+    if (preview_clip_.diag3d.valid) {
+        std::snprintf(l2, sizeof(l2), "Překryv siluety IoU: %.1f%%  |  2D chyba kloubů: %.1f px  |  Falešný pohyb (DIS): %.1f%%",
+                      preview_clip_.mean_iou_pct, preview_clip_.mean_kp_err_px, preview_clip_.diag3d.falesny_pohyb_pct);
+    } else {
+        std::snprintf(l2, sizeof(l2), "Klikni 'Build Contour + 3D Mesh' výše pro výpočet IoU siluety a DIS toku.");
+    }
+    ui.place({c4.x, c4.y, c4.w, 18.f});
+    ui.textFont(Font::Label, l1, Ink::Text);
+    ui.place({c4.x, c4.y + 20.f, c4.w, 18.f});
+    ui.textFont(Font::Label, l2, Ink::Hint);
+}
+
+void AvatarOneApp::drawStepMotionFit(Ui& ui, Box box, bool busy) {
+    const ClipEntry* sel = catalog_.selected();
+    // Card 1: Spacetime/1 Precise Motion Solver
+    const Box c1 = drawGroupCard(
+        ui, "card_mot_st1",
+        "1. Přesný 3D fit pohybu — Spacetime/1 (doporučeno)",
+        "Optimalizuje 3D kostru proti videu, podlaze a 17 fyzikálním pravidlům (trvá ~20–40s, nejvyšší přesnost).",
+        {box.x, box.y, box.w, 82.f});
+    const float b2 = (c1.w - 8.f) * 0.5f;
+    ui.place({c1.x, c1.y, b2, 26.f});
+    if (ui.button("btn_fit_motion", "Run Spacetime/1 (Full)").clicked && !busy) {
+        std::vector<std::string> args = {"fit-motion"};
+        if (sel != nullptr && !sel->arrays_path.empty()) {
+            args.push_back("--arrays");
+            args.push_back(sel->arrays_path);
+            args.push_back("--in-place");
+        }
+        startAction("fit-motion", args);
+    }
+    ui.place({c1.x + b2 + 8.f, c1.y, b2, 26.f});
+    if (ui.button("btn_fit_motion_props", "Spacetime/1 + Proportions").clicked && !busy) {
+        std::vector<std::string> args = {"fit-motion", "--fit-proportions"};
+        if (sel != nullptr && !sel->arrays_path.empty()) {
+            args.push_back("--arrays");
+            args.push_back(sel->arrays_path);
+            args.push_back("--in-place");
+        }
+        startAction("fit-motion", args);
+    }
+
+    // Card 2: Fast FitNet Neural Inference
+    const Box c2 = drawGroupCard(
+        ui, "card_mot_fn",
+        "2. Rychlý 3D fit neuronovou sítí — FitNet",
+        "Okamžitý odhad pózy z natrénované sítě FitNet. '0 IK' = čistý výstup sítě, '+35 IK' = dotažení na klouby.",
+        {box.x, box.y + 88.f, box.w, 82.f});
+    ui.place({c2.x, c2.y, b2, 26.f});
+    if (ui.button("btn_wf_fn_fast", "FitNet Fast (0 IK)").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
+        startAction("infer-nn", {"infer-nn", "--arrays", sel->arrays_path, "--refine", "0", "--out", preview_json_path_});
+    }
+    ui.place({c2.x + b2 + 8.f, c2.y, b2, 26.f});
+    if (ui.button("btn_wf_fn_ik", "FitNet + 35 IK Refine").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
+        startAction("infer-nn", {"infer-nn", "--arrays", sel->arrays_path, "--refine", "35", "--out", preview_json_path_});
+    }
+
+    // Card 3: Body Shape & Proportions
+    const Box c3 = drawGroupCard(
+        ui, "card_mot_body",
+        "3. Tvar a proporce postavy (délky kostí & šířka)",
+        "Přizpůsobí rozměry 3D těla konkrétní osobě ve videu. Výsledek zkontroluj v režimu Just Meshes / Wireframe.",
+        {box.x, box.y + 176.f, box.w, 82.f});
+    const float b3 = (c3.w - 12.f) / 3.f;
+    ui.place({c3.x, c3.y, b3, 26.f});
+    if (ui.button("btn_fit_body", "Fit Body Shape").clicked && !busy) {
+        std::vector<std::string> args = {"fit-body", "--out-dir", resolveOutPath(config_.repo_root, "data/derived/editor/body")};
+        if (sel != nullptr && !sel->arrays_path.empty()) {
+            args.push_back("--arrays");
+            args.push_back(sel->arrays_path);
+        }
+        startAction("fit-body", args);
+    }
+    ui.place({c3.x + (b3 + 6.f), c3.y, b3, 26.f});
+    if (ui.button("btn_mot_wire", "Show Wireframe").clicked) {
+        view_mode_ = ViewMode::Wireframe;
+        style_dirty_ = true;
+    }
+    ui.place({c3.x + 2.f * (b3 + 6.f), c3.y, b3, 26.f});
+    if (ui.button("btn_mot_mesh", "Show Just Meshes").clicked) {
+        view_mode_ = ViewMode::JustMeshes;
+        style_dirty_ = true;
+    }
+
+    // Card 4: 3D Posture Diagnostics Summary
+    const Box c4 = drawGroupCard(
+        ui, "card_mot_diag",
+        "4. 3D diagnostika postoje (rovnováha, podlaha, paže, twist)",
+        nullptr,
+        {box.x, box.y + 264.f, box.w, 72.f});
+    char d1[220], d2[220];
+    if (preview_clip_.diag3d.valid) {
+        const auto& d = preview_clip_.diag3d;
+        std::snprintf(d1, sizeof(d1), "Nohy dZ: %.0f / %.0f cm  |  Podlaha Y: %.1f cm  |  Ruce dZ: %.0f / %.0f cm",
+                      d.foot_dz_l_cm, d.foot_dz_r_cm, d.foot_y_cm, d.hand_dz_l_cm, d.hand_dz_r_cm);
+        std::snprintf(d2, sizeof(d2), "Kyčle: %.0f°  |  Lokty: %.0f°  |  Ramena protr.: %.0f°  |  Zkroucení trupu: %.0f° (max %.0f°)",
+                      d.hip_fl_deg, d.elb_fl_deg, d.protr_deg, d.twist_med_deg, d.twist_max_deg);
+    } else {
+        std::snprintf(d1, sizeof(d1), "Zatím bez 3D diagnostiky — spusť Spacetime/1 nebo FitNet výše.");
+        d2[0] = '\0';
+    }
+    ui.place({c4.x, c4.y, c4.w, 18.f});
+    ui.textFont(Font::Label, d1, Ink::Text);
+    if (d2[0] != '\0') {
+        ui.place({c4.x, c4.y + 20.f, c4.w, 18.f});
+        ui.textFont(Font::Label, d2, Ink::Hint);
+    }
+}
+
+void AvatarOneApp::drawStepHeadUV(Ui& ui, Box box, bool busy) {
+    const ClipEntry* sel = catalog_.selected();
+    // Card 1: 3D Head & 4K Face UV
+    const Box c1 = drawGroupCard(
+        ui, "card_head_fit",
+        "1. Zaměření 3D hlavy a 4K textury obličeje",
+        "Multi-view fit detailní 3D hlavy z více snímků videa + zapečení 4K UV atlasu obličeje.",
+        {box.x, box.y, box.w, 82.f});
+    const float b2 = (c1.w - 8.f) * 0.5f;
+    ui.place({c1.x, c1.y, b2, 26.f});
+    if (ui.button("btn_fit_head", "Fit Head + 4K UV").clicked && !busy) {
+        std::vector<std::string> args = {
+            "fit-head",
+            "--out-dir", resolveOutPath(config_.repo_root, "data/derived/editor"),
+            "--bake-res", "1024",
+        };
+        if (sel != nullptr) {
+            if (!sel->meta_dir.empty()) {
+                args.push_back("--meta-dir");
+                args.push_back(sel->meta_dir);
+            }
+            if (!sel->video_path.empty()) {
+                args.push_back("--video");
+                args.push_back(sel->video_path);
+            }
+        }
+        startAction("fit-head", args);
+    }
+    ui.place({c1.x + b2 + 8.f, c1.y, b2, 26.f});
+    if (ui.button("btn_apply_mimic", "Render Mimic -> 3D").clicked && !busy) {
+        char j_s[16], sm_s[16], br_s[16], bl_s[16], gy_s[16], gp_s[16];
+        std::snprintf(j_s, sizeof(j_s), "%.3f", controls_.jaw_open);
+        std::snprintf(sm_s, sizeof(sm_s), "%.3f", controls_.smile);
+        std::snprintf(br_s, sizeof(br_s), "%.3f", controls_.brow_raise);
+        std::snprintf(bl_s, sizeof(bl_s), "%.3f", controls_.blink);
+        std::snprintf(gy_s, sizeof(gy_s), "%.3f", controls_.gaze_yaw);
+        std::snprintf(gp_s, sizeof(gp_s), "%.3f", controls_.gaze_pitch);
+        startAction("render-head", {
+            "render-head",
+            "--jaw-open", j_s,
+            "--smile", sm_s,
+            "--brow-raise", br_s,
+            "--blink", bl_s,
+            "--gaze-yaw", gy_s,
+            "--gaze-pitch", gp_s,
+        });
+    }
+
+    // Card 2: Full-Body UV Texture Baking
+    const Box c2 = drawGroupCard(
+        ui, "card_body_uv",
+        "2. Zapečení UV textury celého těla z videa",
+        "Přenese reálný vzhled a oblečení z videa na 3D mesh (1K rychlé / 2K detailní). Přepínač mění identitu.",
+        {box.x, box.y + 88.f, box.w, 82.f});
+    const float b3 = (c2.w - 12.f) / 3.f;
+    ui.place({c2.x, c2.y, b3, 26.f});
+    if (ui.button("btn_bake_body", "Bake Body UV (1K)").clicked && !busy) {
+        std::vector<std::string> args = {"bake-body", "--resolution", "1024"};
+        if (sel != nullptr && !sel->arrays_path.empty()) {
+            args.push_back("--arrays");
+            args.push_back(sel->arrays_path);
+        }
+        startAction("bake-body", args);
+    }
+    ui.place({c2.x + (b3 + 6.f), c2.y, b3, 26.f});
+    if (ui.button("btn_bake_body_2k", "Bake Body UV (2K)").clicked && !busy) {
+        std::vector<std::string> args = {"bake-body", "--resolution", "2048"};
+        if (sel != nullptr && !sel->arrays_path.empty()) {
+            args.push_back("--arrays");
+            args.push_back(sel->arrays_path);
+        }
+        startAction("bake-body", args);
+    }
+    char av_btn[40];
+    std::snprintf(av_btn, sizeof(av_btn), "Avatar: %s", currentAvatarId());
+    ui.place({c2.x + 2.f * (b3 + 6.f), c2.y, b3, 26.f});
+    if (ui.button("btn_head_avatar", av_btn).clicked) {
+        cycleAvatar(busy);
+    }
+
+    // Card 3: Head Inspector Mode & Metrics
+    const Box c3 = drawGroupCard(
+        ui, "card_head_insp",
+        "3. Inspekce hlavy v pravém okně a metriky kvality",
+        "Vyber, zda vpravo vidíš celého 3D avatara, detailní render hlavy, 4K UV atlas nebo 3D body.",
+        {box.x, box.y + 176.f, box.w, 108.f});
+    const float b4 = (c3.w - 18.f) / 4.f;
+    const char* hv_ids[4] = {"hv_3d", "hv_ren", "hv_uv", "hv_pts"};
+    const char* hv_lbls[4] = {"3D Viewport", "Head Render", "4K UV Atlas", "3D Points"};
+    for (int i = 0; i < 4; ++i) {
+        char lbl[32];
+        std::snprintf(lbl, sizeof(lbl), head_view_mode_ == i ? "[%s]" : "%s", hv_lbls[i]);
+        ui.place({c3.x + static_cast<float>(i) * (b4 + 6.f), c3.y, b4, 24.f});
+        if (ui.button(hv_ids[i], lbl).clicked) {
+            head_view_mode_ = i;
+        }
+    }
+    char hbuf[220];
+    if (head_summary_.loaded) {
+        std::snprintf(hbuf, sizeof(hbuf), "Hlava [%s]: holdout_lm=%.2f px | sdf=%.2f px | flips=%d | 4K pokrytí=%.1f%% (%d pohledů)",
+                      head_summary_.subject.c_str(), head_summary_.holdout_lm_px, head_summary_.sdf_px,
+                      head_summary_.flips, head_summary_.bake_coverage * 100.0, head_summary_.n_views);
+    } else {
+        std::snprintf(hbuf, sizeof(hbuf), "Zatím není fit hlavy — klikni 'Fit Head + 4K UV' výše.");
+    }
+    ui.place({c3.x, c3.y + 32.f, c3.w, 20.f});
+    ui.textFont(Font::Label, hbuf, head_summary_.loaded ? Ink::Text : Ink::Hint);
+}
+
+void AvatarOneApp::drawStepTrainRL(Ui& ui, Box box, bool busy) {
+    const ClipEntry* sel = catalog_.selected();
+    const auto checked = catalog_.checkedArraysPaths();
+    const float b2 = (box.w - 28.f) * 0.5f;
+
+    // Card 1: FitNet Cumulative Training
+    const Box c1 = drawGroupCard(
+        ui, "card_tr_nn",
+        "1. Kumulativní učení sítě FitNet (17 fyzikálních pravidel)",
+        "Doučuje FitNet na všech klipech (+ [x] ze seznamu) se zrcadlením, couváním, DIS tokem a gravitační rovnováhou.",
+        {box.x, box.y, box.w, 82.f});
+    char tlbl[64];
+    if (!checked.empty()) {
+        std::snprintf(tlbl, sizeof(tlbl), "Train FitNet (+%zu označených)", checked.size());
+    } else {
+        std::snprintf(tlbl, sizeof(tlbl), "Train FitNet (All, 200 kroků)");
+    }
+    ui.place({c1.x, c1.y, b2, 26.f});
+    if (ui.button("btn_train_nn", tlbl).clicked && !busy) {
+        std::vector<std::string> args = {"train-nn", "--all", "--steps", "200"};
+        if (!checked.empty()) {
+            args.push_back("--arrays");
+            for (const auto& p : checked) args.push_back(p);
+        }
+        startAction("train-nn", args);
+    }
+    ui.place({c1.x + b2 + 8.f, c1.y, b2, 26.f});
+    if (ui.button("btn_infer_nn", "Otestovat FitNet na klipu -> 3D").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
+        startAction("infer-nn", {"infer-nn", "--arrays", sel->arrays_path, "--out", preview_json_path_});
+    }
+
+    // Card 2: MotionGen Generator Training
+    const Box c2 = drawGroupCard(
+        ui, "card_tr_mg",
+        "2. Generátor syntetické chůze — MotionGen",
+        "Natrénuje generátor pro plynulou chůzi ovládanou slidery rychlosti a rukou v kroku 6. 3D Studio.",
+        {box.x, box.y + 88.f, box.w, 82.f});
+    ui.place({c2.x, c2.y, b2, 26.f});
+    if (ui.button("btn_train_mg", "Train MotionGen (300 kroků)").clicked && !busy) {
+        startAction("gen-motion", {
+            "gen-motion", "--train-all", "--train-steps", "300",
+            "--frames", "60", "--out", preview_json_path_,
+        });
+    }
+    ui.place({c2.x + b2 + 8.f, c2.y, b2, 26.f});
+    if (ui.button("btn_cmp_st", "Načíst uložený ST/1 fit").clicked && !busy) {
+        preview_json_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/preview_frames.json");
+        preview_mesh_bin_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/preview_mesh.bin");
+        preview_mesh_json_path_ = resolveOutPath(config_.repo_root, "data/derived/editor/preview_mesh.json");
+        reloadOutputsFromDisk();
+        reloadMesh3DFromDisk();
+    }
+
+    // Card 3: Physics Muscle RL
+    const Box c3 = drawGroupCard(
+        ui, "card_tr_rl",
+        "3. Fyzikální RL chůze s 20 pseudo-svaly + prodloužená CoM spline",
+        "Učí síly 20 svalů tak, aby avatar pokračoval po CoM dráze bez pádu a skluzu (ukládá zvlášť do preview_muscle_rl).",
+        {box.x, box.y + 176.f, box.w, 82.f});
+    const std::string rl_out = resolveOutPath(config_.repo_root, "data/derived/editor/preview_muscle_rl.json");
+    ui.place({c3.x, c3.y, b2, 26.f});
+    if (ui.button("btn_rl_80", "Train Muscle RL (40 epizod)").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
+        preview_json_path_ = rl_out;
+        const auto rl_dir = std::filesystem::path(rl_out).parent_path();
+        preview_mesh_bin_path_ = (rl_dir / "preview_mesh.bin").string();
+        preview_mesh_json_path_ = (rl_dir / "preview_mesh.json").string();
+        startAction("train-muscle-rl", {
+            "train-muscle-rl",
+            "--arrays", sel->arrays_path,
+            "--episodes", "40",
+            "--steps", "90",
+            "--out", rl_out,
+        });
+    }
+    ui.place({c3.x + b2 + 8.f, c3.y, b2, 26.f});
+    if (ui.button("btn_rl_160", "Train Muscle RL (120 epizod)").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
+        preview_json_path_ = rl_out;
+        const auto rl_dir = std::filesystem::path(rl_out).parent_path();
+        preview_mesh_bin_path_ = (rl_dir / "preview_mesh.bin").string();
+        preview_mesh_json_path_ = (rl_dir / "preview_mesh.json").string();
+        startAction("train-muscle-rl", {
+            "train-muscle-rl",
+            "--arrays", sel->arrays_path,
+            "--episodes", "120",
+            "--steps", "120",
+            "--out", rl_out,
+        });
+    }
+}
+
+void AvatarOneApp::drawStepStudio(Ui& ui, Box box, bool busy) {
+    const ClipEntry* sel = catalog_.selected();
+    // Card 1: Neural Synthesis & Export
+    const Box c1 = drawGroupCard(
+        ui, "card_stu_export",
+        "1. Syntéza pohybu a export hotového avatara (MP4 / GLB)",
+        "Vygeneruj novou sekvenci nebo vyexportuj hotový 3D avatar (GLB s napojenou hlavou / MP4 video).",
+        {box.x, box.y, box.w, 82.f});
+    const float b5 = (c1.w - 20.f) / 5.f;
+    ui.place({c1.x, c1.y, b5, 24.f});
+    if (ui.button("btn_gen_motion", "Gen Neural").clicked && !busy) {
+        char ws[16], al[16], ar[16];
+        std::snprintf(ws, sizeof(ws), "%.2f", controls_.walk_speed);
+        std::snprintf(al, sizeof(al), "%.2f", controls_.arm_l_lift);
+        std::snprintf(ar, sizeof(ar), "%.2f", controls_.arm_r_lift);
+        startAction("gen-motion", {
+            "gen-motion",
+            "--walk-speed", ws,
+            "--arm-l", al,
+            "--arm-r", ar,
+            "--frames", "60",
+            "--out", preview_json_path_,
+        });
+    }
+    ui.place({c1.x + (b5 + 5.f), c1.y, b5, 24.f});
+    if (ui.button("btn_run_beh", "Studio Cue").clicked && !busy) {
+        std::vector<std::string> args = {
+            "run-behavior",
+            "--program", resolveOutPath(config_.repo_root, "examples/behaviors/studio_welcome.json"),
+            "--out", preview_json_path_,
+        };
+        if (sel != nullptr && !sel->arrays_path.empty()) {
+            args.push_back("--clip");
+            args.push_back(sel->arrays_path);
+        }
+        startAction("run-behavior", args);
+    }
+    ui.place({c1.x + 2.f * (b5 + 5.f), c1.y, b5, 24.f});
+    if (ui.button("btn_rt_demo", "RT Demo").clicked && !busy) {
+        startAction("runtime-demo", {"runtime-demo", "--frames", "60"});
+    }
+    ui.place({c1.x + 3.f * (b5 + 5.f), c1.y, b5, 24.f});
+    if (ui.button("btn_export_mp4", "Export MP4").clicked && !busy) {
+        std::vector<std::string> args = {"export-video", "--avatar", currentAvatarId()};
+        if (sel != nullptr && !sel->arrays_path.empty()) {
+            args.push_back("--arrays");
+            args.push_back(sel->arrays_path);
+        }
+        startAction("export-video", args);
+    }
+    ui.place({c1.x + 4.f * (b5 + 5.f), c1.y, b5, 24.f});
+    if (ui.button("btn_export_glb", "Export GLB").clicked && !busy) {
+        startAction("export-glb", {
+            "export-glb",
+            "--avatar", currentAvatarId(),
+            "--graft-head",
+        });
+    }
+
+    // Card 2: Interactive Pose, Mimic & Gesture Controller
+    const Box c2 = drawGroupCard(
+        ui, "card_stu_pose",
+        "2. Živé ovládání pozice, mimiky a gest",
+        nullptr,
+        {box.x, box.y + 88.f, box.w, std::max(250.f, box.h - 88.f)});
+    drawGestureController(ui, c2, busy);
 }
 
 void AvatarOneApp::applyCameraPreset(int preset) {
@@ -1295,52 +2046,72 @@ void AvatarOneApp::drawPlaybackBar(Ui& ui, Box box) {
                      SliderSpec{-45.f, 45.f, -6.f, "%.0f"}, {box.x + half_w + 10.f, y, half_w, 38.f});
     y += 42.f;
 
-    // Row 1: 7-button equal-width matrix (Play/Pause, Loop, Cam preset, Ragdoll, Outline, Texture, Video)
-    const float bw = (box.w - 24.f) / 7.f;
-    ui.place({box.x, y, bw, 24.f});
+    // Row 1: 4 consistent Scene Mode buttons (clean selection dot ●, zero border artifacts)
+    const float mw = (box.w - 12.f) / 4.f;
+    const int active_vm = (view_mode_ == ViewMode::Wireframe) ? 0
+                        : (view_mode_ == ViewMode::Textured)  ? 1
+                        : (view_mode_ == ViewMode::Contour)   ? 2 : 3;
+
+    ui.place({box.x, y, mw, 26.f});
+    if (ui.button("btn_vm_wire", active_vm == 0 ? "● Wireframe" : "Wireframe").clicked) {
+        view_mode_ = ViewMode::Wireframe;
+        style_dirty_ = true;
+        show_video_compare_ = false;
+    }
+    ui.place({box.x + (mw + 4.f), y, mw, 26.f});
+    if (ui.button("btn_vm_tex", active_vm == 1 ? "● Textured Avatar" : "Textured Avatar").clicked) {
+        view_mode_ = ViewMode::Textured;
+        style_dirty_ = true;
+        show_video_compare_ = false;
+    }
+    ui.place({box.x + 2.f * (mw + 4.f), y, mw, 26.f});
+    if (ui.button("btn_vm_cnt", active_vm == 2 ? "● Contour" : "Contour").clicked) {
+        view_mode_ = ViewMode::Contour;
+        style_dirty_ = true;
+        show_video_compare_ = true;
+    }
+    ui.place({box.x + 3.f * (mw + 4.f), y, mw, 26.f});
+    if (ui.button("btn_vm_mesh", active_vm == 3 ? "● Just Meshes" : "Just Meshes").clicked) {
+        view_mode_ = ViewMode::JustMeshes;
+        style_dirty_ = true;
+        show_video_compare_ = false;
+    }
+    y += 30.f;
+
+    // Row 2: 4-button Playback & Camera preset row
+    ui.place({box.x, y, mw, 22.f});
     if (ui.button("btn_play_pause", playback_.playing ? "Pause" : "Play").clicked) {
         playback_.playing = !playback_.playing;
     }
-    ui.place({box.x + (bw + 4.f), y, bw, 24.f});
-    if (ui.button("btn_loop", playback_.loop ? "Loop" : "Once").clicked) {
+    ui.place({box.x + (mw + 4.f), y, mw, 22.f});
+    if (ui.button("btn_loop", playback_.loop ? "Loop: ON" : "Loop: OFF").clicked) {
         playback_.loop = !playback_.loop;
     }
-    static constexpr const char* kCamLabels[3] = {"Full", "Upper", "Face"};
-    ui.place({box.x + 2.f * (bw + 4.f), y, bw, 24.f});
+    static constexpr const char* kCamLabels[3] = {"Cam: Full", "Cam: Upper", "Cam: Face"};
+    ui.place({box.x + 2.f * (mw + 4.f), y, mw, 22.f});
     if (ui.button("btn_cam_preset", kCamLabels[camera_preset_]).clicked) {
         applyCameraPreset(camera_preset_ + 1);
     }
-    ui.place({box.x + 3.f * (bw + 4.f), y, bw, 24.f});
-    if (ui.button("btn_vm_rag", "Ragdoll").clicked) {
-        view_mode_ = ViewMode::Ragdoll;
-        show_capsules_ = true;
-        show_video_compare_ = false;
+    ui.place({box.x + 3.f * (mw + 4.f), y, mw, 22.f});
+    if (ui.button("btn_pb_tread", controls_.treadmill_mode ? "Tread: ON" : "Tread: OFF").clicked) {
+        controls_.treadmill_mode = !controls_.treadmill_mode;
     }
-    ui.place({box.x + 4.f * (bw + 4.f), y, bw, 24.f});
-    if (ui.button("btn_vm_out", "Outline").clicked) {
-        view_mode_ = ViewMode::Outline;
-        show_video_compare_ = true;
-        controls_.treadmill_mode = false;
-        controls_.cam_yaw_deg = 0.0f;
-        controls_.cam_pitch_deg = 0.0f;
-    }
-    ui.place({box.x + 5.f * (bw + 4.f), y, bw, 24.f});
-    if (ui.button("btn_vm_tex", "Texture").clicked) {
-        view_mode_ = ViewMode::Textured;
-        show_video_compare_ = false;
-    }
-    ui.place({box.x + 6.f * (bw + 4.f), y, bw, 24.f});
-    if (ui.button("btn_vm_vid", "Video").clicked) {
-        view_mode_ = ViewMode::VideoCompare;
-        show_capsules_ = true;
-        show_video_compare_ = true;
-        controls_.treadmill_mode = false;
-        controls_.cam_yaw_deg = 0.0f;
-        controls_.cam_pitch_deg = 0.0f;
-    }
-    y += 28.f;
+    y += 24.f;
 
-    // Row 2: Timeline scrub slider with label above bar
+    // Row 2b: Clear active view + 3D Mesh status indicator
+    static constexpr const char* kVmNames[4] = {"Wireframe", "Textured Avatar", "Contour", "Just Meshes"};
+    char vm_status[160];
+    ui.place({box.x, y, box.w, 16.f});
+    if (body_mesh_layer_ != 0 && !mesh_clip_.empty()) {
+        std::snprintf(vm_status, sizeof(vm_status), "Aktivní pohled: %s  |  3D Mesh OK", kVmNames[active_vm]);
+        ui.textFont(Font::Label, vm_status, Ink::Aqua);
+    } else {
+        std::snprintf(vm_status, sizeof(vm_status), "Aktivní pohled: %s  |  Chybí 3D mesh (panák) — klikni 'Rebuild Fit'", kVmNames[active_vm]);
+        ui.textFont(Font::Label, vm_status, Ink::Apricot);
+    }
+    y += 18.f;
+
+    // Row 3: Timeline scrub slider with label above bar
     if (!preview_clip_.empty() && preview_clip_.frameCount() > 1) {
         char tlbl[64];
         std::snprintf(tlbl, sizeof(tlbl), "Timeline (frame %d / %d, %.1f fps)",
@@ -1354,20 +2125,93 @@ void AvatarOneApp::drawPlaybackBar(Ui& ui, Box box) {
     }
 }
 
-void AvatarOneApp::drawFitDiffAndTrainingCard(Ui& ui, Box box, const WorkflowState& snap, bool busy) {
+void AvatarOneApp::drawLiveProgressMonitor(Ui& ui, Box box, const WorkflowState& snap, bool busy) {
     using ithaca::view::Canvas;
     using ithaca::view::Ink;
+    using ithaca::view::Paint;
     using ithaca::view::Vec;
 
-    Canvas& c = ui.canvas("fit_diff_train_card", box);
+    Canvas& c = ui.canvas("live_progress_monitor", box);
     c.rect(box, Ink::Panel, 6.f);
-    c.frame(box, Ink::LineSoft, 6.f, 1.f);
+    c.frame(box, busy ? Ink::Apricot : Ink::LineSoft, 6.f, busy ? 1.5f : 1.f);
 
     const float pad = 10.f;
     float y = box.y + pad;
     const float w = box.w - 2.f * pad;
+    const int last_rc = runner_.lastExitCode();
+    const double prog = effectiveJobProgress(snap);
+    const float t = static_cast<float>(last_time_);
 
-    // 1) Fit Difference (current frame vs clip average + Before -> After delta)
+    // 1) Prominent Computing / Status Banner (52 px)
+    const Box banner{box.x + pad, y, w, 52.f};
+    if (busy) {
+        const double elapsed = std::max(0.0, last_time_ - job_start_time_);
+        c.glow(banner, Paint(Ink::Apricot, 0.35f), 10.f, 0.55f);
+        c.rect(banner, Paint(Ink::Apricot, 0.14f), 6.f);
+        c.frame(banner, Ink::Apricot, 6.f, 1.6f);
+
+        // 60fps animated circular spinner on the left
+        const float a0 = t * 4.8f;
+        c.arc({banner.x + 20.f, banner.y + 22.f}, 9.5f, a0, a0 + 4.3f, Ink::Apricot, 2.6f);
+
+        char top_txt[200];
+        if (prog > 0.01) {
+            std::snprintf(top_txt, sizeof(top_txt), "COMPUTING: %s  |  %3.0f%%  |  %.1fs",
+                          active_action_label_.c_str(), prog * 100.0, elapsed);
+        } else {
+            std::snprintf(top_txt, sizeof(top_txt), "COMPUTING: %s  |  working...  |  %.1fs",
+                          active_action_label_.c_str(), elapsed);
+        }
+        const std::string detail = activeStageDetail(snap);
+        c.textFit({banner.x + 38.f, banner.y + 6.f}, top_txt, w - 150.f, Ink::Text, Font::Label, Align::Left);
+        c.textFit({banner.x + 38.f, banner.y + 23.f}, detail.c_str(), w - 150.f, Ink::Apricot, Font::Label, Align::Left);
+
+        ui.place({banner.x + banner.w - 104.f, banner.y + 8.f, 96.f, 26.f});
+        if (ui.button("btn_cancel", "Cancel Job").clicked) {
+            runner_.cancel();
+        }
+
+        // Bottom animated progress bar (determinate or indeterminate runner)
+        const Box pb{banner.x + 8.f, banner.y + banner.h - 10.f, banner.w - 16.f, 6.f};
+        c.rect(pb, Ink::Trough, 3.f);
+        if (prog > 0.01) {
+            c.rect({pb.x, pb.y, pb.w * static_cast<float>(prog), pb.h}, Ink::Apricot, 3.f);
+        } else {
+            const float run_w = pb.w * 0.28f;
+            const float phase = std::fmod(t * 0.65f, 1.0f);
+            const float rx = pb.x + (pb.w - run_w) * (0.5f - 0.5f * std::cos(phase * 6.2831853f));
+            c.rect({rx, pb.y, run_w, pb.h}, Ink::Apricot, 3.f);
+        }
+    } else if (last_rc != 0) {
+        c.rect(banner, Paint(Ink::Rose, 0.14f), 6.f);
+        c.frame(banner, Ink::Rose, 6.f, 1.4f);
+        char etxt[200];
+        std::snprintf(etxt, sizeof(etxt), "FAILED: %s (exit code %d) — see log tail on the right",
+                      last_failed_tag_.empty() ? "workflow" : last_failed_tag_.c_str(), last_rc);
+        c.textFit({banner.x + 12.f, banner.y + 16.f}, etxt, w - 24.f, Ink::Rose, Font::Label, Align::Left);
+    } else if ((last_time_ - job_done_time_) < 5.0 && !last_done_label_.empty()) {
+        c.rect(banner, Paint(Ink::Sage, 0.14f), 6.f);
+        c.frame(banner, Ink::Sage, 6.f, 1.4f);
+        char dtxt[200];
+        std::snprintf(dtxt, sizeof(dtxt), "DONE: %s completed in %.1fs",
+                      last_done_label_.c_str(), last_job_duration_);
+        c.textFit({banner.x + 12.f, banner.y + 16.f}, dtxt, w - 24.f, Ink::Sage, Font::Label, Align::Left);
+    } else {
+        c.rect(banner, Ink::Trough, 6.f);
+        c.frame(banner, Ink::LineSoft, 6.f, 1.f);
+        const auto& tr = snap.training();
+        char itxt[200];
+        if (tr.total_steps > 0) {
+            std::snprintf(itxt, sizeof(itxt), "READY (IDLE)  |  FitNet cumul %d steps (%d runs, %d clips)  |  Select any action above",
+                          tr.total_steps, tr.runs, tr.n_clips);
+        } else {
+            std::snprintf(itxt, sizeof(itxt), "READY (IDLE)  |  Select a step and click any action to run live in editor");
+        }
+        c.textFit({banner.x + 12.f, banner.y + 16.f}, itxt, w - 24.f, Ink::Hint, Font::Label, Align::Left);
+    }
+    y += 58.f;
+
+    // 2) Fit Quality Bars (IoU % + KP error px + Before -> After delta)
     float cur_iou = preview_clip_.mean_iou_pct;
     float cur_kp = preview_clip_.mean_kp_err_px;
     if (!preview_clip_.empty()) {
@@ -1376,30 +2220,27 @@ void AvatarOneApp::drawFitDiffAndTrainingCard(Ui& ui, Box box, const WorkflowSta
         if (fr.iou_pct > 0.0f) cur_iou = fr.iou_pct;
         if (fr.kp_err_px > 0.0f) cur_kp = fr.kp_err_px;
     }
-
-    char fit_hdr[160];
+    char fit_hdr[180];
     if (has_prev_fit_metrics_) {
         const float d_iou = preview_clip_.mean_iou_pct - prev_iou_pct_;
         const float d_kp = preview_clip_.mean_kp_err_px - prev_kp_err_px_;
         std::snprintf(fit_hdr, sizeof(fit_hdr),
-                      "Fit Diff [%s]  IoU %.1f%% (%+.1f%%) | kp %.1fpx (%+.1f) | coll %.1fmm | foot %.1fmm",
+                      "Fit [%s]  IoU %.1f%% (%+.1f%%) | kp %.1fpx (%+.1f) | coll %.1fmm | foot %.1fmm",
                       preview_clip_.solver.empty() ? "none" : preview_clip_.solver.c_str(),
                       cur_iou, d_iou, cur_kp, d_kp,
                       preview_clip_.collision_mm, preview_clip_.footprint_err_mm);
     } else {
         std::snprintf(fit_hdr, sizeof(fit_hdr),
-                      "Fit Diff [%s]  IoU %.1f%% (avg %.1f%%) | kp %.1fpx | coll %.1fmm | foot %.1fmm",
+                      "Fit [%s]  IoU %.1f%% (avg %.1f%%) | kp %.1fpx | coll %.1fmm | foot %.1fmm",
                       preview_clip_.solver.empty() ? "none" : preview_clip_.solver.c_str(),
                       cur_iou, preview_clip_.mean_iou_pct, cur_kp,
                       preview_clip_.collision_mm, preview_clip_.footprint_err_mm);
     }
-    ui.place({box.x + pad, y, w, 18.f});
-    ui.text(fit_hdr);
-    y += 22.f;
+    c.textFit({box.x + pad, y}, fit_hdr, w, Ink::Text, Font::Label, Align::Left);
+    y += 18.f;
 
-    // Visual IoU accuracy bar + KP error bar side-by-side
     const float bar_w = (w - 12.f) * 0.5f;
-    const float bar_h = 10.f;
+    const float bar_h = 8.f;
     const Box iou_bg{box.x + pad, y, bar_w, bar_h};
     c.rect(iou_bg, Ink::Trough, 4.f);
     const float iou_frac = std::clamp(cur_iou / 100.0f, 0.0f, 1.0f);
@@ -1407,51 +2248,30 @@ void AvatarOneApp::drawFitDiffAndTrainingCard(Ui& ui, Box box, const WorkflowSta
     if (iou_frac > 0.01f) {
         c.rect({iou_bg.x, iou_bg.y, bar_w * iou_frac, bar_h}, iou_ink, 4.f);
     }
-
     const Box kp_bg{box.x + pad + bar_w + 12.f, y, bar_w, bar_h};
     c.rect(kp_bg, Ink::Trough, 4.f);
-    // Lower kp error is better (0px = 100% green, 25px+ = low rose)
     const float kp_score = std::clamp(1.0f - (cur_kp / 25.0f), 0.05f, 1.0f);
     const Ink kp_ink = (cur_kp <= 5.0f) ? Ink::Sage : (cur_kp <= 12.0f ? Ink::Apricot : Ink::Rose);
     c.rect({kp_bg.x, kp_bg.y, bar_w * kp_score, bar_h}, kp_ink, 4.f);
-    y += 16.f;
-
-    // 2) Live Training Progress Bar + Loss Curve Sparkline
-    const auto& tr = snap.training();
-    char tr_hdr[180];
-    if (tr.steps > 0 || !tr.loss_history.empty()) {
-        const float l_first = tr.loss_history.empty() ? 0.0f : tr.loss_history.front();
-        const float l_last = tr.loss_history.empty() ? 0.0f : tr.loss_history.back();
-        std::snprintf(tr_hdr, sizeof(tr_hdr),
-                      "Training [%s] %3.0f%% | step %d/%d (cumul %d, %d runs, %d clips) | loss %.4f -> %.4f",
-                      busy ? "RUNNING" : "READY",
-                      tr.progress * 100.0,
-                      tr.step, tr.steps, tr.total_steps, tr.runs, tr.n_clips,
-                      l_first, l_last);
-    } else {
-        std::snprintf(tr_hdr, sizeof(tr_hdr),
-                      "Training [%s] %3.0f%%  %s",
-                      busy ? "RUNNING" : "IDLE",
-                      tr.progress * 100.0,
-                      tr.active_detail.empty() ? "Ready — select workflow or Train FitNet (All)" : tr.active_detail.c_str());
-    }
-    ui.place({box.x + pad, y, w, 18.f});
-    ui.text(tr_hdr);
-    y += 20.f;
-
-    const Box prog_bg{box.x + pad, y, w, 8.f};
-    c.rect(prog_bg, Ink::Trough, 3.f);
-    const float p_frac = static_cast<float>(std::clamp(tr.progress, 0.0, 1.0));
-    if (p_frac > 0.005f) {
-        c.rect({prog_bg.x, prog_bg.y, w * p_frac, 8.f}, busy ? Ink::Aqua : Ink::Sage, 3.f);
-    }
     y += 14.f;
 
-    // Loss curve sparkline box
-    const float spark_h = std::max(28.f, (box.y + box.h - pad) - y);
-    const Box spark{box.x + pad, y, w, spark_h};
+    // 3) Bottom 50/50 split: Left = Loss Curve Sparkline, Right = Live Stages & Log Tail
+    const float bot_h = std::max(54.f, (box.y + box.h - pad) - y);
+    const float half_w = (w - 10.f) * 0.5f;
+    const Box spark{box.x + pad, y, half_w, bot_h};
+    const Box log_box{box.x + pad + half_w + 10.f, y, half_w, bot_h};
+
     c.rect(spark, Ink::Trough, 4.f);
     c.frame(spark, Ink::LineSoft, 4.f, 1.f);
+    const auto& tr = snap.training();
+    char sp_hdr[96];
+    if (!tr.loss_history.empty()) {
+        std::snprintf(sp_hdr, sizeof(sp_hdr), "Loss: %.4f -> %.4f (step %d/%d)",
+                      tr.loss_history.front(), tr.loss_history.back(), tr.step, tr.steps);
+    } else {
+        std::snprintf(sp_hdr, sizeof(sp_hdr), "Loss Curve (runs during NN / RL training)");
+    }
+    c.textFit({spark.x + 6.f, spark.y + 4.f}, sp_hdr, spark.w - 12.f, Ink::Hint, Font::Label, Align::Left);
     if (tr.loss_history.size() >= 2) {
         float lo = tr.loss_history.front();
         float hi = tr.loss_history.front();
@@ -1464,10 +2284,31 @@ void AvatarOneApp::drawFitDiffAndTrainingCard(Ui& ui, Box box, const WorkflowSta
         for (size_t i = 1; i < n; ++i) {
             const float x0 = spark.x + 6.f + (spark.w - 12.f) * (static_cast<float>(i - 1) / static_cast<float>(n - 1));
             const float x1 = spark.x + 6.f + (spark.w - 12.f) * (static_cast<float>(i) / static_cast<float>(n - 1));
-            const float y0 = spark.y + spark.h - 5.f - (spark.h - 10.f) * ((tr.loss_history[i - 1] - lo) / span);
-            const float y1 = spark.y + spark.h - 5.f - (spark.h - 10.f) * ((tr.loss_history[i] - lo) / span);
+            const float y0 = spark.y + spark.h - 6.f - (spark.h - 26.f) * ((tr.loss_history[i - 1] - lo) / span);
+            const float y1 = spark.y + spark.h - 6.f - (spark.h - 26.f) * ((tr.loss_history[i] - lo) / span);
             c.line(Vec{x0, y0}, Vec{x1, y1}, Ink::Aqua, 2.0f);
         }
+    }
+
+    c.rect(log_box, Ink::Trough, 4.f);
+    c.frame(log_box, Ink::LineSoft, 4.f, 1.f);
+    float ly = log_box.y + 4.f;
+    const auto& stages = snap.stages();
+    const size_t st_start = stages.size() > 3 ? stages.size() - 3 : 0;
+    for (size_t i = st_start; i < stages.size() && ly + 15.f <= log_box.y + log_box.h - 2.f; ++i) {
+        const auto& st = stages[i];
+        char sline[180];
+        std::snprintf(sline, sizeof(sline), "[%s %3.0f%%] %s: %s",
+                      st.status.c_str(), st.progress * 100.0, st.stage.c_str(), st.detail.c_str());
+        const Ink ink = (st.status == "running") ? Ink::Apricot : (st.status == "ok" ? Ink::Sage : Ink::Text);
+        c.textFit({log_box.x + 6.f, ly}, sline, log_box.w - 12.f, ink, Font::Label, Align::Left);
+        ly += 15.f;
+    }
+    const auto& logs = snap.logLines();
+    const size_t lg_start = logs.size() > 4 ? logs.size() - 4 : 0;
+    for (size_t i = lg_start; i < logs.size() && ly + 14.f <= log_box.y + log_box.h - 2.f; ++i) {
+        c.textFit({log_box.x + 6.f, ly}, logs[i].c_str(), log_box.w - 12.f, Ink::Hint, Font::Label, Align::Left);
+        ly += 14.f;
     }
 }
 
@@ -1475,18 +2316,52 @@ void AvatarOneApp::draw(Ui& ui) {
     const grid::Layout layout(
         ui.area().inset(12.f),
         {grid::fr(1.f)},
-        {grid::px(38.f), grid::px(34.f), grid::fr(1.f), grid::px(22.f)},
+        {grid::px(38.f), grid::px(36.f), grid::fr(1.f), grid::px(22.f)},
         8.f);
 
-    // Header: Brand + Repo [Branch] + Launch CWD + Save Shot
+    const WorkflowState snap = runner_.snapshotState();
+    const bool busy = runner_.running();
+
+    // Header: Brand + Fit ID (copyable!) + Save Shot
     const Box hdr = layout.row(0);
-    ui.place({hdr.x, hdr.y + 4.f, 192.f, 28.f});
+    ui.place({hdr.x, hdr.y + 4.f, 184.f, 28.f});
     ui.brand("AVATAR ONE");
-    char hdr_info[320];
-    std::snprintf(hdr_info, sizeof(hdr_info), "%s [%s]  |  cwd: %s",
-                  repo_name_.c_str(), git_branch_.c_str(), launch_dir_.c_str());
-    ui.place({hdr.x + 206.f, hdr.y + 7.f, std::max(120.f, hdr.w - 322.f), 22.f});
-    ui.textFont(Font::Title, hdr_info, Ink::Text);
+    static int copy_id_flash = 0;
+    if (copy_id_flash > 0) --copy_id_flash;
+    const std::string cur_fit_id = preview_clip_.fit_id.empty()
+                                       ? (preview_clip_.empty() ? "procedural" : preview_clip_.source_name)
+                                       : preview_clip_.fit_id;
+    char hdr_info[360];
+    std::snprintf(hdr_info, sizeof(hdr_info), "ID: %s  [fr %d/%d]  |  %s [%s]",
+                  cur_fit_id.c_str(), playback_.frame_index, std::max(0, preview_clip_.frameCount() - 1),
+                  repo_name_.c_str(), git_branch_.c_str());
+    ui.place({hdr.x + 194.f, hdr.y + 7.f, std::max(120.f, hdr.w - 418.f), 22.f});
+    ui.textFont(Font::Label, hdr_info, busy ? Ink::Apricot : Ink::Aqua);
+    ui.place({hdr.x + hdr.w - 216.f, hdr.y + 4.f, 100.f, 26.f});
+    if (ui.button("btn_copy_id", copy_id_flash > 0 ? "Copied!" : "Copy ID").clicked) {
+        char clip_txt[512];
+        if (preview_clip_.diag3d.valid) {
+            const auto& d3 = preview_clip_.diag3d;
+            std::snprintf(
+                clip_txt, sizeof(clip_txt),
+                "%s (fr %d/%d, IoU=%.1f%%, kp=%.1fpx, Nohy dZ %.0f/%.0fcm, Podl %.1fcm, Tw %.0f°, Fal %.1f%%)",
+                cur_fit_id.c_str(), playback_.frame_index, std::max(0, preview_clip_.frameCount() - 1),
+                preview_clip_.mean_iou_pct, preview_clip_.mean_kp_err_px,
+                d3.foot_dz_l_cm, d3.foot_dz_r_cm, d3.foot_y_cm,
+                d3.twist_med_deg, d3.falesny_pohyb_pct);
+        } else {
+            std::snprintf(
+                clip_txt, sizeof(clip_txt),
+                "%s (fr %d/%d, IoU=%.1f%%, kp=%.1fpx)",
+                cur_fit_id.c_str(), playback_.frame_index, std::max(0, preview_clip_.frameCount() - 1),
+                preview_clip_.mean_iou_pct, preview_clip_.mean_kp_err_px);
+        }
+        if (FILE* pf = popen("pbcopy", "w")) {
+            std::fwrite(clip_txt, 1, std::strlen(clip_txt), pf);
+            pclose(pf);
+        }
+        copy_id_flash = 90;
+    }
     ui.place({hdr.x + hdr.w - 108.f, hdr.y + 4.f, 108.f, 26.f});
     if (ui.button("btn_save_shot", "Save Shot").clicked) {
         const auto shot_path = resolveOutPath(config_.repo_root, "out/editor_shot.png");
@@ -1495,182 +2370,146 @@ void AvatarOneApp::draw(Ui& ui) {
         services_.requestScreenshot(shot_path);
     }
 
-    // 5-Step Studio Workflow Tabs
+    // 6-Step End-to-End Pipeline Stepper with live [OK] / [RUN] / [--] badges + pulsing bar
     const Box tab_row = layout.row(1);
-    const char* tab_ids[5] = {"t_wf", "t_mot", "t_head", "t_nn", "t_beh"};
-    const char* tab_names[5] = {"1. Videos", "2. NN Fitting", "3. Head & Mimic", "4. Train NN", "5. 3D Studio"};
-    const float tab_w = std::min(190.f, (tab_row.w - 32.f) / 5.f);
-    for (int i = 0; i < 5; ++i) {
-        ui.place({tab_row.x + static_cast<float>(i) * (tab_w + 8.f), tab_row.y + 2.f, tab_w, 28.f});
-        if (ui.button(tab_ids[i], tab_names[i]).clicked) {
+    const char* tab_ids[6] = {"t_vid", "t_cnt", "t_mot", "t_head", "t_tr", "t_stu"};
+    const char* tab_names[6] = {"1. Video", "2. Contours", "3. Motion Fit", "4. Head & UV", "5. Train & RL", "6. 3D Studio"};
+    const bool step_ok[6] = {
+        catalog_.selected() != nullptr,
+        overlay_image_id_.valid(),
+        preview_clip_.mean_iou_pct > 0.0f,
+        head_summary_.loaded || body_uv_tex_id_.valid(),
+        snap.training().total_steps > 0,
+        !mesh_clip_.empty(),
+    };
+    const float tab_w = (tab_row.w - 40.f) / 6.f;
+    Canvas& step_bar = ui.canvas("pipeline_stepper_accent", {tab_row.x, tab_row.y + 30.f, tab_row.w, 5.f});
+    for (int i = 0; i < 6; ++i) {
+        const float tx = tab_row.x + static_cast<float>(i) * (tab_w + 8.f);
+        const bool is_run = (busy && active_job_step_ == i);
+        const char* badge = is_run ? "RUN" : (step_ok[i] ? "OK" : "--");
+        char tlbl[64];
+        if (selected_tab_ == i) {
+            std::snprintf(tlbl, sizeof(tlbl), "> %s [%s] <", tab_names[i], badge);
+        } else {
+            std::snprintf(tlbl, sizeof(tlbl), "%s [%s]", tab_names[i], badge);
+        }
+        ui.place({tx, tab_row.y + 1.f, tab_w, 27.f});
+        if (ui.button(tab_ids[i], tlbl).clicked) {
             applyTabViewDefaults(i);
+        }
+        if (is_run) {
+            const float pulse = 0.55f + 0.45f * std::sin(static_cast<float>(last_time_) * 5.5f);
+            step_bar.rect({tx + 4.f, tab_row.y + 30.f, tab_w - 8.f, 4.f}, Paint(Ink::Apricot, pulse), 2.f);
+        } else if (selected_tab_ == i) {
+            step_bar.rect({tx + 4.f, tab_row.y + 30.f, tab_w - 8.f, 3.f}, Ink::Aqua, 1.5f);
+        } else if (step_ok[i]) {
+            step_bar.rect({tx + 12.f, tab_row.y + 31.f, tab_w - 24.f, 2.f}, Paint(Ink::Sage, 0.55f), 1.f);
         }
     }
 
-    // Main split: left 58% controls + clip browser + logs, right 42% real 3D player + timeline
+    // Main split: left 58% structured step cards + live progress monitor, right 42% unified 60fps 3D player
     const Box body = layout.row(2);
     const float right_w = std::max(360.f, body.w * 0.42f);
     const Box left_col{body.x, body.y, body.w - right_w - 10.f, body.h};
     const Box right_col{body.x + left_col.w + 10.f, body.y, right_w, body.h};
 
-    const WorkflowState snap = runner_.snapshotState();
-    const bool busy = runner_.running();
-
-    // Real clip selector bar on top of left column
+    // Left Zone 1: Persistent active clip selector bar (28 px)
     drawClipSelector(ui, {left_col.x, left_col.y + 2.f, left_col.w, 28.f}, busy);
 
-    // Tab action buttons
-    drawTabControls(ui, {left_col.x, left_col.y + 36.f, left_col.w, 34.f}, busy);
+    // Left Zone 3 (anchored at bottom): Persistent Live Fit & Training Monitor (always visible on all 6 steps!)
+    const float monitor_h = 224.f;
+    const float step_y = left_col.y + 36.f;
+    const float step_h = std::max(180.f, left_col.h - 36.f - monitor_h - 8.f);
+    const Box step_box{left_col.x, step_y, left_col.w, step_h};
+    const Box monitor_box{left_col.x, left_col.y + left_col.h - monitor_h, left_col.w, monitor_h};
 
-    float y = left_col.y + 74.f;
-    if (selected_tab_ == 0 && !catalog_.clips.empty()) {
-        // Category filter bar + multi-select + pagination controls for all available videos
-        const char* f_ids[4] = {"flt_all", "flt_body", "flt_head", "flt_gest"};
-        const char* f_vals[4] = {"all", "body_motion", "face_head", "gesture"};
-        const char* f_lbls[4] = {"All", "Body", "Head", "Gesture"};
-        for (int i = 0; i < 4; ++i) {
-            ui.place({left_col.x + static_cast<float>(i) * 66.f, y, 62.f, 22.f});
-            if (ui.button(f_ids[i], f_lbls[i]).clicked) {
-                catalog_.category_filter = f_vals[i];
-                video_page_ = 0;
-            }
-        }
-        ui.place({left_col.x + 268.f, y, 68.f, 22.f});
-        if (ui.button("btn_chk_all", "Chk All").clicked) {
-            catalog_.checkAllFiltered(true);
-        }
-        ui.place({left_col.x + 340.f, y, 52.f, 22.f});
-        if (ui.button("btn_chk_clr", "Clr").clicked) {
-            catalog_.checkAllFiltered(false);
-        }
-
-        const auto filt = catalog_.filteredIndices();
-        constexpr int kPerPage = 8;
-        const int total_pages = std::max(1, (static_cast<int>(filt.size()) + kPerPage - 1) / kPerPage);
-        video_page_ = std::clamp(video_page_, 0, total_pages - 1);
-
-        ui.place({left_col.x + 398.f, y, 42.f, 22.f});
-        if (ui.button("btn_vpg_prev", "<Pg").clicked && video_page_ > 0) {
-            --video_page_;
-        }
-        char pglbl[32];
-        std::snprintf(pglbl, sizeof(pglbl), "%d/%d", video_page_ + 1, total_pages);
-        ui.place({left_col.x + 444.f, y + 2.f, 44.f, 18.f});
-        ui.text(pglbl);
-        ui.place({left_col.x + 490.f, y, 42.f, 22.f});
-        if (ui.button("btn_vpg_next", "Pg>").clicked && video_page_ + 1 < total_pages) {
-            ++video_page_;
-        }
-        y += 26.f;
-
-        const int start_row = video_page_ * kPerPage;
-        const int end_row = std::min<int>(static_cast<int>(filt.size()), start_row + kPerPage);
-        for (int row = start_row; row < end_row; ++row) {
-            const int ci = filt[static_cast<size_t>(row)];
-            const auto& c = catalog_.clips[static_cast<size_t>(ci)];
-            char chk_id[32];
-            char cid[32];
-            char clbl[180];
-            std::snprintf(chk_id, sizeof(chk_id), "chk_%d", ci);
-            std::snprintf(cid, sizeof(cid), "clip_row_%d", ci);
-            std::snprintf(clbl, sizeof(clbl), "%s[%s] %s (%d fr, Q%.0f)",
-                          ci == catalog_.selected_index ? "> " : "  ",
-                          c.category.c_str(), c.name.c_str(), c.frames, c.quality_score);
-            ui.place({left_col.x, y, 36.f, 22.f});
-            if (ui.button(chk_id, c.checked ? "[x]" : "[ ]").clicked) {
-                catalog_.toggleChecked(ci);
-            }
-            ui.place({left_col.x + 40.f, y, std::min(left_col.w - 40.f, 492.f), 22.f});
-            if (ui.button(cid, clbl).clicked) {
-                catalog_.selected_index = ci;
-                controls_.clip_path = c.arrays_path;
-                view_mode_ = ViewMode::VideoCompare;
-                if (!busy && !c.arrays_path.empty()) {
-                    startAction("export-preview", {
-                        "export-preview",
-                        "--arrays", c.arrays_path,
-                        "--avatar", currentAvatarId(),
-                        "--out", preview_json_path_,
-                    });
-                }
-            }
-            y += 24.f;
-        }
-        y += 6.f;
-    } else if (selected_tab_ == 1 || selected_tab_ == 3) {
-        drawFitDiffAndTrainingCard(ui, {left_col.x, y, left_col.w, 138.f}, snap, busy);
-        y += 144.f;
-    } else if (selected_tab_ == 2 && head_summary_.loaded) {
-        char hbuf[220];
-        std::snprintf(hbuf, sizeof(hbuf), "Head Fit [%s]: holdout_lm=%.2f px | sdf=%.2f px | flips=%d | 4K cov=%.1f%% (%d views)",
-                      head_summary_.subject.c_str(), head_summary_.holdout_lm_px, head_summary_.sdf_px,
-                      head_summary_.flips, head_summary_.bake_coverage * 100.0, head_summary_.n_views);
-        ui.place({left_col.x, y, left_col.w, 22.f});
-        ui.text(hbuf);
-        y += 26.f;
+    // Left Zone 2: Active logical pipeline step (grouped button cards)
+    if (selected_tab_ == 0) {
+        drawStepVideo(ui, step_box, busy);
+    } else if (selected_tab_ == 1) {
+        drawStepContours(ui, step_box, busy);
+    } else if (selected_tab_ == 2) {
+        drawStepMotionFit(ui, step_box, busy);
+    } else if (selected_tab_ == 3) {
+        drawStepHeadUV(ui, step_box, busy);
     } else if (selected_tab_ == 4) {
-        drawGestureController(ui, {left_col.x, y, left_col.w, 290.f}, busy);
-        y += 294.f;
+        drawStepTrainRL(ui, step_box, busy);
+    } else {
+        drawStepStudio(ui, step_box, busy);
     }
 
-    const size_t max_chars = static_cast<size_t>(std::max(36.f, left_col.w / 7.5f));
-    // Workflow stage table
-    for (const auto& st : snap.stages()) {
-        if (y + 22.f > left_col.y + left_col.h - 90.f) break;
-        char buf[256];
-        std::snprintf(buf, sizeof(buf), "%-15s [%s] %3.0f%%  %s",
-                      st.stage.c_str(), st.status.c_str(), st.progress * 100.0, st.detail.c_str());
-        const std::string clipped = truncateText(buf, max_chars);
-        ui.place({left_col.x, y, left_col.w, 20.f});
-        ui.text(clipped.c_str());
-        y += 22.f;
-    }
+    drawLiveProgressMonitor(ui, monitor_box, snap, busy);
 
-    if (snap.hasIntent() && y + 24.f < left_col.y + left_col.h) {
-        const auto& intent = snap.lastIntent();
-        char ibuf[256];
-        std::snprintf(ibuf, sizeof(ibuf), "Intent [%s] gesture=%s gaze=%s: %s",
-                      intent.phase.c_str(), intent.gesture_hint.c_str(),
-                      intent.gaze_hint.c_str(), intent.spoken_text.c_str());
-        const std::string clipped = truncateText(ibuf, max_chars);
-        ui.place({left_col.x, y + 2.f, left_col.w, 20.f});
-        ui.text(clipped.c_str());
-        y += 24.f;
-    }
-
-    // Rolling NDJSON / stderr log tail (strictly clipped to left_col width)
-    y += 4.f;
-    const auto& logs = snap.logLines();
-    const size_t start_i = logs.size() > 7 ? logs.size() - 7 : 0;
-    for (size_t i = start_i; i < logs.size() && y + 17.f < left_col.y + left_col.h; ++i) {
-        const std::string clipped = truncateText(logs[i], max_chars);
-        ui.place({left_col.x, y, left_col.w, 17.f});
-        ui.hint(clipped.c_str());
-        y += 17.f;
-    }
-
-    // Right column: matrix playback bar + interactive HW OpenGL 3D UV viewport (or 2D/Video Compare)
+    // Right column: matrix playback bar + unified 60fps OpenGL 3D viewport (all 4 Scene Modes)
     syncOverlayImage();
-    const float pb_h = 112.f;
+    const float pb_h = 158.f;
     drawPlaybackBar(ui, {right_col.x, right_col.y + 2.f, right_col.w, pb_h});
     const Box preview_box{right_col.x, right_col.y + pb_h + 4.f, right_col.w, right_col.h - pb_h - 6.f};
-    const bool use_hw_gl_3d =
-        (selected_tab_ != 2) &&
-        (view_mode_ == ViewMode::Textured) &&
+
+    const bool force_head_2d_inspector = (selected_tab_ == 3 && head_view_mode_ != 0);
+    const bool has_hw_3d =
+        !force_head_2d_inspector &&
         (body_mesh_layer_ != 0) &&
         !mesh_clip_.empty();
+    const bool has_video_panel = !force_head_2d_inspector && overlay_image_id_.valid();
 
-    if (use_hw_gl_3d) {
-        drawViewport3D(ui, preview_box);
+    if (preview_clip_.empty() && busy) {
+        Canvas& lc = ui.canvas("loading_placeholder", preview_box);
+        lc.rect(preview_box, Ink::Panel, 6.f);
+        lc.frame(preview_box, Ink::Apricot, 6.f, 1.5f);
+        const float cx = preview_box.x + preview_box.w * 0.5f;
+        const float cy = preview_box.y + preview_box.h * 0.44f;
+        const float a0 = static_cast<float>(last_time_) * 4.8f;
+        lc.arc({cx, cy}, 22.f, a0, a0 + 4.4f, Ink::Apricot, 3.5f);
+        char lmsg[192];
+        const double elapsed = std::max(0.0, last_time_ - job_start_time_);
+        std::snprintf(lmsg, sizeof(lmsg), "COMPUTING: %s (%.1fs)",
+                      loading_clip_label_.empty() ? active_action_label_.c_str() : loading_clip_label_.c_str(),
+                      elapsed);
+        lc.text({cx, cy + 36.f}, lmsg, Ink::Apricot, Font::Label, Align::Center);
+    } else if (has_hw_3d && has_video_panel) {
+        // Fixed 2-panel stacked layout for EVERY scene mode:
+        //   Top    = active synthesized view (Wireframe / Textured Avatar / Contour / Just Meshes)
+        //   Bottom = ALWAYS the synchronized original video of this fit
+        const float gap = 6.f;
+        const float top_h = std::max(60.f, (preview_box.h - gap) * 0.52f);
+        const float bot_h = std::max(60.f, preview_box.h - gap - top_h);
+        const Box top_box{preview_box.x, preview_box.y, preview_box.w, top_h};
+        const Box bot_box{preview_box.x, preview_box.y + top_h + gap, preview_box.w, bot_h};
+
+        if (view_mode_ == ViewMode::Contour && aligned_avatar_image_id_.valid()) {
+            Canvas& tc = ui.canvas("contour_tricolor_top", top_box);
+            tc.rect(top_box, Ink::Trough, 6.f);
+            tc.frame(top_box, Ink::Line, 6.f, 1.f);
+            ui.image(aligned_avatar_image_id_, top_box.inset(3.f), ithaca::view::ImageFit::Contain);
+        } else {
+            drawViewport3D(ui, top_box);
+        }
+
+        Canvas& vc = ui.canvas("original_video_bottom", bot_box);
+        vc.rect(bot_box, Ink::Panel, 6.f);
+        vc.frame(bot_box, Ink::Line, 6.f, 1.f);
+        ui.image(overlay_image_id_, bot_box.inset(3.f), ithaca::view::ImageFit::Contain);
+    } else if (has_hw_3d) {
+        // Synthetic clip without source video: full height for active synthesized view
+        if (view_mode_ == ViewMode::Contour && aligned_avatar_image_id_.valid()) {
+            Canvas& tc = ui.canvas("contour_tricolor_full", preview_box);
+            tc.rect(preview_box, Ink::Trough, 6.f);
+            tc.frame(preview_box, Ink::Line, 6.f, 1.f);
+            ui.image(aligned_avatar_image_id_, preview_box.inset(3.f), ithaca::view::ImageFit::Contain);
+        } else {
+            drawViewport3D(ui, preview_box);
+        }
     } else {
         PreviewRenderOptions ropts;
         ropts.view_mode = view_mode_;
         ropts.show_capsules = show_capsules_;
         ropts.show_video_compare = show_video_compare_;
         const ithaca::view::ImageId active_head_img =
-            (head_view_mode_ == 0 && head_render_id_.valid()) ? head_render_id_ : head_texture_id_;
-        ropts.show_head_texture = (selected_tab_ == 2 && head_view_mode_ != 2 && active_head_img.valid());
-        ropts.show_head_3d = (selected_tab_ == 2 && head_view_mode_ == 2 && head_summary_.loaded && !head_summary_.preview_points.empty());
+            (head_view_mode_ == 1 && head_render_id_.valid()) ? head_render_id_ : head_texture_id_;
+        ropts.show_head_texture = (selected_tab_ == 3 && (head_view_mode_ == 1 || head_view_mode_ == 2) && active_head_img.valid());
+        ropts.show_head_3d = (selected_tab_ == 3 && head_view_mode_ == 3 && head_summary_.loaded && !head_summary_.preview_points.empty());
         ropts.overlay_image_id = overlay_image_id_;
         ropts.aligned_avatar_image_id = aligned_avatar_image_id_;
         ropts.textured_image_id = textured_image_id_;
@@ -1686,6 +2525,7 @@ void AvatarOneApp::draw(Ui& ui) {
     }
 
     // Status bar (includes real IoU / kp_err / collision_mm / footprint_err_mm metrics when available)
+    const int last_rc = runner_.lastExitCode();
     const Box sb = layout.row(3);
     char metrics_buf[140] = "";
     if (preview_clip_.mean_iou_pct > 0.0f || preview_clip_.mean_kp_err_px > 0.0f ||
@@ -1694,15 +2534,47 @@ void AvatarOneApp::draw(Ui& ui) {
                       preview_clip_.mean_iou_pct, preview_clip_.mean_kp_err_px,
                       preview_clip_.collision_mm, preview_clip_.footprint_err_mm);
     }
-    char sbuf[256];
-    std::snprintf(sbuf, sizeof(sbuf), "Tab: %s | Job: %s | 3D: %s (%d fr%s) | Treadmill: %s",
-                  tab_names[selected_tab_], busy ? "RUNNING" : "IDLE",
-                  preview_clip_.empty() ? "procedural" : preview_clip_.source_name.c_str(),
-                  preview_clip_.frameCount(),
-                  metrics_buf,
-                  controls_.treadmill_mode ? "ON" : "OFF");
+    char job_buf[48];
+    if (busy) {
+        std::snprintf(job_buf, sizeof(job_buf), "RUNNING");
+    } else if (last_rc != 0) {
+        std::snprintf(job_buf, sizeof(job_buf), "FAILED (exit %d)", last_rc);
+    } else {
+        std::snprintf(job_buf, sizeof(job_buf), "IDLE");
+    }
+    char sbuf[420];
+    if (preview_clip_.diag3d.valid) {
+        const auto& d3 = preview_clip_.diag3d;
+        std::snprintf(
+            sbuf, sizeof(sbuf),
+            "3D: %s (%dfr%s) | Nohy dZ %.0f/%.0fcm | Podl %.1fcm | Ruce dZ %.0f/%.0fcm | Kyc %.0f° | Lok %.0f°/Pr %.0f° | Tw %.0f°/%.0f° | Fal %.1f%%",
+            preview_clip_.empty() ? "procedural" : preview_clip_.source_name.c_str(),
+            preview_clip_.frameCount(),
+            metrics_buf,
+            d3.foot_dz_l_cm, d3.foot_dz_r_cm, d3.foot_y_cm,
+            d3.hand_dz_l_cm, d3.hand_dz_r_cm,
+            d3.hip_fl_deg, d3.elb_fl_deg, d3.protr_deg,
+            d3.twist_med_deg, d3.twist_max_deg, d3.falesny_pohyb_pct);
+    } else {
+        std::snprintf(sbuf, sizeof(sbuf), "Tab: %s | Job: %s | 3D: %s (%d fr%s) | Treadmill: %s",
+                      tab_names[selected_tab_], job_buf,
+                      preview_clip_.empty() ? "procedural" : preview_clip_.source_name.c_str(),
+                      preview_clip_.frameCount(),
+                      metrics_buf,
+                      controls_.treadmill_mode ? "ON" : "OFF");
+    }
     ui.place({sb.x, sb.y + 3.f, sb.w, 18.f});
-    ui.hint(sbuf);
+    const bool diag_warn = preview_clip_.diag3d.valid && (
+        std::abs(preview_clip_.diag3d.foot_y_cm) > 4.0f ||
+        preview_clip_.diag3d.twist_med_deg > 18.0f ||
+        preview_clip_.diag3d.falesny_pohyb_pct > 8.0f);
+    if ((!busy && last_rc != 0) || diag_warn) {
+        ui.textFont(Font::Label, sbuf, Ink::Rose);
+    } else if (preview_clip_.diag3d.valid) {
+        ui.textFont(Font::Label, sbuf, Ink::Sage);
+    } else {
+        ui.hint(sbuf);
+    }
     (void)services_;
 }
 

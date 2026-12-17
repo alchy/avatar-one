@@ -37,6 +37,10 @@ private:
     void onJobFinished();
     void reloadOutputsFromDisk();
     void reloadMesh3DFromDisk();
+    void clearActivePreview();
+    std::string clipCachePreviewPath(const ClipEntry& entry) const;
+    void selectClipEntry(int idx, bool busy, bool force_rebuild = false);
+    void applySceneModeStyles();
     void checkDiskAutoReload();
     void applyTabViewDefaults(int tab);
     void applyCameraPreset(int preset);
@@ -46,9 +50,15 @@ private:
     void pollControlApi();
     void writeControlState();
     void drawClipSelector(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
-    void drawTabControls(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
+    void drawStepVideo(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
+    void drawStepContours(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
+    void drawStepMotionFit(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
+    void drawStepHeadUV(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
+    void drawStepTrainRL(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
+    void drawStepStudio(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
     void drawGestureController(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
-    void drawFitDiffAndTrainingCard(ithaca::view::Ui& ui, ithaca::view::Box box, const WorkflowState& snap, bool busy);
+    void drawLiveProgressMonitor(ithaca::view::Ui& ui, ithaca::view::Box box, const WorkflowState& snap, bool busy);
+    void drawViewportComputingBadge(ithaca::view::Canvas* ov, ithaca::view::Box vp_box, const WorkflowState& snap, bool busy);
     void drawPlaybackBar(ithaca::view::Ui& ui, ithaca::view::Box box);
 
     ithaca::gui::AppServices& services_;
@@ -62,9 +72,15 @@ private:
     HeadFitSummary head_summary_;
     EditorCtl ctl_;
 
-    int selected_tab_ = 0;  // 0=Import, 1=Body&Motion, 2=Head&Mimic, 3=TrainNN, 4=3DStudio
+    int selected_tab_ = 0;  // 0=Video, 1=Contours, 2=MotionFit, 3=HeadUV, 4=TrainRL, 5=Studio
     int avatar_index_ = 1;  // 0=avatar_100, 1=avatar_101, 2=avatar_102
     double last_time_ = 0.0;
+    double job_start_time_ = 0.0;
+    double job_done_time_ = -10.0;
+    double last_job_duration_ = 0.0;
+    int active_job_step_ = -1;
+    std::string active_action_label_;
+    std::string last_done_label_;
     double last_state_write_time_ = -1.0;
     double last_mtime_check_time_ = -1.0;
     std::filesystem::file_time_type preview_mtime_{};
@@ -77,9 +93,10 @@ private:
     bool initial_scan_done_ = false;
     bool was_running_ = false;
     std::string active_action_tag_;
+    std::string last_failed_tag_;
     std::string clips_index_path_ = "data/derived/editor/clips_index.json";
     std::string preview_json_path_ = "data/derived/editor/preview_frames.json";
-    std::string gestures_json_path_ = "data/derived/editor/gestures.json";
+    std::string gestures_json_path_ = "data/derived/editor/body/gestures.json";
     std::string head_summary_path_ = "data/derived/editor/head_fit_summary.json";
     std::string head_texture_path_ = "data/derived/editor/head_texture.png";
     std::string head_render_path_ = "data/derived/editor/head_render.png";
@@ -101,7 +118,9 @@ private:
     MeshClip mesh_clip_;
     ithaca::view::ImageId body_uv_tex_id_{};
     ithaca::view::ImageId body_bump_tex_id_{};
+    ithaca::view3d::MeshStyle body_base_style_{};
     std::array<AuxMeshLayer, 4> aux_layers_{};  // 0=head, 1=eyes, 2=cornea, 3=hair
+    std::array<ithaca::view3d::MeshStyle, 4> aux_base_styles_{};
     HeadExprBlendshapes head_expr_;
     float last_expr_jaw_ = -1.0f;
     float last_expr_smile_ = -1.0f;
@@ -114,10 +133,13 @@ private:
     float last_slider_cam_yaw_ = 0.0f;
     float last_slider_cam_pitch_ = 0.0f;
 
-    ViewMode view_mode_ = ViewMode::VideoCompare;
+    ViewMode view_mode_ = ViewMode::Contour;
+    ViewMode applied_style_mode_ = ViewMode::Contour;
+    bool style_dirty_ = true;
+    std::string loading_clip_label_;
     bool show_capsules_ = true;
     bool show_video_compare_ = true;
-    int head_view_mode_ = 0;  // 0=3D Render, 1=4K UV, 2=3D Points
+    int head_view_mode_ = 0;  // 0=3D Viewport, 1=Head Render, 2=4K UV, 3=3D Points
     int video_page_ = 0;      // pagination for 1. Videos tab
     std::string launch_dir_;
     std::string repo_name_;

@@ -331,14 +331,30 @@ def export_avatar_glb(
     g_t = torch.tensor(np.asarray(girth, np.float32))[None] if girth is not None else None
 
     with torch.no_grad():
-        V_body = mesh.vertices(rr_t, rp_t, q_t, H_t, bone=b_t, girth=g_t)[0].cpu().numpy()
+        V_body_sdk = mesh.vertices(rr_t, rp_t, q_t, H_t, bone=b_t, girth=g_t)[0].cpu().numpy()
+        _, P_fk, _ = mesh.k.fk(rr_t, rp_t, q_t, H_t, bone=b_t)
+        P_fk_np = P_fk[0].cpu().numpy().astype(np.float64)
 
-    # Convert to standard glTF frame (+X right, +Y up, +Z front, floor Y=0)
+    neck_joint_pos = (
+        P_fk_np[mesh.seg_names.index("neck")] if "neck" in mesh.seg_names else None
+    )
+    head_joint_pos = (
+        P_fk_np[mesh.seg_names.index("head")] if "head" in mesh.seg_names else None
+    )
+
     M_gl = np.diag([-1.0, 1.0, -1.0])
-    V_body = (V_body @ M_gl.T).astype(np.float32)
-    V_body[:, 1] -= float(V_body[:, 1].min())
-    V_body[:, 0] -= float(V_body[:, 0].mean())
-    V_body[:, 2] -= float(V_body[:, 2].mean())
+
+    def _to_gl_frame(pts: np.ndarray, origin_gl: np.ndarray) -> np.ndarray:
+        out = (np.asarray(pts, dtype=np.float64) @ M_gl.T).astype(np.float32)
+        out -= origin_gl[None, :]
+        return out
+
+    V_body_gl_raw = (V_body_sdk @ M_gl.T).astype(np.float32)
+    origin_gl = np.array([
+        float(V_body_gl_raw[:, 0].mean()),
+        float(V_body_gl_raw[:, 1].min()),
+        float(V_body_gl_raw[:, 2].mean()),
+    ], dtype=np.float32)
 
     primitives: list[GlbPrimitive] = []
     body_png = _encode_png_bytes(texture_path=texture_path)
@@ -352,35 +368,44 @@ def export_avatar_glb(
         if graft_head:
             from avatar_one.sdk.fit.head.graft import graft_head_to_body
 
-            graft_res = graft_head_to_body(V_body, T_v, V_head, F_head, body_uv=T_uv, head_uv=UV_head)
+            # Graft in the SAME coordinate frame (SDK +Z front) BEFORE applying M_gl to both
+            graft_res = graft_head_to_body(
+                V_body_sdk, T_v, V_head, F_head,
+                body_uv=T_uv, head_uv=UV_head,
+                neck_joint_pos=neck_joint_pos,
+                head_joint_pos=head_joint_pos,
+            )
             primitives.append(GlbPrimitive(
                 name="Body",
-                positions=graft_res.body_positions,
+                positions=_to_gl_frame(graft_res.body_positions, origin_gl),
                 triangles=graft_res.body_triangles,
                 uv=graft_res.body_uv,
                 texture_png_bytes=body_png,
             ))
             primitives.append(GlbPrimitive(
                 name="Head",
-                positions=graft_res.head_positions,
+                positions=_to_gl_frame(graft_res.head_positions, origin_gl),
                 triangles=graft_res.head_triangles,
                 uv=graft_res.head_uv,
                 texture_png_bytes=_encode_png_bytes(texture_path=head_texture_path),
             ))
         else:
+            V_body_gl = V_body_gl_raw - origin_gl[None, :]
+            V_head_gl = (V_head @ M_gl.T).astype(np.float32)
             primitives.append(GlbPrimitive(
-                name="Body", positions=V_body, triangles=T_v, uv=T_uv, texture_png_bytes=body_png,
+                name="Body", positions=V_body_gl, triangles=T_v, uv=T_uv, texture_png_bytes=body_png,
             ))
             primitives.append(GlbPrimitive(
                 name="Head",
-                positions=V_head,
+                positions=V_head_gl,
                 triangles=F_head,
                 uv=UV_head,
                 texture_png_bytes=_encode_png_bytes(texture_path=head_texture_path),
             ))
     else:
+        V_body_gl = V_body_gl_raw - origin_gl[None, :]
         primitives.append(GlbPrimitive(
-            name="Body", positions=V_body, triangles=T_v, uv=T_uv, texture_png_bytes=body_png,
+            name="Body", positions=V_body_gl, triangles=T_v, uv=T_uv, texture_png_bytes=body_png,
         ))
 
     return export_primitives_glb(primitives, out_path, asset_name="AvatarOne")

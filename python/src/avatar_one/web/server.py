@@ -98,14 +98,25 @@ def _make_handler(repo_root: pathlib.Path, job_mgr: JobManager):
                     dest = raw_dir / safe_name
                     tmp = raw_dir / f".{safe_name}.part"
                     rem = length
-                    with tmp.open("wb") as f:
-                        while rem > 0:
-                            chunk = self.rfile.read(min(rem, 1024 * 1024))
-                            if not chunk:
-                                break
-                            f.write(chunk)
-                            rem -= len(chunk)
-                    tmp.replace(dest)
+                    try:
+                        with tmp.open("wb") as f:
+                            while rem > 0:
+                                chunk = self.rfile.read(min(rem, 1024 * 1024))
+                                if not chunk:
+                                    break
+                                f.write(chunk)
+                                rem -= len(chunk)
+                        if rem != 0:
+                            tmp.unlink(missing_ok=True)
+                            self._send_json(400, {
+                                "ok": False,
+                                "detail": f"Přerušené nahrávání (chybí {rem} B z {length} B)",
+                            })
+                            return
+                        tmp.replace(dest)
+                    except Exception:
+                        tmp.unlink(missing_ok=True)
+                        raise
                     self._send_json(200, {
                         "ok": True,
                         "name": safe_name,
@@ -127,7 +138,7 @@ def _make_handler(repo_root: pathlib.Path, job_mgr: JobManager):
                         arrays_path=str(body.get("arrays_path") or ""),
                         meta_dir=str(body.get("meta_dir") or ""),
                         max_frames=int(body.get("max_frames") or 90),
-                        avatar=str(body.get("avatar") or "101"),
+                        avatar=str(body.get("avatar") or ""),
                     )
                     self._send_json(200, {"ok": True, "job": job.to_dict()})
                 except RuntimeError as exc:
@@ -154,6 +165,12 @@ def _make_handler(repo_root: pathlib.Path, job_mgr: JobManager):
             action = str(body.get("action") or "")
             params = body.get("params") or {}
             if action == "export-glb":
+                if job_mgr.active_job is not None:
+                    self._send_json(409, {
+                        "ok": False,
+                        "detail": "Jiná úloha workflow už běží — počkej na dokončení nebo ji zruš.",
+                    })
+                    return
                 av = str(params.get("avatar") or "101")
                 graft = bool(params.get("graft_head", True))
                 out_name = f"avatar_{av}_{'grafted' if graft else 'body'}.glb"
@@ -179,4 +196,6 @@ def _make_handler(repo_root: pathlib.Path, job_mgr: JobManager):
 def create_server(host: str = "127.0.0.1", port: int = 8766, repo_root: pathlib.Path | None = None) -> ThreadingHTTPServer:
     root = (repo_root or REPO_ROOT).resolve()
     mgr = JobManager(root)
-    return ThreadingHTTPServer((host, int(port)), _make_handler(root, mgr))
+    srv = ThreadingHTTPServer((host, int(port)), _make_handler(root, mgr))
+    srv.job_manager = mgr  # type: ignore[attr-defined]
+    return srv
