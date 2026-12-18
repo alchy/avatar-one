@@ -4,6 +4,8 @@
 //            always keeping the static default head (`assets/default_head`) so no headless avatar exists.
 #pragma once
 
+#include "avatar_one/head_bank_registry.h"
+
 #include <ithaca/view/ui.h>
 
 #include <memory>
@@ -12,17 +14,6 @@
 
 namespace avatar_one::ui {
 
-struct HeadBankEntry {
-    std::string id;
-    std::string name;
-    std::string bank_dir;
-    std::string status;
-    bool is_default = false;
-    bool is_fitted = false;
-    bool has_eye = false;
-    bool has_mouth = false;
-};
-
 class IHeadModule {
 public:
     virtual ~IHeadModule() = default;
@@ -30,11 +21,11 @@ public:
     // True when head controls/bank switching are active; false in --no-head body-only segmentation mode.
     virtual bool enabled() const = 0;
 
-    // Always returns a valid head bank directory (assets/default_head or selected /Users/j/AvatarBanks/<id>).
+    // Always returns a valid head bank directory (assets/default_head or selected AvatarBanks/<id>).
     virtual std::string activeBankDir() const = 0;
     virtual std::string activeBankLabel() const = 0;
 
-    // Rescan assets/default_head and /Users/j/AvatarBanks/*/texture/texture.artifact.json.
+    // Rescan assets/default_head and $AVATAR_BANKS_DIR (fallback $HOME/AvatarBanks).
     virtual void refreshBanks() = 0;
     virtual const std::vector<HeadBankEntry>& banks() const = 0;
 

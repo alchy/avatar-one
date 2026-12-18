@@ -2,6 +2,8 @@
 // @purpose   Real 3D AvatarOne editor over ithaca::view::Ui (real clips, 3D skeleton+face player, timeline, cues).
 // @depends   avatar-one-ui-core, gui, view
 #include "avatar_one/avatar_one_app.h"
+#include "avatar_one/contracts.h"
+#include "avatar_one/pipeline_hash.h"
 
 #include <nlohmann/json.hpp>
 #include "avatar_one/preview_3d.h"
@@ -25,6 +27,12 @@ namespace {
 std::string resolveOutPath(const std::string& repo_root, const std::string& rel) {
     if (repo_root.empty()) return rel;
     return (std::filesystem::path(repo_root) / rel).string();
+}
+
+std::string resolveMaybeRelative(const std::string& repo_root, const std::string& p) {
+    if (p.empty()) return {};
+    if (std::filesystem::path(p).is_absolute()) return p;
+    return resolveOutPath(repo_root, p);
 }
 
 bool drawMatrixSlider(
@@ -81,7 +89,7 @@ std::string actionDisplayName(const std::string& tag) {
 double effectiveJobProgress(const WorkflowState& snap) {
     double p = snap.training().progress;
     for (const auto& st : snap.stages()) {
-        if (st.status == "running" || st.status == "ok") {
+        if (st.status == "running" || st.status == "ok" || st.status == "done" || st.status == "check") {
             p = std::max(p, st.progress);
         }
     }
@@ -102,46 +110,6 @@ std::string activeStageDetail(const WorkflowState& snap) {
         return stages.back().stage + " — " + stages.back().detail;
     }
     return "Processing pipeline stage...";
-}
-
-std::string computePipelineFingerprint(const std::string& repo_root) {
-    static constexpr const char* kFiles[5] = {
-        "python/src/avatar_one/sdk/nn/refine.py",
-        "python/src/avatar_one/sdk/nn/infer.py",
-        "python/src/avatar_one/sdk/nn/masks.py",
-        "python/src/avatar_one/sdk/fit/contour_slices.py",
-        "python/src/avatar_one/sdk/runtime/preview.py",
-    };
-    const std::filesystem::path root = repo_root.empty() ? std::filesystem::current_path() : std::filesystem::path(repo_root);
-    uint64_t h = 14695981039346656037ULL;
-    constexpr uint64_t kPrime = 1099511628211ULL;
-    for (const char* rel : kFiles) {
-        std::ifstream ifs(root / rel, std::ios::binary);
-        if (ifs) {
-            char buf[8192];
-            while (ifs.read(buf, sizeof(buf)) || ifs.gcount() > 0) {
-                const std::streamsize n = ifs.gcount();
-                for (std::streamsize i = 0; i < n; ++i) {
-                    h ^= static_cast<unsigned char>(buf[i]);
-                    h *= kPrime;
-                }
-            }
-        }
-        h ^= 0xFFULL;
-        h *= kPrime;
-    }
-    std::error_code ec;
-    const auto ckpt = root / "data/derived/editor/fitnet_teacher.pt";
-    if (std::filesystem::is_regular_file(ckpt, ec)) {
-        const std::string sz = std::to_string(std::filesystem::file_size(ckpt, ec));
-        for (char ch : sz) {
-            h ^= static_cast<unsigned char>(ch);
-            h *= kPrime;
-        }
-    }
-    char out[24];
-    std::snprintf(out, sizeof(out), "%016llx", static_cast<unsigned long long>(h));
-    return std::string(out);
 }
 
 }  // namespace
@@ -419,10 +387,10 @@ void AvatarOneApp::reloadMesh3DFromDisk() {
     }
 
     const std::array<std::string, 4> aux_bins = {
-        mesh_clip_.headMeshBin(),
-        mesh_clip_.eyesMeshBin(),
-        mesh_clip_.corneaMeshBin(),
-        mesh_clip_.hairMeshBin(),
+        resolveMaybeRelative(config_.repo_root, mesh_clip_.headMeshBin()),
+        resolveMaybeRelative(config_.repo_root, mesh_clip_.eyesMeshBin()),
+        resolveMaybeRelative(config_.repo_root, mesh_clip_.corneaMeshBin()),
+        resolveMaybeRelative(config_.repo_root, mesh_clip_.hairMeshBin()),
     };
     for (size_t li = 0; li < aux_layers_.size(); ++li) {
         if (aux_bins[li].empty() || !std::filesystem::exists(aux_bins[li], ec)) continue;
@@ -447,9 +415,11 @@ void AvatarOneApp::reloadMesh3DFromDisk() {
             ast.specular = 0.95f;
             ast.shininess = 180.0f;
         } else {
-            aux.tex_id = loadOpaqueTex(aux.clip.texturePath());
-            if (!aux.clip.bumpTexturePath().empty() && std::filesystem::exists(aux.clip.bumpTexturePath(), ec)) {
-                auto bres = services_.images().load(aux.clip.bumpTexturePath());
+            const std::string aux_tex_path = resolveMaybeRelative(config_.repo_root, aux.clip.texturePath());
+            const std::string aux_bump_path = resolveMaybeRelative(config_.repo_root, aux.clip.bumpTexturePath());
+            aux.tex_id = loadOpaqueTex(aux_tex_path);
+            if (!aux_bump_path.empty() && std::filesystem::exists(aux_bump_path, ec)) {
+                auto bres = services_.images().load(aux_bump_path);
                 if (bres.ok()) aux.bump_id = bres.value();
             }
             ast.shading = aux.tex_id.valid() ? ithaca::view3d::Shading::TexturedLit : ithaca::view3d::Shading::Lit;
@@ -478,8 +448,9 @@ void AvatarOneApp::reloadMesh3DFromDisk() {
     }
 
     head_expr_.clear();
-    if (!mesh_clip_.headExprBin().empty() && std::filesystem::exists(mesh_clip_.headExprBin(), ec)) {
-        (void)head_expr_.load(mesh_clip_.headExprBin());
+    const std::string head_expr_path = resolveMaybeRelative(config_.repo_root, mesh_clip_.headExprBin());
+    if (!head_expr_path.empty() && std::filesystem::exists(head_expr_path, ec)) {
+        (void)head_expr_.load(head_expr_path);
         last_expr_jaw_ = -1.0f;  // force immediate expression upload on next draw
     }
     style_dirty_ = true;
@@ -1259,9 +1230,15 @@ void AvatarOneApp::pollLiveIterSnapshot() {
         if (!f.is_open()) return;
         const auto j = nlohmann::json::parse(f);
         if (!j.is_object()) return;
+        if (j.contains("format") &&
+            (!j["format"].is_string() || j["format"].get<std::string>() != contracts::kLiveIterFormat)) {
+            return;
+        }
         const int seq = j.value("seq", 0);
         if (seq <= 0 || seq == live_iter_seq_) return;
-        const std::string img_path = j.value("image_path", (std::filesystem::path(live_iter_dir_) / "live_iter.png").string());
+        const std::string img_path = resolveMaybeRelative(
+            config_.repo_root,
+            j.value("image_path", (std::filesystem::path(live_iter_dir_) / "live_iter.png").string()));
         if (!std::filesystem::exists(img_path, ec)) return;
         // Double-buffered swap: load new texture first so a transient read error never flashes empty
         auto res = services_.images().load(img_path);
@@ -2048,7 +2025,7 @@ void AvatarOneApp::drawStepHeadUV(Ui& ui, Box box, bool busy) {
     const Box c1 = drawGroupCard(
         ui, "card_head_fit",
         "3. Lokální fit hlavy a 3D náhled mimiky (fallback)",
-        "Volitelný lokální fit hlavy, pokud nechceš použít zapečenou banku z /Users/j/AvatarBanks/ výše.",
+        "Volitelný lokální fit hlavy, pokud nechceš použít zapečenou banku z AvatarBanks výše.",
         {box.x, cur_y + 86.f, box.w, 80.f});
     const float b2 = (c1.w - 8.f) * 0.5f;
     ui.place({c1.x, c1.y, b2, 26.f});
@@ -2909,46 +2886,6 @@ void AvatarOneApp::draw(Ui& ui) {
         ui.hint(sbuf);
     }
     (void)services_;
-}
-
-std::string computePipelineFingerprint(const std::string& repo_root) {
-    static constexpr const char* kFiles[5] = {
-        "python/src/avatar_one/sdk/nn/refine.py",
-        "python/src/avatar_one/sdk/nn/infer.py",
-        "python/src/avatar_one/sdk/nn/masks.py",
-        "python/src/avatar_one/sdk/fit/contour_slices.py",
-        "python/src/avatar_one/sdk/runtime/preview.py",
-    };
-    const std::filesystem::path root = repo_root.empty() ? std::filesystem::current_path() : std::filesystem::path(repo_root);
-    uint64_t h = 14695981039346656037ULL;
-    constexpr uint64_t kPrime = 1099511628211ULL;
-    for (const char* rel : kFiles) {
-        std::ifstream ifs(root / rel, std::ios::binary);
-        if (ifs) {
-            char buf[8192];
-            while (ifs.read(buf, sizeof(buf)) || ifs.gcount() > 0) {
-                const std::streamsize n = ifs.gcount();
-                for (std::streamsize i = 0; i < n; ++i) {
-                    h ^= static_cast<unsigned char>(buf[i]);
-                    h *= kPrime;
-                }
-            }
-        }
-        h ^= 0xFFULL;
-        h *= kPrime;
-    }
-    std::error_code ec;
-    const auto ckpt = root / "data/derived/editor/fitnet_teacher.pt";
-    if (std::filesystem::is_regular_file(ckpt, ec)) {
-        const std::string sz = std::to_string(std::filesystem::file_size(ckpt, ec));
-        for (char ch : sz) {
-            h ^= static_cast<unsigned char>(ch);
-            h *= kPrime;
-        }
-    }
-    char out[24];
-    std::snprintf(out, sizeof(out), "%016llx", static_cast<unsigned long long>(h));
-    return std::string(out);
 }
 
 }  // namespace avatar_one::ui

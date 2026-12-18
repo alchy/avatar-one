@@ -7,7 +7,11 @@ BIN="${BUILD_DIR}/avatar-fit-head-editor"
 
 if [[ ! -x "${BIN}" ]]; then
     echo "[run-gui-head] Building avatar-fit-head-editor in ${BUILD_DIR}..."
-    cmake -S "${SCRIPT_DIR}/ui" -B "${BUILD_DIR}" -G Ninja
+    CMAKE_GEN_ARGS=()
+    if command -v ninja >/dev/null 2>&1; then
+        CMAKE_GEN_ARGS=(-G Ninja)
+    fi
+    cmake -S "${SCRIPT_DIR}/ui" -B "${BUILD_DIR}" "${CMAKE_GEN_ARGS[@]}"
     cmake --build "${BUILD_DIR}" --target avatar-fit-head-editor -j 4
 fi
 

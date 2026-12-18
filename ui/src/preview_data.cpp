@@ -2,6 +2,7 @@
 // @purpose   JSON loaders for scan-clips, ithaca-preview/1 (capsules/contacts/treadmill), and 0.45s smoothstep motion blending.
 // @depends   io, core
 #include "avatar_one/preview_data.h"
+#include "avatar_one/contracts.h"
 
 #include <nlohmann/json.hpp>
 
@@ -75,11 +76,19 @@ float lerpf(float a, float b, float w) {
     return a + (b - a) * w;
 }
 
+bool hasCompatibleFormat(const nlohmann::json& j, const char* expected) {
+    if (!j.is_object() || !j.contains("format")) return true;  // tolerate missing format for legacy cache
+    return j["format"].is_string() && j["format"].get<std::string>() == expected;
+}
+
 }  // namespace
 
 bool ClipCatalog::parseScanClipsJson(const std::string& json_text) {
     try {
         const auto j = nlohmann::json::parse(json_text);
+        if (j.is_object() && !hasCompatibleFormat(j, contracts::kClipsFormat)) {
+            return false;
+        }
         const nlohmann::json* arr = nullptr;
         if (j.is_object() && j.contains("clips") && j["clips"].is_array()) {
             arr = &j["clips"];
@@ -204,6 +213,7 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
     try {
         const auto j = nlohmann::json::parse(json_text);
         if (!j.is_object()) return false;
+        if (!hasCompatibleFormat(j, contracts::kPreviewFormat)) return false;
 
         PreviewClip parsed;
         parsed.source_name = getStr(j, "label", getStr(j, "source", getStr(j, "name", "clip")));
@@ -685,6 +695,7 @@ bool HeadFitSummary::parseFromJson(const std::string& json_text) {
     try {
         const auto j = nlohmann::json::parse(json_text);
         if (!j.is_object()) return false;
+        if (!hasCompatibleFormat(j, contracts::kHeadSummaryFormat)) return false;
         HeadFitSummary out;
         out.loaded = true;
         out.subject = getStr(j, "subject", getStr(j, "name", "head"));

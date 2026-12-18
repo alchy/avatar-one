@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import pathlib
 
+from avatar_one.sdk.contracts import HEAD_SUMMARY_FORMAT
 from avatar_one.sdk.workflow import emit_event
 
 REPO = pathlib.Path(__file__).resolve().parents[5]
@@ -112,6 +113,7 @@ def _cmd_fit_head(args) -> int:
         # Normalize top-level metrics for avatar-one-gui HeadFitSummary
         holdout_after = summary.get("holdout_after") or summary.get("fit_after") or {}
         step = max(1, len(fit_res.positions) // 220)
+        summary["format"] = HEAD_SUMMARY_FORMAT
         summary["subject"] = meta_dir.name
         summary["holdout_lm_px"] = float(holdout_after.get("landmark_mean_px", 0.0))
         summary["sdf_px"] = float(holdout_after.get("silhouette_sdf_px", 0.0))
@@ -183,13 +185,23 @@ def _cmd_fit_head(args) -> int:
                 triangles=tris_arr.astype(np.int32),
                 theta=fit_res.theta.astype(np.float32),
             )
+        holdout_after = fit_res.metrics.get("holdout_after") or fit_res.metrics.get("fit_after") or {}
+        step = max(1, len(fit_res.positions) // 220)
         summary = {
+            "format": HEAD_SUMMARY_FORMAT,
             "mode": "synthetic_demo",
+            "subject": "synthetic_demo",
             "views_selected": T,
+            "n_views": int(T),
             "accepted": bool(fit_res.accepted),
             "flipped_triangles": int(fit_res.flipped_triangles),
+            "flips": int(fit_res.flipped_triangles),
+            "holdout_lm_px": float(holdout_after.get("landmark_mean_px", 0.0)),
+            "sdf_px": float(holdout_after.get("silhouette_sdf_px", 0.0)),
+            "bake_coverage": 0.0,
             "scale_xyz": [round(1.0 + float(x), 4) for x in fit_res.theta[:3]],
             "fit_after": {k: round(float(val), 4) for k, val in fit_res.metrics["fit_after"].items()},
+            "preview_points": np.round(fit_res.positions[::step], 4).tolist(),
         }
 
     sum_file.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")

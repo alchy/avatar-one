@@ -261,7 +261,7 @@ class LiveIterVisualizer:
     def update(self, ev: dict[str, Any], force: bool = False) -> dict[str, Any]:
         """Vykreslí průběžný stav 2×2 klíčových snímků + konvergenční graf a atomicky uloží PNG + JSON."""
         import cv2
-        from avatar_one.sdk.runtime.preview import _rasterize_dqs_mesh
+        from avatar_one.sdk.core.dqs_raster import _rasterize_dqs_mesh
 
         phase = str(ev.get("phase", "Infer"))
         phase_id = str(ev.get("phase_id", "refine_1"))

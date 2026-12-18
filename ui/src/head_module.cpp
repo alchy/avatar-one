@@ -1,56 +1,22 @@
 // @component avatar-one-head-hook
 // @purpose   Isolated IthacaHeadModule (HEAD-IMPORTER.md bank discovery) and NullHeadModule (--no-head).
 #include "avatar_one/head_hook.h"
+#include "avatar_one/head_bank_registry.h"
 
 #include <ithaca/view/canvas.h>
-#include <nlohmann/json.hpp>
 
 #include <algorithm>
 #include <cstdio>
-#include <filesystem>
-#include <fstream>
 
 namespace avatar_one::ui {
 
 namespace {
 
-std::string defaultHeadDir(const std::string& repo_root) {
-    if (repo_root.empty()) return "assets/default_head";
-    return (std::filesystem::path(repo_root) / "assets" / "default_head").string();
-}
-
-bool inspectBankDir(const std::filesystem::path& dir, bool is_default, HeadBankEntry& out) {
-    std::error_code ec;
-    const auto proj_p = dir / "project.json";
-    const auto head_p = dir / "head_fit" / "head_shape.artifact.json";
-    if (!std::filesystem::is_regular_file(proj_p, ec) || !std::filesystem::is_regular_file(head_p, ec)) {
-        return false;
-    }
-    try {
-        std::ifstream ifs(proj_p);
-        if (!ifs) return false;
-        const auto doc = nlohmann::json::parse(ifs);
-        if (doc.value("format", "") != "ithaca-avatar-project" || doc.value("version", 0) != 2) {
-            return false;
-        }
-        out.id = is_default ? "default_head" : dir.filename().string();
-        out.name = doc.value("name", out.id);
-        out.bank_dir = std::filesystem::weakly_canonical(dir, ec).string();
-        if (out.bank_dir.empty()) out.bank_dir = dir.string();
-        out.status = doc.value("status", "");
-        out.is_default = is_default;
-        out.has_eye = std::filesystem::is_regular_file(dir / "eye" / "eye_assembly.artifact.json", ec);
-        out.has_mouth = std::filesystem::is_regular_file(dir / "mouth" / "animation.artifact.json", ec);
-        return true;
-    } catch (...) {
-        return false;
-    }
-}
-
 // Body-only segmentation mode (--no-head): hides head controls while keeping static default_head active.
 class NullHeadModule final : public IHeadModule {
 public:
-    explicit NullHeadModule(std::string repo_root) : default_dir_(defaultHeadDir(repo_root)) {}
+    explicit NullHeadModule(std::string repo_root)
+        : default_dir_(HeadBankRegistry::defaultHeadDir(repo_root).string()) {}
 
     bool enabled() const override { return false; }
     std::string activeBankDir() const override { return default_dir_; }
@@ -75,7 +41,7 @@ private:
     std::vector<HeadBankEntry> empty_;
 };
 
-// Active head module: discovers assets/default_head + /Users/j/AvatarBanks/*/texture/texture.artifact.json.
+// Active head module: discovers assets/default_head + AvatarBanks via shared HeadBankRegistry.
 class IthacaHeadModule final : public IHeadModule {
 public:
     explicit IthacaHeadModule(std::string repo_root) : repo_root_(std::move(repo_root)) {
@@ -88,7 +54,7 @@ public:
         if (selected_ >= 0 && selected_ < static_cast<int>(banks_.size())) {
             return banks_[static_cast<size_t>(selected_)].bank_dir;
         }
-        return defaultHeadDir(repo_root_);
+        return HeadBankRegistry::defaultHeadDir(repo_root_).string();
     }
 
     std::string activeBankLabel() const override {
@@ -103,52 +69,7 @@ public:
         const std::string prev_id = (selected_ >= 0 && selected_ < static_cast<int>(banks_.size()))
                                         ? banks_[static_cast<size_t>(selected_)].id
                                         : "default_head";
-        banks_.clear();
-        // 1) Připravené fitované hlavy z `run-gui-head.sh` (`data/derived/fitted_heads/*/fitted_head.json`)
-        const std::filesystem::path fitted_root = std::filesystem::path(repo_root_) / "data" / "derived" / "fitted_heads";
-        std::error_code ec;
-        auto findFitted = [&](const std::string& id) -> std::string {
-            const auto p = fitted_root / id / "fitted_head.json";
-            if (std::filesystem::is_regular_file(p, ec)) {
-                return (fitted_root / id).string();
-            }
-            return {};
-        };
-
-        HeadBankEntry def_entry;
-        if (inspectBankDir(defaultHeadDir(repo_root_), true, def_entry)) {
-            const std::string fd = findFitted("default_head");
-            if (!fd.empty()) {
-                def_entry.bank_dir = fd;
-                def_entry.is_fitted = true;
-            }
-            banks_.push_back(std::move(def_entry));
-        }
-
-        const std::filesystem::path root("/Users/j/AvatarBanks");
-        if (std::filesystem::is_directory(root, ec)) {
-            std::vector<std::filesystem::path> dirs;
-            for (const auto& it : std::filesystem::directory_iterator(root, ec)) {
-                if (!it.is_directory()) continue;
-                const std::string nm = it.path().filename().string();
-                if (nm.empty() || nm.front() == '_') continue;
-                if (std::filesystem::is_regular_file(it.path() / "texture" / "texture.artifact.json", ec)) {
-                    dirs.push_back(it.path());
-                }
-            }
-            std::sort(dirs.begin(), dirs.end());
-            for (const auto& d : dirs) {
-                HeadBankEntry e;
-                if (inspectBankDir(d, false, e) && e.status == "final") {
-                    const std::string fd = findFitted(e.id);
-                    if (!fd.empty()) {
-                        e.bank_dir = fd;
-                        e.is_fitted = true;
-                    }
-                    banks_.push_back(std::move(e));
-                }
-            }
-        }
+        banks_ = HeadBankRegistry::discover(repo_root_, /*prefer_fitted_dir=*/true);
 
         selected_ = banks_.empty() ? -1 : 0;
         for (int i = 0; i < static_cast<int>(banks_.size()); ++i) {

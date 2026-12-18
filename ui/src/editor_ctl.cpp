@@ -2,6 +2,7 @@
 // @purpose   NDJSON file-tail parser and JSON state writer for avatar-one-gui Control API.
 // @depends   io, core
 #include "avatar_one/editor_ctl.h"
+#include "avatar_one/contracts.h"
 
 #include <nlohmann/json.hpp>
 
@@ -133,7 +134,7 @@ bool EditorCtl::writeState(const EditorCtlStateSnapshot& snap) const {
         std::filesystem::create_directories(p.parent_path(), ec);
     }
     nlohmann::json j{
-        {"format", "ithaca-editor-state/1"},
+        {"format", contracts::kEditorStateFormat},
         {"tab_index", snap.tab_index},
         {"selected_clip_id", snap.selected_clip_id},
         {"view_mode", viewModeToString(snap.view_mode)},

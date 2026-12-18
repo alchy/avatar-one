@@ -1712,7 +1712,7 @@ def smooth_clip_3d_joint_splines(
     from scipy.spatial.transform import Rotation
     from avatar_one.sdk.core.motion import MotionClip
     from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
-    from avatar_one.sdk.nn.refine import _bspline_basis, _fit_ctrl
+    from avatar_one.sdk.core.bspline import _bspline_basis, _fit_ctrl
 
     T = int(clip.T)
     if T < 5:
@@ -2102,7 +2102,7 @@ def refine_clip_physics(
     _, coll_before = capsule_self_collision_np(kp_init, kp_names, height=float(clip.height))
     _, _, foot_before = extract_footprints_and_loss_np(kp_init, kp_names, contact_feet=clip.contact_feet, fps=float(clip.fps))
 
-    from avatar_one.sdk.nn.refine import _bspline_basis, _fit_ctrl
+    from avatar_one.sdk.core.bspline import _bspline_basis, _fit_ctrl
 
     # Detekce kontaktních úseků pro tvrdé zamčení (X, Z) opěrného chodidla bez podkluzování
     kix = {n: i for i, n in enumerate(kp_names)}

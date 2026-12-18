@@ -2,9 +2,11 @@
 // @purpose   Dedicated 60fps Real-Time OpenGL C++ editor for fitting AvatarBanks heads onto the avatar-one body mesh.
 //            Features instant 60fps C++ inner neck cylinder collision/push (deform-style compact kernel), live vertex
 //            overlay with camera-orientation backface hide toggle, and one-click save to `data/derived/fitted_heads/`.
+#include "avatar_one/head_bank_registry.h"
 #include "avatar_one/mesh_clip.h"
 
 #include <ithaca/gui/app.h>
+#include <ithaca/process/process.h>
 #include <ithaca/view/app.h>
 #include <ithaca/view/canvas.h>
 #include <ithaca/view/ui.h>
@@ -48,12 +50,21 @@ inline Vec3f normalize3(Vec3f a) {
     return (n > 1e-7f) ? (a * (1.f / n)) : Vec3f{0.f, 1.f, 0.f};
 }
 
-struct HeadBankItem {
-    std::string id;
-    std::string name;
-    std::string bank_dir;
-    bool is_default = false;
-    bool has_fitted = false;
+class FileLineSink final : public ithaca::process::ILineSink {
+public:
+    explicit FileLineSink(const std::filesystem::path& log_path)
+        : ofs_(log_path, std::ios::trunc) {}
+
+    void onStdoutLine(std::string_view line) override {
+        if (ofs_) ofs_ << line << "\n";
+    }
+
+    void onStderrLine(std::string_view line) override {
+        if (ofs_) ofs_ << line << "\n";
+    }
+
+private:
+    std::ofstream ofs_;
 };
 
 struct FitMetrics {
@@ -616,47 +627,7 @@ private:
         const std::string prev = (selected_ >= 0 && selected_ < static_cast<int>(banks_.size()))
                                      ? banks_[static_cast<size_t>(selected_)].id
                                      : "default_head";
-        banks_.clear();
-        std::error_code ec;
-        auto hasFitted = [&](const std::string& id) {
-            return std::filesystem::is_regular_file(
-                std::filesystem::path(repo_root_) / "data" / "derived" / "fitted_heads" / id / "fitted_head.json", ec);
-        };
-        auto addIfValid = [&](const std::filesystem::path& dir, bool is_def) {
-            const auto proj = dir / "project.json";
-            const auto shape = dir / "head_fit" / "head_shape.artifact.json";
-            if (!std::filesystem::is_regular_file(proj, ec) || !std::filesystem::is_regular_file(shape, ec)) return;
-            try {
-                std::ifstream ifs(proj);
-                const auto doc = nlohmann::json::parse(ifs);
-                if (doc.value("format", "") != "ithaca-avatar-project" || doc.value("version", 0) != 2) return;
-                if (!is_def && doc.value("status", "") != "final") return;
-                HeadBankItem item;
-                item.id = is_def ? "default_head" : dir.filename().string();
-                item.name = doc.value("name", item.id);
-                item.bank_dir = std::filesystem::weakly_canonical(dir, ec).string();
-                if (item.bank_dir.empty()) item.bank_dir = dir.string();
-                item.is_default = is_def;
-                item.has_fitted = hasFitted(item.id);
-                banks_.push_back(std::move(item));
-            } catch (...) {
-            }
-        };
-        addIfValid(std::filesystem::path(repo_root_) / "assets" / "default_head", true);
-        const std::filesystem::path root("/Users/j/AvatarBanks");
-        if (std::filesystem::is_directory(root, ec)) {
-            std::vector<std::filesystem::path> dirs;
-            for (const auto& it : std::filesystem::directory_iterator(root, ec)) {
-                if (!it.is_directory()) continue;
-                const std::string nm = it.path().filename().string();
-                if (nm.empty() || nm.front() == '_') continue;
-                if (std::filesystem::is_regular_file(it.path() / "texture" / "texture.artifact.json", ec)) {
-                    dirs.push_back(it.path());
-                }
-            }
-            std::sort(dirs.begin(), dirs.end());
-            for (const auto& d : dirs) addIfValid(d, false);
-        }
+        banks_ = avatar_one::ui::HeadBankRegistry::discover(repo_root_, /*prefer_fitted_dir=*/false);
         selected_ = banks_.empty() ? -1 : 0;
         for (int i = 0; i < static_cast<int>(banks_.size()); ++i) {
             if (banks_[static_cast<size_t>(i)].id == prev) {
@@ -737,16 +708,53 @@ private:
         }
 
         worker_ = std::thread([this, bank, params_path, sc, ny, py, root, odir, save_fitted]() {
-            char cmd[2048];
-            std::string save_flag = save_fitted ? (" --save-fitted \"" + bank.id + "\"") : "";
-            std::snprintf(
-                cmd, sizeof(cmd),
-                "PYTHONPATH=\"%s/python/src\" \"%s\" -m avatar_one.sdk.head_bridge.fit_head_cli "
-                "--bank-dir \"%s\" --out-dir \"%s\" --params-json \"%s\" "
-                "--scale-override %.4f --neck-y-offset-mm %.2f%s > \"%s/last_run.log\" 2>&1",
-                root.c_str(), py.c_str(), bank.bank_dir.c_str(), odir.c_str(), params_path.c_str(),
-                sc, ny, save_flag.c_str(), odir.c_str());
-            const int rc = std::system(cmd);
+            char sc_buf[32];
+            char ny_buf[32];
+            std::snprintf(sc_buf, sizeof(sc_buf), "%.4f", sc);
+            std::snprintf(ny_buf, sizeof(ny_buf), "%.2f", ny);
+
+            ithaca::process::ProcessSpec spec;
+            spec.args = {
+                py,
+                "-m",
+                "avatar_one.sdk.head_bridge.fit_head_cli",
+                "--bank-dir",
+                bank.bank_dir,
+                "--out-dir",
+                odir,
+                "--params-json",
+                params_path,
+                "--scale-override",
+                sc_buf,
+                "--neck-y-offset-mm",
+                ny_buf,
+            };
+            if (save_fitted) {
+                spec.args.push_back("--save-fitted");
+                spec.args.push_back(bank.id);
+            }
+            spec.working_dir = root;
+
+            std::string py_path = (std::filesystem::path(root) / "python" / "src").string();
+            if (const char* cur = std::getenv("PYTHONPATH"); cur != nullptr && cur[0] != '\0') {
+                py_path += ":" + std::string(cur);
+            }
+            spec.env.emplace_back("PYTHONPATH", py_path);
+            spec.env.emplace_back("PYTHONUNBUFFERED", "1");
+            spec.merge_stderr = true;
+
+            int rc = -1;
+            const auto log_path = std::filesystem::path(odir) / "last_run.log";
+            ithaca::process::Process proc;
+            const auto st = proc.start(spec);
+            if (st.ok()) {
+                FileLineSink sink(log_path);
+                const auto res = proc.wait(sink, nullptr);
+                rc = res.ok() ? res.value().code : -1;
+            } else {
+                std::ofstream err_ofs(log_path, std::ios::trunc);
+                err_ofs << "[process start error] " << st.message << "\n";
+            }
             {
                 std::lock_guard<std::mutex> lk(status_mtx_);
                 status_msg_ = (rc == 0)
@@ -809,10 +817,10 @@ private:
         } catch (...) {
         }
 
-        std::error_code ec;
         for (auto& b : banks_) {
-            b.has_fitted = std::filesystem::is_regular_file(
-                std::filesystem::path(repo_root_) / "data" / "derived" / "fitted_heads" / b.id / "fitted_head.json", ec);
+            const std::string fd = avatar_one::ui::HeadBankRegistry::findFittedDir(repo_root_, b.id);
+            b.fitted_dir = fd;
+            b.is_fitted = !fd.empty();
         }
 
         if (body_layer_ != 0) { viewport_->removeMesh(body_layer_); body_layer_ = 0; }
@@ -943,7 +951,7 @@ private:
             const auto& b = banks_[i];
             char bid[24], lbl[96];
             std::snprintf(bid, sizeof(bid), "hf_bk_%zu", i);
-            std::snprintf(lbl, sizeof(lbl), "%s%s%s", (static_cast<int>(i) == selected_) ? "● " : "", b.has_fitted ? "★ " : "", b.id.c_str());
+            std::snprintf(lbl, sizeof(lbl), "%s%s%s", (static_cast<int>(i) == selected_) ? "● " : "", b.is_fitted ? "★ " : "", b.id.c_str());
             ui.place({ix + static_cast<float>(col) * (bw + 6.f), c_bank.y + 42.f + static_cast<float>(row) * 20.f, bw, 18.f});
             if (ui.button(bid, lbl).clicked && !busy && static_cast<int>(i) != selected_) {
                 selected_ = static_cast<int>(i);
@@ -1137,7 +1145,7 @@ private:
     float rt_max_seam_gap_mm_ = 0.f;
 
     // Base stitch parameters
-    std::vector<HeadBankItem> banks_;
+    std::vector<avatar_one::ui::HeadBankEntry> banks_;
     int selected_ = -1;
     float scale_override_ = 1.0f;
     float neck_y_offset_mm_ = 0.0f;

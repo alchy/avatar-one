@@ -7,7 +7,11 @@ BIN="${BUILD_DIR}/avatar-one-gui"
 
 if [[ ! -x "${BIN}" ]]; then
     echo "[run-gui] Building avatar-one-gui in ${BUILD_DIR}..."
-    cmake -S "${SCRIPT_DIR}/ui" -B "${BUILD_DIR}" -G Ninja
+    CMAKE_GEN_ARGS=()
+    if command -v ninja >/dev/null 2>&1; then
+        CMAKE_GEN_ARGS=(-G Ninja)
+    fi
+    cmake -S "${SCRIPT_DIR}/ui" -B "${BUILD_DIR}" "${CMAKE_GEN_ARGS[@]}"
     cmake --build "${BUILD_DIR}" -j 4
 fi
 

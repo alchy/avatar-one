@@ -1,6 +1,6 @@
 # avatar-one C++ GUI over ithaca-lib (invokes avatar_one.sdk.workflow via ithaca-job-events/1).
 # Build:
-#   cmake -S ui -B ui/build -G Ninja && cmake --build ui/build && ctest --test-dir ui/build --output-on-failure
+#   cmake -S ui -B build/ui -G Ninja && cmake --build build/ui && ctest --test-dir build/ui --output-on-failure
 cmake_minimum_required(VERSION 3.22)
 project(avatar_one_ui
     DESCRIPTION "Thin C++ GUI for avatar-one over ithaca-lib"
@@ -29,7 +29,9 @@ add_library(avatar_one_ui_core STATIC
     src/job_event.cpp
     src/editor_controls.cpp
     src/editor_ctl.cpp
+    src/head_bank_registry.cpp
     src/mesh_clip.cpp
+    src/pipeline_hash.cpp
     src/preview_data.cpp
     src/workflow_runner.cpp)
 ithaca_target_defaults(avatar_one_ui_core)

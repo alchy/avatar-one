@@ -2,6 +2,7 @@
 // @purpose   Gesture animation kinematics and ithaca-behavior/1 JSON builder for the unified editor.
 // @depends   io, core
 #include "avatar_one/editor_controls.h"
+#include "avatar_one/contracts.h"
 
 #include <nlohmann/json.hpp>
 
@@ -96,7 +97,7 @@ void FaceGestureState::clearCues() {
 
 std::string FaceGestureState::toBehaviorJson(const std::string& spoken_text) const {
     nlohmann::json j;
-    j["format"] = "ithaca-behavior/1";
+    j["format"] = contracts::kBehaviorFormat;
     j["name"] = "editor_interactive_program";
     j["description"] = "Interactive gesture and expression program exported from avatar-one-gui";
 

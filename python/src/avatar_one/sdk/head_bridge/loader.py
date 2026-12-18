@@ -1,4 +1,4 @@
-"""Read-only loader bank hlavy z `assets/default_head/` a `/Users/j/AvatarBanks/` podle `HEAD-IMPORTER.md`.
+"""Read-only loader bank hlavy z `assets/default_head/` a `$AVATAR_BANKS_DIR` (fallback `$HOME/AvatarBanks`) podle `HEAD-IMPORTER.md`.
 
 Nikdy nehardcoduje čísla revizí (`r1`, `r9`) ani fixní počet vrcholů — vždy čte dynamicky z `files[]`
 v hlavičkách `*.artifact.json`.
@@ -7,6 +7,7 @@ v hlavičkách `*.artifact.json`.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 from typing import Any
 
@@ -14,7 +15,17 @@ import numpy as np
 
 from avatar_one.sdk.head_bridge.contract import HeadBankInfo, HeadPack
 
-DEFAULT_AVATAR_BANKS_ROOT = pathlib.Path("/Users/j/AvatarBanks")
+
+def default_avatar_banks_root() -> pathlib.Path:
+    """Vrátí kořenovou složku AvatarBanks z `AVATAR_BANKS_DIR` s fallbackem na `$HOME/AvatarBanks`."""
+    env = os.environ.get("AVATAR_BANKS_DIR", "").strip()
+    if env:
+        return pathlib.Path(env).expanduser()
+    return pathlib.Path.home() / "AvatarBanks"
+
+
+DEFAULT_AVATAR_BANKS_ROOT = default_avatar_banks_root()
+_UNSET = object()
 
 
 def default_head_bank_dir(repo_root: pathlib.Path | None = None) -> pathlib.Path:
@@ -121,12 +132,14 @@ def inspect_head_bank(bank_dir: pathlib.Path, *, is_default: bool = False) -> He
 
 
 def discover_head_banks(
-    banks_root: pathlib.Path | None = DEFAULT_AVATAR_BANKS_ROOT,
+    banks_root: pathlib.Path | str | None | object = _UNSET,
     *,
     repo_root: pathlib.Path | None = None,
     only_final: bool = True,
 ) -> list[HeadBankInfo]:
-    """Najde výchozí hlavu v repu (`assets/default_head`) + všechny hotové hlavy v `/Users/j/AvatarBanks/`."""
+    """Najde výchozí hlavu v repu (`assets/default_head`) + všechny hotové hlavy v AvatarBanks."""
+    if banks_root is _UNSET:
+        banks_root = default_avatar_banks_root()
     found: list[HeadBankInfo] = []
 
     def_dir = default_head_bank_dir(repo_root)

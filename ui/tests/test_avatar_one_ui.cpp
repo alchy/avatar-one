@@ -4,12 +4,17 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest.h>
 
+#include "avatar_one/contracts.h"
 #include "avatar_one/editor_controls.h"
 #include "avatar_one/editor_ctl.h"
+#include "avatar_one/head_bank_registry.h"
 #include "avatar_one/job_event.h"
 #include "avatar_one/mesh_clip.h"
+#include "avatar_one/pipeline_hash.h"
 #include "avatar_one/preview_data.h"
 #include "avatar_one/workflow_runner.h"
+
+#include <ithaca/process/process.h>
 
 #include <cstdlib>
 #include <filesystem>
@@ -438,4 +443,101 @@ TEST_CASE("MeshClip loads ITHM v1 binary mesh + preview_mesh.json and supports t
     std::error_code ec;
     std::filesystem::remove(bin_path, ec);
     std::filesystem::remove(json_path, ec);
+}
+
+TEST_CASE("Schema format validation rejects mismatched format while tolerating legacy missing format") {
+    ClipCatalog cat;
+    CHECK_FALSE(cat.parseScanClipsJson(R"({"format":"wrong-format/9","clips":[]})"));
+    CHECK(cat.parseScanClipsJson(R"({"clips":[]})"));
+
+    PreviewClip clip;
+    CHECK_FALSE(clip.parseFromJson(
+        R"({"format":"wrong-preview/9","frames":[{"kp":[[0,0,0]]}]})"));
+    CHECK(clip.parseFromJson(
+        R"({"frames":[{"kp":[[0,0,0]]}]})"));
+
+    HeadFitSummary hfs;
+    CHECK_FALSE(hfs.parseFromJson(
+        R"({"format":"wrong-head/9","subject":"demo"})"));
+    CHECK(hfs.parseFromJson(
+        R"({"format":"ithaca-head-summary/1","subject":"demo","holdout_lm_px":4.2,"sdf_px":3.1,"flips":0,"bake_coverage":0.9,"n_views":4})"));
+    CHECK(hfs.subject == "demo");
+    CHECK(hfs.n_views == 4);
+}
+
+TEST_CASE("Cross-language pipeline_hash: C++ computePipelineFingerprint matches Python compute_pipeline_fingerprint") {
+    std::string repo_root = ".";
+#ifdef AVATAR_ONE_REPO_ROOT
+    repo_root = AVATAR_ONE_REPO_ROOT;
+#endif
+    auto runPyHash = [&](const std::string& target_root) -> std::string {
+        WorkflowConfig cfg;
+        cfg.repo_root = repo_root;
+        auto spec = buildWorkflowSpec(cfg, {});
+        // Replace `-m avatar_one.sdk.workflow` with `-c "..."`
+        const std::string py_exe = spec.args.front();
+        spec.args = {
+            py_exe,
+            "-c",
+            "import sys; from avatar_one.sdk.runtime.preview import compute_pipeline_fingerprint; "
+            "print(compute_pipeline_fingerprint(sys.argv[1]))",
+            target_root,
+        };
+        ithaca::process::Process proc;
+        REQUIRE(proc.start(spec).ok());
+        struct CaptureSink final : ithaca::process::ILineSink {
+            std::string first_line;
+            void onStdoutLine(std::string_view line) override {
+                if (first_line.empty() && !line.empty()) first_line = std::string(line);
+            }
+            void onStderrLine(std::string_view) override {}
+        } sink;
+        const auto res = proc.wait(sink, nullptr);
+        REQUIRE(res.ok());
+        REQUIRE(res.value().code == 0);
+        return sink.first_line;
+    };
+
+    // 1) Real repository root
+    const std::string cpp_hash = computePipelineFingerprint(repo_root);
+    const std::string py_hash = runPyHash(repo_root);
+    CHECK(cpp_hash.size() == 16);
+    CHECK(cpp_hash == py_hash);
+
+    // 2) Synthetic repo with >128 KB fitnet_teacher.pt to verify head+tail 64 KB chunk hashing parity
+    const auto tmp_repo = std::filesystem::temp_directory_path() / "avatar_one_pipeline_hash_test";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_repo, ec);
+    std::filesystem::create_directories(tmp_repo / "data/derived/editor", ec);
+    std::filesystem::create_directories(tmp_repo / "python/src/avatar_one/sdk/nn", ec);
+    {
+        std::ofstream f(tmp_repo / "python/src/avatar_one/sdk/nn/refine.py", std::ios::binary);
+        f << "# synthetic refine\n";
+    }
+    {
+        std::ofstream ckpt(tmp_repo / "data/derived/editor/fitnet_teacher.pt", std::ios::binary);
+        std::string payload(150000, '\x5A');
+        payload[0] = 'A';
+        payload[65535] = 'B';
+        payload[75000] = 'M';  // middle byte (outside head/tail 64 KB)
+        payload[149999] = 'Z';
+        ckpt.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+    }
+    const std::string cpp_tmp = computePipelineFingerprint(tmp_repo.string());
+    const std::string py_tmp = runPyHash(tmp_repo.string());
+    CHECK(cpp_tmp.size() == 16);
+    CHECK(cpp_tmp == py_tmp);
+
+    // Mutating the last byte (in tail 64 KB) must change the fingerprint identically in both
+    {
+        std::fstream ckpt(tmp_repo / "data/derived/editor/fitnet_teacher.pt", std::ios::in | std::ios::out | std::ios::binary);
+        ckpt.seekp(149999);
+        ckpt.put('Y');
+    }
+    const std::string cpp_tmp2 = computePipelineFingerprint(tmp_repo.string());
+    const std::string py_tmp2 = runPyHash(tmp_repo.string());
+    CHECK(cpp_tmp2 != cpp_tmp);
+    CHECK(cpp_tmp2 == py_tmp2);
+
+    std::filesystem::remove_all(tmp_repo, ec);
 }

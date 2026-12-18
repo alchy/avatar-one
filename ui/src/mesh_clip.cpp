@@ -2,6 +2,7 @@
 // @purpose   Binary ITHM v1 reader for preview_mesh.bin + preview_mesh.json (real-time 3D UV avatar).
 // @depends   io, core
 #include "avatar_one/mesh_clip.h"
+#include "avatar_one/contracts.h"
 
 #include <nlohmann/json.hpp>
 
@@ -102,37 +103,47 @@ bool MeshClip::load(const std::string& bin_path, const std::string& json_path) {
     if (std::ifstream mfs(meta_path); mfs) {
         std::ostringstream oss;
         oss << mfs.rdbuf();
+        bool invalid_format = false;
         try {
             const auto j = nlohmann::json::parse(oss.str());
             if (j.is_object()) {
-                if (j.contains("texture_path") && j["texture_path"].is_string()) {
-                    tex_path = j["texture_path"].get<std::string>();
-                } else if (j.contains("texture_file") && j["texture_file"].is_string()) {
-                    tex_path = j["texture_file"].get<std::string>();
+                if (j.contains("format") &&
+                    (!j["format"].is_string() || j["format"].get<std::string>() != contracts::kMeshFormat)) {
+                    invalid_format = true;
                 }
-                if (j.contains("bump_texture_path") && j["bump_texture_path"].is_string()) {
-                    bump_path = j["bump_texture_path"].get<std::string>();
-                }
-                if (j.contains("head_mesh_bin") && j["head_mesh_bin"].is_string()) {
-                    head_bin = j["head_mesh_bin"].get<std::string>();
-                }
-                if (j.contains("head_expr_bin") && j["head_expr_bin"].is_string()) {
-                    head_expr = j["head_expr_bin"].get<std::string>();
-                }
-                if (j.contains("eyes_mesh_bin") && j["eyes_mesh_bin"].is_string()) {
-                    eyes_bin = j["eyes_mesh_bin"].get<std::string>();
-                }
-                if (j.contains("cornea_mesh_bin") && j["cornea_mesh_bin"].is_string()) {
-                    cornea_bin = j["cornea_mesh_bin"].get<std::string>();
-                }
-                if (j.contains("hair_mesh_bin") && j["hair_mesh_bin"].is_string()) {
-                    hair_bin = j["hair_mesh_bin"].get<std::string>();
-                }
-                if (j.contains("fps") && j["fps"].is_number()) {
-                    parsed_fps = std::max(1.0f, static_cast<float>(j["fps"].get<double>()));
+                if (!invalid_format) {
+                    if (j.contains("texture_path") && j["texture_path"].is_string()) {
+                        tex_path = j["texture_path"].get<std::string>();
+                    } else if (j.contains("texture_file") && j["texture_file"].is_string()) {
+                        tex_path = j["texture_file"].get<std::string>();
+                    }
+                    if (j.contains("bump_texture_path") && j["bump_texture_path"].is_string()) {
+                        bump_path = j["bump_texture_path"].get<std::string>();
+                    }
+                    if (j.contains("head_mesh_bin") && j["head_mesh_bin"].is_string()) {
+                        head_bin = j["head_mesh_bin"].get<std::string>();
+                    }
+                    if (j.contains("head_expr_bin") && j["head_expr_bin"].is_string()) {
+                        head_expr = j["head_expr_bin"].get<std::string>();
+                    }
+                    if (j.contains("eyes_mesh_bin") && j["eyes_mesh_bin"].is_string()) {
+                        eyes_bin = j["eyes_mesh_bin"].get<std::string>();
+                    }
+                    if (j.contains("cornea_mesh_bin") && j["cornea_mesh_bin"].is_string()) {
+                        cornea_bin = j["cornea_mesh_bin"].get<std::string>();
+                    }
+                    if (j.contains("hair_mesh_bin") && j["hair_mesh_bin"].is_string()) {
+                        hair_bin = j["hair_mesh_bin"].get<std::string>();
+                    }
+                    if (j.contains("fps") && j["fps"].is_number()) {
+                        parsed_fps = std::max(1.0f, static_cast<float>(j["fps"].get<double>()));
+                    }
                 }
             }
         } catch (...) {
+        }
+        if (invalid_format) {
+            return false;
         }
     }
 

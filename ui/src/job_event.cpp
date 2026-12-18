@@ -2,6 +2,7 @@
 // @purpose   JSONL parsing for ithaca-job-events/1 and ithaca-avatar-intent/1 + live WorkflowState tracker.
 // @depends   io, core
 #include "avatar_one/job_event.h"
+#include "avatar_one/contracts.h"
 
 #include <nlohmann/json.hpp>
 
@@ -41,7 +42,7 @@ bool parseJobEventLine(const std::string& line, JobEvent& out) {
         const auto j = nlohmann::json::parse(clean);
         if (!j.is_object()) return false;
         const std::string schema = j.value("schema", std::string{});
-        if (schema != "ithaca-job-events/1") return false;
+        if (schema != contracts::kJobEventsSchema) return false;
         out = JobEvent{};
         out.schema = schema;
         out.ts = j.value("ts", 0.0);
@@ -69,7 +70,7 @@ bool parseAvatarIntentLine(const std::string& line, AvatarIntentSummary& out) {
         const auto j = nlohmann::json::parse(clean);
         if (!j.is_object()) return false;
         const std::string fmt = j.value("format", std::string{});
-        if (fmt != "ithaca-avatar-intent/1") return false;
+        if (fmt != contracts::kAvatarIntentFormat) return false;
         out = AvatarIntentSummary{};
         out.format = fmt;
         if (j.contains("turn_id")) {

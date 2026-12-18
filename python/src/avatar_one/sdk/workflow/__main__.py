@@ -764,7 +764,7 @@ def _cmd_export_preview(args) -> int:
             if av_p.resolve() != dst_tex.resolve():
                 shutil.copy2(av_p, dst_tex)
 
-    emit_event("nn.infer", "running", 0.96, f"Export 3D mesh & video overlay ({live_label})...")
+    emit_event("preview.export", "running", 0.5, f"Export 3D mesh & video overlay ({npz_path.stem if npz_path else 'demo'})...")
     payload = export_clip_preview(
         tpl, clip, out_p, gestures=gestures,
         label=npz_path.stem if npz_path else "demo",
