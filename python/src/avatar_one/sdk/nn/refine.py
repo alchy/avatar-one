@@ -572,7 +572,8 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                    img_w: float | None = None,
                    img_h: float | None = None,
                    on_progress=None,
-                   progress_every: int = 10) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                   progress_every: int = 10,
+                   anchor_init_fn=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Dvoufázové IK doladění výstupu fit-net nad segmentem → `(q_ref, R_ref, pel_ref)` v OpenCV kameře."""
     T = len(q_nn)
     if T < 2:
@@ -630,9 +631,9 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
     if steps > 0:
         q_init_np, R_sm_np, pel_ls, _pinfo = bidirectional_anchor_warmstart(
             q_init_np, R_sm_np, pel_ls, bone, uv_obs, w_obs, f_t, cx_t, cy_t, kin, solve_root_ls,
-            H=H, hpx_arr=hpx_est_np, on_progress=on_progress,
+            H=H, hpx_arr=hpx_est_np, on_progress=on_progress, anchor_init_fn=anchor_init_fn,
         )
-        if _pinfo.get("repaired", 0) > 0:
+        if _pinfo.get("repaired", 0) > 0 or anchor_init_fn is not None:
             qt0 = torch.as_tensor(q_init_np, dtype=torch.float32, device=dev)
             Rt0 = torch.as_tensor(R_sm_np, dtype=torch.float32, device=dev)
             with torch.no_grad():
@@ -807,7 +808,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         L_bal = _vertical_balance_loss(kp3, ix, fn_t, w_bal=w_bal, deadzone_m=0.04)
         L_hip_hyp, L_arm, L_twist_q = _posture_prior_losses(q, kin, standing_t=standing_t, kp3=kp3, ix=ix, fn_t=fn_t)
         L_twist_plan = _torso_twist_loss(kp3, ix, fn_t, deadzone_deg=10.0)
-        L_instab = weighted_wrist_instability_loss_torch(kp3, kin.kp_names, floor_n=fn_t, height=float(H), fps=fps)
+        L_instab = weighted_wrist_instability_loss_torch(kp3, kin.kp_names, floor_n=fn_t, height=float(H), fps=fps, obs_w=w_t)
         # Omezovač rychlosti náklonu trupu (<= max_tilt_rate_deg_s °/s) — na 3D ose trupu i přímo na páteři
         L_tilt_rate = torch.tensor(0.0, device=dev)
         if T > 1 and max_tilt_rate_deg_s > 0.0:

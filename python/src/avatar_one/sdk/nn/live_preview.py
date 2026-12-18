@@ -18,8 +18,9 @@ import torch
 
 
 _PHASE_PROGRESS: dict[str, tuple[float, float]] = {
-    "fitnet_raw": (0.10, 0.14),
-    "refine_1": (0.14, 0.42),
+    "fitnet_raw": (0.10, 0.12),
+    "balloon_init": (0.12, 0.16),
+    "refine_1": (0.16, 0.42),
     "refine_2": (0.42, 0.58),
     "lr_disambig": (0.58, 0.62),
     "sil_shape": (0.62, 0.78),

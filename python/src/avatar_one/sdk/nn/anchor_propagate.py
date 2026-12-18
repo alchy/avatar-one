@@ -180,6 +180,7 @@ def bidirectional_anchor_warmstart(
     min_bad_loss: float = 0.045,
     polish_steps: int = 12,
     on_progress=None,
+    anchor_init_fn=None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
     """Najde snímek `t*` s nejmenším lossem a opraví vadné snímky šířením vpřed i vzad.
 
@@ -201,6 +202,11 @@ def bidirectional_anchor_warmstart(
         return q_out, R_out, pel_out, {"repaired": 0, "anchor_idx": -1}
 
     anchor_idx = int(np.argmin(loss_init))
+    if anchor_init_fn is not None:
+        q_out, R_out, pel_out = anchor_init_fn(q_out, R_out, pel_out, anchor_idx)
+        loss_init = _eval_per_frame_loss(
+            q_out, R_out, pel_out, bone, uv_obs, w_obs, f_t, cx_t, cy_t, hpx, kin, H,
+        )
     best_loss = float(loss_init[anchor_idx])
     good_thr = max(float(min_bad_loss), best_loss * float(bad_ratio))
     bad_mask = loss_init > good_thr

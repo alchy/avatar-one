@@ -46,6 +46,7 @@ def predict_clip(
     progress_every: int = 10,
     video_path: str | os.PathLike | None = None,
     disambig_lr_flow: bool = True,
+    balloon_init: bool = True,
 ) -> MotionClip:
     """Spustí FitNet + Viterbi (w_r) + volitelné `refine_segment` a vrátí kanonický `MotionClip/1`.
 
@@ -120,6 +121,23 @@ def predict_clip(
             "girth": girth,
         })
 
+    balloon_info: dict = {"triggered": 0, "accepted": 0}
+    anchor_init_fn = None
+    if balloon_init and refine_steps > 0:
+        from avatar_one.sdk.nn.balloon_fit import balloon_warmstart_sequence
+
+        def _anchor_balloon(q_a, R_a, pel_a, anchor_i):
+            nonlocal balloon_info
+            q_b, R_b, pel_b, binfo = balloon_warmstart_sequence(
+                q_a, R_a, pel_a, bone, girth, fr, kp_c, w_c, f_t, cx_t, cy_t, kin,
+                masks=masks, mask_scale=float(mask_scale), mesh=mesh, H=height_m,
+                anchor_idx=anchor_i, on_progress=on_progress,
+            )
+            balloon_info = binfo
+            return q_b, R_b, pel_b
+
+        anchor_init_fn = _anchor_balloon
+
     # Vždy zarovnáme 3D kořen přes přesnou 3x3 IRLS soustavu (i pro refine_steps=0 / FitNet Fast!)
     q_sel, R_sel, pel_sel = refine_segment(
         q_sel, R_sel, pel_sel, bone, kp_c, w_c, f_t, cx_t, cy_t,
@@ -127,6 +145,7 @@ def predict_clip(
         img_w=width, img_h=height,
         on_progress=on_progress,
         progress_every=int(progress_every),
+        anchor_init_fn=anchor_init_fn,
     )
 
     lr_info: dict = {"status": "skipped", "reason": "disabled_or_no_video"}
@@ -209,6 +228,7 @@ def predict_clip(
     }
     mc.meta["silhouette_refined"] = bool(sil_done)
     mc.meta["lr_flow_disambig"] = lr_info
+    mc.meta["balloon_fit"] = balloon_info
     return mc
 
 

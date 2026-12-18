@@ -573,6 +573,7 @@ def weighted_wrist_instability_loss_torch(
     wrist_mass_frac: float = 0.12,
     fps: float = 30.0,
     lateral_accel_gain: float = 4.0,
+    obs_w: "torch.Tensor | None" = None,
 ) -> "torch.Tensor":
     """Fyzikální závaží na zápěstích + super-lineární akcelerace boční nestability (obrácené kyvadlo).
 
@@ -646,7 +647,12 @@ def weighted_wrist_instability_loss_torch(
     mw_eff = mw0 * weight_amp  # (...,)
     wl = kp3d[..., kix["wrist_l"], :]
     wr = kp3d[..., kix["wrist_r"], :]
-    c_eff = (com_num + mw_eff.unsqueeze(-1) * (wl + wr)) / (com_den + 2.0 * mw_eff).unsqueeze(-1).clamp(min=1e-6)
+    # Pozorované ruce (oranžové 2D detekce) nesmí závaží stahovat zpět k ramenům — platí jen pro nepozorované!
+    unobs_l = (1.0 - (obs_w[..., kix["wrist_l"]] / 0.45).clamp(0.0, 1.0)) if obs_w is not None else kp3d.new_ones(wl.shape[:-1])
+    unobs_r = (1.0 - (obs_w[..., kix["wrist_r"]] / 0.45).clamp(0.0, 1.0)) if obs_w is not None else kp3d.new_ones(wr.shape[:-1])
+    mw_l = mw_eff * unobs_l
+    mw_r = mw_eff * unobs_r
+    c_eff = (com_num + mw_l.unsqueeze(-1) * wl + mw_r.unsqueeze(-1) * wr) / (com_den + mw_l + mw_r).unsqueeze(-1).clamp(min=1e-6)
 
     # 2) Obrácené kyvadlo + kolizní/pádová bariéra při překročení meze stability
     d_perp = _horiz(c_eff - p_sup)
@@ -673,8 +679,8 @@ def weighted_wrist_instability_loss_torch(
     ex_wr = torch.relu(lev_r - w_dz)
     w_ref = 0.14 * scale_h
     l_wrist = 0.5 * (
-        (weight_amp * ex_wl * ex_wl * (1.0 + 2.0 * (ex_wl / w_ref).pow(2))).mean()
-        + (weight_amp * ex_wr * ex_wr * (1.0 + 2.0 * (ex_wr / w_ref).pow(2))).mean()
+        (unobs_l * weight_amp * ex_wl * ex_wl * (1.0 + 2.0 * (ex_wl / w_ref).pow(2))).mean()
+        + (unobs_r * weight_amp * ex_wr * ex_wr * (1.0 + 2.0 * (ex_wr / w_ref).pow(2))).mean()
     )
 
     # 4) Vzpřímená osa trupu (shoulder_mid nad hip_mid podél gravitace)
