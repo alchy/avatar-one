@@ -628,7 +628,9 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                    max_tilt_rate_deg_s: float = 20.0,
                    kind: str = "",
                    img_w: float | None = None,
-                   img_h: float | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                   img_h: float | None = None,
+                   on_progress=None,
+                   progress_every: int = 10) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Dvoufázové IK doladění výstupu fit-net nad segmentem → `(q_ref, R_ref, pel_ref)` v OpenCV kameře."""
     T = len(q_nn)
     if T < 2:
@@ -885,6 +887,24 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         loss.backward()
         torch.nn.utils.clip_grad_norm_([q_up_ctrl, q_leg_ctrl, drot_ctrl, pel_ctrl], 1.0)
         opt.step()
+        if on_progress is not None and (st == 0 or (st + 1) % max(1, int(progress_every)) == 0 or st == steps - 1):
+            with torch.no_grad():
+                q_snap = torch.empty((T, qt0.shape[1]), dtype=torch.float32, device=dev)
+                q_snap[:, up_idx] = B_lo @ q_up_ctrl
+                q_snap[:, leg_idx] = B_hi @ q_leg_ctrl
+                R_snap = Rt0 @ rotvec_to_R(B_lo @ drot_ctrl)
+                pel_snap = B_lo @ pel_ctrl
+                on_progress({
+                    "phase": "Refine Phase 1",
+                    "phase_id": "refine_1",
+                    "step": st + 1,
+                    "total_steps": int(steps),
+                    "loss": float(loss.item()),
+                    "q": q_snap.clamp(kin.rom_lo, kin.rom_hi).cpu().numpy().astype(np.float32),
+                    "R": R_snap.cpu().numpy().astype(np.float32),
+                    "pel": pel_snap.cpu().numpy().astype(np.float32),
+                    "bone": np.asarray(bone, dtype=np.float32),
+                })
 
     with torch.no_grad():
         q = torch.empty((T, qt0.shape[1]), dtype=torch.float32, device=dev)
@@ -971,6 +991,28 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                 loss2.backward()
                 torch.nn.utils.clip_grad_norm_([q_leg_ctrl2, dpel_ctrl2], 1.0)
                 opt2.step()
+                if on_progress is not None and (sp_ == 0 or (sp_ + 1) % max(1, int(progress_every)) == 0 or sp_ == n_pol - 1):
+                    with torch.no_grad():
+                        q_leg_s = (B_hi @ q_leg_ctrl2).clamp(kin.rom_lo[only_leg_idx], kin.rom_hi[only_leg_idx])
+                        dpel_s = B_lo @ dpel_ctrl2
+                        dpel_s = torch.stack([
+                            dpel_s[:, 0].clamp(-0.03, 0.03),
+                            dpel_s[:, 1].clamp(-0.06, 0.06),
+                            dpel_s[:, 2].clamp(-0.03, 0.03),
+                        ], dim=-1)
+                        q_snap2 = q_fix.clone()
+                        q_snap2[:, only_leg_idx] = q_leg_s
+                        on_progress({
+                            "phase": "Refine Phase 2 (foot-lock)",
+                            "phase_id": "refine_2",
+                            "step": sp_ + 1,
+                            "total_steps": int(n_pol),
+                            "loss": float(loss2.item()),
+                            "q": q_snap2.cpu().numpy().astype(np.float32),
+                            "R": R_fix.cpu().numpy().astype(np.float32),
+                            "pel": (pel_fix + dpel_s).cpu().numpy().astype(np.float32),
+                            "bone": np.asarray(bone, dtype=np.float32),
+                        })
             with torch.no_grad():
                 q_leg_f = B_hi @ q_leg_ctrl2
                 dpel_f = B_lo @ dpel_ctrl2
@@ -1012,6 +1054,8 @@ def refine_shape_silhouette(
     steps_pose: int = 18,
     n_frames: int = 18,
     lock_shape: bool = False,
+    on_progress=None,
+    progress_every: int = 6,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Dvoukolové siluetové dotažení tvaru (Kolo 2a) a pózy (Kolo 2b) přímo proti masce popředí.
 
@@ -1219,7 +1263,8 @@ def refine_shape_silhouette(
             opt_p.append({"params": [log_g], "lr": 0.04})
             opt_p.append({"params": [log_b], "lr": 0.015})
         opt_a = torch.optim.Adam(opt_p)
-        for _ in range(int(steps_shape)):
+        n_sa = int(steps_shape)
+        for st_a in range(n_sa):
             g_cur = torch.exp(log_g.clamp(lo_g, hi_g))[None].expand(n, -1)
             b_cur = (bone_base * torch.exp(log_b.clamp(lo_b, hi_b)))[None].expand(n, -1)
             sz_cur = torch.exp(log_sz.clamp(lo_z, hi_z))
@@ -1251,6 +1296,23 @@ def refine_shape_silhouette(
             opt_a.zero_grad()
             loss_a.backward()
             opt_a.step()
+            if on_progress is not None and (st_a == 0 or (st_a + 1) % max(1, int(progress_every)) == 0 or st_a == n_sa - 1):
+                with torch.no_grad():
+                    sz_snap = float(torch.exp(log_sz.clamp(lo_z, hi_z)).item())
+                    g_snap = torch.exp(log_g.clamp(lo_g, hi_g)).cpu().numpy().astype(np.float32) if not lock_shape else girth_out
+                    b_snap = (bone_base * torch.exp(log_b.clamp(lo_b, hi_b))).cpu().numpy().astype(np.float32) if not lock_shape else bone_out
+                    on_progress({
+                        "phase": "Kolo 2a (shape)",
+                        "phase_id": "sil_shape",
+                        "step": st_a + 1,
+                        "total_steps": n_sa,
+                        "loss": float(loss_a.item()),
+                        "q": q_out,
+                        "R": R_out,
+                        "pel": (pel_out * sz_snap).astype(np.float32),
+                        "bone": b_snap,
+                        "girth": g_snap,
+                    })
 
     with torch.no_grad():
         sz_f = float(torch.exp(log_sz.clamp(lo_z, hi_z)).item())
@@ -1300,7 +1362,8 @@ def refine_shape_silhouette(
             {"params": [dr_ctrl], "lr": 0.012},
             {"params": [dp_ctrl], "lr": 0.015},
         ])
-        for _ in range(int(steps_pose)):
+        n_sb = int(steps_pose)
+        for st_b in range(n_sb):
             dq_s = torch.clamp(B_sub @ dq_ctrl, min=-arm_dof_lim, max=arm_dof_lim)
             dr_s = (B_sub @ dr_ctrl).clamp(-0.12, 0.12)
             dp_s = (B_sub @ dp_ctrl).clamp(-0.06, 0.06)
@@ -1354,6 +1417,28 @@ def refine_shape_silhouette(
             loss_b.backward()
             torch.nn.utils.clip_grad_norm_([dq_ctrl, dr_ctrl, dp_ctrl], 1.0)
             opt_b.step()
+            if on_progress is not None and (st_b == 0 or (st_b + 1) % max(1, int(progress_every)) == 0 or st_b == n_sb - 1):
+                with torch.no_grad():
+                    dq_f = torch.clamp(B_sil @ dq_ctrl, min=-arm_dof_lim, max=arm_dof_lim).cpu().numpy()
+                    dr_f = (B_sil @ dr_ctrl).clamp(-0.12, 0.12)
+                    dp_f = (B_sil @ dp_ctrl).clamp(-0.06, 0.06).cpu().numpy()
+                    lo_np = mesh.k.rom_lo.cpu().numpy()
+                    hi_np = mesh.k.rom_hi.cpu().numpy()
+                    q_snap_b = np.clip(q_out + dq_f, lo_np, hi_np).astype(np.float32)
+                    R_snap_b = (torch.as_tensor(R_out, device=dev) @ rotvec_to_R(dr_f)).cpu().numpy().astype(np.float32)
+                    pel_snap_b = (pel_out + dp_f).astype(np.float32)
+                    on_progress({
+                        "phase": "Kolo 2b (silhouette)",
+                        "phase_id": "sil_pose",
+                        "step": st_b + 1,
+                        "total_steps": n_sb,
+                        "loss": float(loss_b.item()),
+                        "q": q_snap_b,
+                        "R": R_snap_b,
+                        "pel": pel_snap_b,
+                        "bone": bone_out,
+                        "girth": girth_out,
+                    })
 
         with torch.no_grad():
             dq_full = torch.clamp(B_sil @ dq_ctrl, min=-arm_dof_lim, max=arm_dof_lim).cpu().numpy()

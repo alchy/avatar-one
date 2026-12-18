@@ -42,6 +42,8 @@ def predict_clip(
     mesh=None,
     silhouette_steps: int = 18,
     lock_shape: bool = False,
+    on_progress=None,
+    progress_every: int = 10,
 ) -> MotionClip:
     """Spustí FitNet + Viterbi (w_r) + volitelné `refine_segment` a vrátí kanonický `MotionClip/1`.
 
@@ -102,11 +104,27 @@ def predict_clip(
         )
         cp_model = torch.sigmoid(out["contact"][0]).cpu().numpy() if "contact" in out else np.full((T, 4), 0.5, np.float32)
 
+    if on_progress is not None:
+        on_progress({
+            "phase": "FitNet raw",
+            "phase_id": "fitnet_raw",
+            "step": 1,
+            "total_steps": 1,
+            "loss": 0.0,
+            "q": q_sel,
+            "R": R_sel,
+            "pel": pel_sel,
+            "bone": bone,
+            "girth": girth,
+        })
+
     # Vždy zarovnáme 3D kořen přes přesnou 3x3 IRLS soustavu (i pro refine_steps=0 / FitNet Fast!)
     q_sel, R_sel, pel_sel = refine_segment(
         q_sel, R_sel, pel_sel, bone, kp_c, w_c, f_t, cx_t, cy_t,
         kin, fps=fps, contact_prob=cp_model if "contact" in out else None, steps=max(0, int(refine_steps)), H=height_m,
         img_w=width, img_h=height,
+        on_progress=on_progress,
+        progress_every=int(progress_every),
     )
 
     sil_done = False
@@ -118,6 +136,8 @@ def predict_clip(
             steps_shape=int(silhouette_steps),
             steps_pose=int(silhouette_steps),
             lock_shape=bool(lock_shape),
+            on_progress=on_progress,
+            progress_every=max(1, min(6, int(progress_every))),
         )
         sil_done = True
 
@@ -246,6 +266,10 @@ def infer_on_arrays(
     video_stem: str | None = None,
     cache_dir: str | os.PathLike | None = None,
     video_path: str | os.PathLike | None = None,
+    on_progress=None,
+    progress_every: int = 10,
+    live_dir: str | os.PathLike | None = None,
+    live_label: str = "",
 ) -> MotionClip:
     """Načte `.arrays.npz`, spustí FitNet + `refine_segment` a vrátí kanonický `MotionClip/1`."""
     torch.set_num_threads(max(1, min(int(threads), 7)))
@@ -343,12 +367,51 @@ def infer_on_arrays(
             sil_masks = None
             sil_mesh = None
 
+    progress_cb = on_progress
+    if live_dir is not None:
+        try:
+            from avatar_one.sdk.nn.live_preview import LiveIterVisualizer
+
+            viz_mesh = sil_mesh
+            if viz_mesh is None:
+                rig_p = _find_coarse_rig()
+                if rig_p is not None:
+                    from avatar_one.sdk.nn.mesh import Mesh
+
+                    viz_mesh = Mesh.from_rig(rig_p, coarse=True, device=device)
+            viz = LiveIterVisualizer(
+                live_dir,
+                clip_label=live_label or p.stem,
+                frames=fr,
+                kp2d=kp2d,
+                score=sc,
+                f_t=f_t,
+                cx_t=cx_t,
+                cy_t=cy_t,
+                kin=kin,
+                video_path=video_path,
+                masks=sil_masks,
+                mask_scale=sil_scale,
+                mesh=viz_mesh,
+            )
+
+            def _combined_progress(ev: dict) -> None:
+                meta = viz.update(ev)
+                if on_progress is not None:
+                    on_progress(meta)
+
+            progress_cb = _combined_progress
+        except Exception:
+            progress_cb = on_progress
+
     mc = predict_clip(
         kp2d, sc, f_t, cx_t, cy_t, model, kin=kin, frames=fr, fps=fps,
         width=est_w, height=est_h,
         viterbi_r=viterbi_r, refine_steps=refine_steps, R_cw=R_cw_seq, t_cw=t_cw_seq,
         masks=sil_masks, mask_scale=sil_scale, mesh=sil_mesh,
         silhouette_steps=int(silhouette_steps),
+        on_progress=progress_cb,
+        progress_every=int(progress_every),
     )
     if resolved is not None:
         tag = "+sil" if mc.meta.get("silhouette_refined") else ""

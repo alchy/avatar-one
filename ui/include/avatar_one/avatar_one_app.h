@@ -47,6 +47,8 @@ private:
     void pumpStaleRecomputeQueue();
     void applySceneModeStyles();
     void checkDiskAutoReload();
+    void pollLiveIterSnapshot();
+    void clearLiveIterSnapshot();
     void applyTabViewDefaults(int tab);
     void applyCameraPreset(int preset);
     void syncOverlayImage();
@@ -167,6 +169,21 @@ private:
     ithaca::view::ImageId head_texture_id_{};
     std::string loaded_head_render_path_;
     ithaca::view::ImageId head_render_id_{};
+
+    // Live iteration viewer during infer-nn
+    bool follow_live_compute_ = false;
+    std::string live_iter_dir_;
+    std::filesystem::file_time_type live_iter_mtime_{};
+    bool has_live_iter_mtime_ = false;
+    ithaca::view::ImageId live_iter_image_id_{};
+    std::string live_iter_phase_;
+    std::string live_iter_clip_;
+    int live_iter_step_ = 0;
+    int live_iter_total_ = 0;
+    float live_iter_progress_ = 0.0f;
+    float live_iter_iou_ = 0.0f;
+    float live_iter_kp_err_ = 0.0f;
+    int live_iter_seq_ = 0;
 };
 
 }  // namespace avatar_one::ui

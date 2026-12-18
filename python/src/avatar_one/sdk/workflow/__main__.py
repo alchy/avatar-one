@@ -764,6 +764,7 @@ def _cmd_export_preview(args) -> int:
             if av_p.resolve() != dst_tex.resolve():
                 shutil.copy2(av_p, dst_tex)
 
+    emit_event("nn.infer", "running", 0.96, f"Export 3D mesh & video overlay ({live_label})...")
     payload = export_clip_preview(
         tpl, clip, out_p, gestures=gestures,
         label=npz_path.stem if npz_path else "demo",
@@ -797,12 +798,44 @@ def _cmd_infer_nn(args) -> int:
     npz_path = pathlib.Path(args.arrays) if args.arrays else None
     ckpt_path = find_default_checkpoint(args.ckpt if args.ckpt else None)
     ckpt_label = ckpt_path.name if ckpt_path else "untrained"
-    emit_event("infer.init", "running", 0.1,
-               f"FitNet inference ({npz_path.stem if npz_path else 'demo'}, ckpt={ckpt_label}, refine={args.refine})")
+    out_p = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "preview_frames.json")
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+
+    video_stem = None
+    if getattr(args, "video", ""):
+        video_stem = pathlib.Path(args.video).stem
+    elif npz_path and npz_path.is_file():
+        meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
+        video_stem = meta_dir.name
+    live_label = f"{video_stem}/{npz_path.stem}" if (video_stem and npz_path) else (npz_path.stem if npz_path else "demo")
+
+    emit_event("infer.init", "running", 0.08,
+               f"FitNet inference ({live_label}, ckpt={ckpt_label}, refine={args.refine})")
     if npz_path and npz_path.is_file():
+        use_live = not bool(getattr(args, "no_live_preview", False))
+
+        def _on_infer_progress(meta: dict) -> None:
+            phase = str(meta.get("phase", "Infer"))
+            st = int(meta.get("step", 1))
+            tot = int(meta.get("total_steps", 1))
+            prog = float(meta.get("progress", 0.5))
+            iou = float(meta.get("iou_pct", 0.0))
+            kpe = float(meta.get("kp_err_px", 0.0))
+            emit_event(
+                "nn.infer",
+                "running",
+                prog,
+                f"{phase} [{st}/{tot}] · IoU {iou:.1f}% · kp {kpe:.1f}px",
+                {"iou_pct": iou, "kp_err_px": kpe, "step": st, "total_steps": tot},
+            )
+
         clip = infer_on_arrays(
             npz_path, ckpt_path=ckpt_path, refine_steps=args.refine, threads=2, template=tpl,
             video_path=getattr(args, "video", "") or None,
+            on_progress=_on_infer_progress,
+            progress_every=int(getattr(args, "progress_every", 10) or 10),
+            live_dir=out_p.parent if use_live else None,
+            live_label=live_label,
         )
         label = f"{npz_path.stem} (FitNet {ckpt_path.stem if ckpt_path else 'init'})"
     else:
@@ -810,18 +843,10 @@ def _cmd_infer_nn(args) -> int:
         clip.solver = "fitnet/1+demo"
         label = "demo (FitNet)"
     gestures = extract_gestures_from_clip(tpl, clip)["gestures"]
-    out_p = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "preview_frames.json")
-    out_p.parent.mkdir(parents=True, exist_ok=True)
 
     from avatar_one.sdk.runtime.preview import export_clip_preview, resolve_body_shape
 
     # Tvar těla pro přesný DQS mesh: 1) explicitní --body-shape, 2) sjednocené body_shape.json pro dané video, 3) FitNet odhad
-    video_stem = None
-    if getattr(args, "video", ""):
-        video_stem = pathlib.Path(args.video).stem
-    elif npz_path and npz_path.is_file():
-        meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
-        video_stem = meta_dir.name
 
     extra_dirs: list[pathlib.Path] = []
     if npz_path and npz_path.is_file():
@@ -851,6 +876,7 @@ def _cmd_infer_nn(args) -> int:
         girth_shape = np.asarray(fs["girth_vec"], dtype=np.float32)
         bs_src = "fitnet+sil" if clip.meta.get("silhouette_refined") else "fitnet"
 
+    emit_event("nn.infer", "running", 0.96, f"Export 3D mesh & video overlay ({live_label})...")
     payload = export_clip_preview(
         tpl, clip, out_p, gestures=gestures, label=label,
         arrays_npz=npz_path,
@@ -1017,6 +1043,8 @@ def main() -> None:
     p_in.add_argument("--ckpt", type=str, default="", help="Volitelná cesta k .pt checkpointu FitNet")
     p_in.add_argument("--refine", type=int, default=35, help="Kroky refine.py (0 = surový FitNet)")
     p_in.add_argument("--out", type=str, default="", help="Výstupní preview_frames.json")
+    p_in.add_argument("--progress-every", type=int, default=10, help="Interval živého náhledu iterací (kroky)")
+    p_in.add_argument("--no-live-preview", action="store_true", help="Vypnout průběžné ukládání live_iter.png/json")
 
     p_hd = sub.add_parser("fit-head", help="Multi-view fit 3D hlavy (+ volitelný 4K UV bake)")
     p_hd.add_argument("--meta-dir", type=str, default="")

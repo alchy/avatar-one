@@ -236,6 +236,10 @@ void AvatarOneApp::releaseImages() {
         head_render_id_ = {};
         loaded_head_render_path_.clear();
     }
+    if (live_iter_image_id_.valid()) {
+        services_.images().release(live_iter_image_id_);
+        live_iter_image_id_ = {};
+    }
     if (body_uv_tex_id_.valid()) {
         services_.images().release(body_uv_tex_id_);
         body_uv_tex_id_ = {};
@@ -1119,11 +1123,28 @@ void AvatarOneApp::cycleAvatar(bool busy) {
 
 void AvatarOneApp::startAction(const std::string& tag, const std::vector<std::string>& args) {
     if (runner_.running()) return;
+    clearLiveIterSnapshot();
     active_action_tag_ = tag;
     active_action_label_ = actionDisplayName(tag);
     active_job_step_ = selected_tab_;
     job_start_time_ = last_time_;
     last_failed_tag_.clear();
+    if (tag == "infer-nn") {
+        std::string out_arg;
+        for (size_t i = 0; i + 1 < args.size(); ++i) {
+            if (args[i] == "--out") {
+                out_arg = args[i + 1];
+                break;
+            }
+        }
+        const std::filesystem::path out_p = out_arg.empty()
+            ? std::filesystem::path(preview_json_path_)
+            : std::filesystem::path(out_arg);
+        live_iter_dir_ = out_p.parent_path().string();
+        std::error_code ec;
+        std::filesystem::remove(std::filesystem::path(live_iter_dir_) / "live_iter.json", ec);
+        std::filesystem::remove(std::filesystem::path(live_iter_dir_) / "live_iter.png", ec);
+    }
     (void)runner_.startAsync(args);
     was_running_ = runner_.running();
 }
@@ -1194,7 +1215,68 @@ void AvatarOneApp::reloadOutputsFromDisk() {
     }
 }
 
+void AvatarOneApp::clearLiveIterSnapshot() {
+    if (live_iter_image_id_.valid()) {
+        services_.images().release(live_iter_image_id_);
+        live_iter_image_id_ = {};
+    }
+    live_iter_dir_.clear();
+    has_live_iter_mtime_ = false;
+    live_iter_phase_.clear();
+    live_iter_clip_.clear();
+    live_iter_step_ = 0;
+    live_iter_total_ = 0;
+    live_iter_progress_ = 0.0f;
+    live_iter_iou_ = 0.0f;
+    live_iter_kp_err_ = 0.0f;
+    live_iter_seq_ = 0;
+}
+
+void AvatarOneApp::pollLiveIterSnapshot() {
+    if (!runner_.running() || active_action_tag_ != "infer-nn" || live_iter_dir_.empty()) {
+        return;
+    }
+    std::error_code ec;
+    const std::filesystem::path meta_p = std::filesystem::path(live_iter_dir_) / "live_iter.json";
+    if (!std::filesystem::exists(meta_p, ec)) {
+        return;
+    }
+    const auto mt = std::filesystem::last_write_time(meta_p, ec);
+    if (ec || (has_live_iter_mtime_ && mt == live_iter_mtime_)) {
+        return;
+    }
+    try {
+        std::ifstream f(meta_p);
+        if (!f.is_open()) return;
+        const auto j = nlohmann::json::parse(f);
+        if (!j.is_object()) return;
+        const int seq = j.value("seq", 0);
+        if (seq <= 0) return;
+        const std::string img_path = j.value("image_path", (std::filesystem::path(live_iter_dir_) / "live_iter.png").string());
+        if (!std::filesystem::exists(img_path, ec)) return;
+        auto res = services_.images().load(img_path);
+        if (!res.ok()) return;
+        if (live_iter_image_id_.valid()) {
+            services_.images().release(live_iter_image_id_);
+        }
+        live_iter_image_id_ = res.value();
+        live_iter_mtime_ = mt;
+        has_live_iter_mtime_ = true;
+        live_iter_seq_ = seq;
+        live_iter_phase_ = j.value("phase", std::string{});
+        live_iter_clip_ = j.value("clip_label", std::string{});
+        live_iter_step_ = j.value("step", 0);
+        live_iter_total_ = j.value("total_steps", 0);
+        live_iter_progress_ = j.value("progress", 0.0f);
+        live_iter_iou_ = j.value("iou_pct", 0.0f);
+        live_iter_kp_err_ = j.value("kp_err_px", 0.0f);
+    } catch (...) {
+        // Ignore transient partial read
+    }
+}
+
 void AvatarOneApp::checkDiskAutoReload() {
+    pollLiveIterSnapshot();
     std::error_code ec;
     bool changed = false;
     if (std::filesystem::exists(preview_json_path_, ec)) {
@@ -1293,6 +1375,7 @@ void AvatarOneApp::onJobFinished() {
             reloadMesh3DFromDisk();
         }
     }
+    clearLiveIterSnapshot();
     active_action_tag_.clear();
 }
 
@@ -1439,7 +1522,8 @@ void AvatarOneApp::onFrameBegin(const FrameInfo& frame) {
             }
         }
     }
-    if (frame.time - last_mtime_check_time_ >= 0.4) {
+    const double reload_interval = (runner_.running() && active_action_tag_ == "infer-nn") ? 0.20 : 0.40;
+    if (frame.time - last_mtime_check_time_ >= reload_interval) {
         last_mtime_check_time_ = frame.time;
         checkDiskAutoReload();
     }
@@ -2326,10 +2410,18 @@ void AvatarOneApp::drawLiveProgressMonitor(Ui& ui, Box box, const WorkflowState&
             std::snprintf(top_txt, sizeof(top_txt), "COMPUTING: %s  |  working...  |  %.1fs",
                           active_action_label_.c_str(), elapsed);
         }
+        const bool can_follow_live = (active_action_tag_ == "infer-nn");
+        const float text_right_margin = can_follow_live ? 262.f : 150.f;
         const std::string detail = activeStageDetail(snap);
-        c.textFit({banner.x + 38.f, banner.y + 6.f}, top_txt, w - 150.f, Ink::Text, Font::Label, Align::Left);
-        c.textFit({banner.x + 38.f, banner.y + 23.f}, detail.c_str(), w - 150.f, Ink::Apricot, Font::Label, Align::Left);
+        c.textFit({banner.x + 38.f, banner.y + 6.f}, top_txt, w - text_right_margin, Ink::Text, Font::Label, Align::Left);
+        c.textFit({banner.x + 38.f, banner.y + 23.f}, detail.c_str(), w - text_right_margin, Ink::Apricot, Font::Label, Align::Left);
 
+        if (can_follow_live) {
+            ui.place({banner.x + banner.w - 220.f, banner.y + 8.f, 110.f, 26.f});
+            if (ui.button("btn_follow_live", follow_live_compute_ ? "Live: ON" : "Live: OFF").clicked) {
+                follow_live_compute_ = !follow_live_compute_;
+            }
+        }
         ui.place({banner.x + banner.w - 104.f, banner.y + 8.f, 96.f, 26.f});
         if (ui.button("btn_cancel", "Cancel Job").clicked) {
             runner_.cancel();
@@ -2618,7 +2710,45 @@ void AvatarOneApp::draw(Ui& ui) {
         !mesh_clip_.empty();
     const bool has_video_panel = !force_head_2d_inspector && overlay_image_id_.valid();
 
-    if (preview_clip_.empty() && busy) {
+    const bool is_live_infer = busy && active_action_tag_ == "infer-nn";
+    const bool selected_is_computing =
+        is_live_infer &&
+        (preview_clip_.empty() ||
+         active_recompute_clip_idx_ < 0 ||
+         active_recompute_clip_idx_ == catalog_.selected_index);
+    const bool show_live_iter =
+        !force_head_2d_inspector &&
+        is_live_infer &&
+        live_iter_image_id_.valid() &&
+        (selected_is_computing || follow_live_compute_);
+
+    if (show_live_iter) {
+        Canvas& lc = ui.canvas("live_iter_viewport", preview_box);
+        lc.rect(preview_box, Ink::Panel, 6.f);
+        lc.frame(preview_box, Ink::Apricot, 6.f, 1.5f);
+
+        const float hdr_h = 30.f;
+        const float ftr_h = 22.f;
+        const Box hdr_box{preview_box.x + 6.f, preview_box.y + 5.f, preview_box.w - 12.f, hdr_h};
+        const Box img_box{preview_box.x + 6.f, preview_box.y + hdr_h + 6.f, preview_box.w - 12.f,
+                          std::max(60.f, preview_box.h - hdr_h - ftr_h - 14.f)};
+        const Box ftr_box{preview_box.x + 6.f, preview_box.y + preview_box.h - ftr_h - 4.f, preview_box.w - 12.f, ftr_h};
+
+        const float pulse = 0.55f + 0.45f * std::sin(static_cast<float>(last_time_) * 6.0f);
+        lc.circle({hdr_box.x + 10.f, hdr_box.y + 13.f}, 5.f, Paint(Ink::Apricot, pulse));
+        char live_hdr[220];
+        std::snprintf(live_hdr, sizeof(live_hdr), "LIVE: %s  |  %s [%d/%d]  |  IoU %.1f%% · kp %.1fpx",
+                      live_iter_clip_.empty() ? active_action_label_.c_str() : live_iter_clip_.c_str(),
+                      live_iter_phase_.c_str(), live_iter_step_, live_iter_total_,
+                      live_iter_iou_, live_iter_kp_err_);
+        lc.textFit({hdr_box.x + 22.f, hdr_box.y + 6.f}, live_hdr, hdr_box.w - 28.f, Ink::Text, Font::Label, Align::Left);
+
+        ui.image(live_iter_image_id_, img_box, ithaca::view::ImageFit::Contain);
+
+        lc.textFit({ftr_box.x + 4.f, ftr_box.y + 3.f},
+                   "Blue = Video GT contour  |  Green = 3D Mesh fit  |  Yellow = Skeleton  |  Orange = 2D keypoints",
+                   ftr_box.w - 8.f, Ink::Hint, Font::Label, Align::Center);
+    } else if (preview_clip_.empty() && busy) {
         Canvas& lc = ui.canvas("loading_placeholder", preview_box);
         lc.rect(preview_box, Ink::Panel, 6.f);
         lc.frame(preview_box, Ink::Apricot, 6.f, 1.5f);
