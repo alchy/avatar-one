@@ -1,4 +1,4 @@
-"""CLI export, import, bake, and neural motion handlers for avatar_one.sdk.workflow."""
+"""CLI export and video import handlers for avatar_one.sdk.workflow."""
 
 from __future__ import annotations
 
@@ -191,100 +191,9 @@ def _cmd_export_glb(args) -> int:
     return 0
 
 
-def _cmd_bake_body(args) -> int:
-    import cv2
-    import numpy as np
-    from avatar_one.sdk.fit.texture.body_bake import bake_body_texture, generate_body_bump_map
-    from avatar_one.sdk.runtime.preview import _find_base_rig, _find_video_for_meta, resolve_body_shape
-
-    tpl = _default_template()
-    rig = _find_base_rig()
-    if rig is None:
-        emit_event("bake.error", "error", 1.0, "nenalezen base_rig.npz")
-        return 1
-    npz_path = pathlib.Path(args.arrays) if args.arrays else (
-        REPO.parent / "ithaca-avatar3" / "data" / "derived" / "avatar" / "meta" / "101-shortclip-pose-mode" / "segments" / "0-105.arrays.npz"
-    )
-    if not npz_path.is_file():
-        emit_event("bake.error", "error", 1.0, f"chybí arrays.npz: {npz_path}")
-        return 1
-    meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
-    v_found = args.video or _find_video_for_meta(meta_dir, meta_dir.name)
-    if not v_found or not pathlib.Path(v_found).is_file():
-        emit_event("bake.error", "error", 1.0, "nenalezeno zdrojové video pro UV bake")
-        return 1
-
-    emit_event("bake.init", "running", 0.15, f"zapékám 360° UV texturu celého 3D těla z {pathlib.Path(v_found).name}")
-    # Sloučíme všechny segmenty téhož videa (např. 0-105 + 105-210) pro plné 360° pokrytí předku, boků i zad!
-    seg_files = sorted(npz_path.parent.glob("*.arrays.npz")) if npz_path.parent.name == "segments" else [npz_path]
-    all_clips = [_load_clip_from_arrays_npz(sf) for sf in seg_files]
-    all_cams: list = []
-    for sf, cl in zip(seg_files, all_clips):
-        c_s, _, _, _ = _build_cameras_and_kp2d(tpl, cl, sf)
-        all_cams.extend(c_s)
-    from avatar_one.sdk.core import MotionClip
-    clip = MotionClip(
-        frames=np.concatenate([c.frames for c in all_clips]),
-        fps=all_clips[0].fps,
-        q=np.concatenate([c.q for c in all_clips], axis=0),
-        root_pos=np.concatenate([c.root_pos for c in all_clips], axis=0),
-        root_rot=np.concatenate([c.root_rot for c in all_clips], axis=0),
-        height=all_clips[0].height,
-        solver=all_clips[0].solver,
-    )
-    cams = all_cams
-
-    avatar_id = getattr(args, "avatar_id", "") or ""
-    project = None
-    if avatar_id:
-        from avatar_one.sdk.workflow.project import get_project
-
-        project = get_project(REPO, avatar_id)
-        bone, girth = project.load_body_shape()
-    else:
-        bone, girth, _ = resolve_body_shape(
-            base_dir=REPO / "data" / "derived" / "editor",
-            video_stem=pathlib.Path(v_found).stem,
-            strict_video=True,
-        )
-
-    cap = cv2.VideoCapture(str(v_found))
-    frames = []
-    for fn in clip.frames:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(fn))
-        ok, bgr = cap.read()
-        frames.append(bgr if (ok and bgr is not None) else np.zeros((720, 1280, 3), dtype=np.uint8))
-    cap.release()
-
-    res = bake_body_texture(rig, clip, cams, frames, bone=bone, girth=girth,
-                            resolution=int(args.resolution), n_views=int(args.views))
-    if args.out:
-        out_p = pathlib.Path(args.out)
-    elif project is not None:
-        out_p = project.body_texture_path
-    else:
-        out_p = REPO / "data" / "derived" / "editor" / "body_texture_uv.png"
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-    cv2.imwrite(str(out_p), res.texture_bgr)
-    bump_p = out_p.with_name(out_p.stem + "_bump.png")
-    cv2.imwrite(str(bump_p), generate_body_bump_map(res.texture_bgr))
-    ev_payload = {"texture_file": str(out_p), "coverage_pct": res.coverage_pct, "views_used": res.views_used}
-    if project is not None:
-        project.update_stage(
-            "bake_body",
-            "ok",
-            metrics={
-                "coverage_pct": float(res.coverage_pct),
-                "views_used": int(res.views_used),
-                "resolution": int(args.resolution),
-            },
-            source_video=str(v_found),
-        )
-        ev_payload["avatar_id"] = project.avatar_id
-    emit_event("bake.done", "ok", 1.0,
-               f"UV textura těla zapečena ({res.coverage_pct:.1f}% pokrytí, {res.views_used} pohledů) -> {out_p.name}",
-               ev_payload)
-    return 0
+from avatar_one.sdk.workflow.cli_fit import _cmd_bake_body
+from avatar_one.sdk.workflow.cli_nn import _cmd_gen_motion
+from avatar_one.sdk.workflow.cli_runtime import _cmd_demo_tour
 
 
 def _cmd_export_video(args) -> int:
@@ -402,84 +311,5 @@ def _cmd_export_video(args) -> int:
                 "width": out_W, "height": out_H, "size_kb": size_kb, "mode": mode})
     return 0
 
-
-def _cmd_gen_motion(args) -> int:
-    from avatar_one.sdk.nn import (
-        Kin,
-        MotionControlNet,
-        discover_corpus_clips,
-        find_default_motion_gen_checkpoint,
-        generate_controlled_clip,
-        load_motion_control_net,
-        train_motion_control_net,
-    )
-    from avatar_one.sdk.runtime.behavior import extract_gestures_from_clip
-    from avatar_one.sdk.runtime.preview import export_clip_preview
-
-    tpl = _default_template()
-    kin = Kin(template=tpl, device="cpu")
-    ckpt_p = find_default_motion_gen_checkpoint(args.ckpt if args.ckpt else None)
-
-    train_all = bool(getattr(args, "train_all", False))
-    if args.train_arrays or train_all:
-        idx_file = REPO / "data" / "derived" / "editor" / "clips_index.json"
-        if train_all:
-            t_paths, t_weights, t_ids = discover_corpus_clips(idx_file, extra_clips=args.train_arrays)
-        else:
-            t_paths, t_weights, t_ids = discover_corpus_clips(idx_file, extra_clips=args.train_arrays, extra_boost=3.0)
-        if not t_paths:
-            t_paths = [pathlib.Path(p) for p in (args.train_arrays or []) if p and pathlib.Path(p).is_file()]
-            t_weights = None
-            t_ids = None
-        out_ckpt = pathlib.Path(args.ckpt) if args.ckpt else (REPO / "data" / "models" / "motion_gen.pt")
-        ckpt_in = None if bool(getattr(args, "scratch", False)) else (out_ckpt if out_ckpt.is_file() else ckpt_p)
-        resume_tag = f"resume={ckpt_in.name}" if (ckpt_in and pathlib.Path(ckpt_in).is_file()) else "scratch"
-        emit_event("motion_gen.train", "running", 0.15,
-                   f"kumulativní MotionControlNet na {len(t_paths)} klipech ({args.train_steps} kroků, {resume_tag})")
-        net, tr_stats = train_motion_control_net(
-            t_paths, kin=kin, steps=int(args.train_steps),
-            ckpt_in=ckpt_in, ckpt_out=out_ckpt,
-            clip_weights=t_weights, clip_ids=t_ids, threads=2,
-        )
-        emit_event("motion_gen.train", "ok", 0.6,
-                   f"MotionControlNet uložen ({tr_stats['n_clips']} klipů, celkem {tr_stats['total_steps']} kroků, loss {tr_stats['loss_start']:.4f} -> {tr_stats['loss_end']:.4f})",
-                   tr_stats)
-    elif ckpt_p is not None:
-        net = load_motion_control_net(ckpt_p, device="cpu")
-    else:
-        net = MotionControlNet(n_dof=kin.rom_lo.shape[0]).eval()
-
-    emit_event("motion_gen.gen", "running", 0.7,
-               f"generování {args.frames} snímků (walk={args.walk_speed:.2f} m/s, turn={args.turn_rate:.2f} rad/s, arm={args.arm_l:.2f}/{args.arm_r:.2f})")
-    clip = generate_controlled_clip(
-        net, kin=kin, n_frames=int(args.frames), fps=float(args.fps),
-        walk_speed=float(args.walk_speed), turn_rate=float(args.turn_rate),
-        arm_l=float(args.arm_l), arm_r=float(args.arm_r),
-        polish_steps=int(args.polish),
-    )
-    gestures = extract_gestures_from_clip(tpl, clip)["gestures"]
-    out_p = pathlib.Path(args.out) if args.out else (REPO / "data" / "derived" / "editor" / "preview_frames.json")
-    export_clip_preview(
-        tpl, clip, out_p, gestures=gestures,
-        label=f"MotionControlNet (v={args.walk_speed:.1f}m/s, turn={args.turn_rate:.1f})",
-    )
-    meta = clip.meta or {}
-    emit_event("motion_gen.done", "ok", 1.0,
-               f"vygenerováno {clip.T} snímků (coll={meta.get('collision_mm', 0):.1f}mm, foot={meta.get('footprint_err_mm', 0):.1f}mm) -> {out_p.name}",
-               {"preview_file": str(out_p), "frames": int(clip.T),
-                "collision_mm": meta.get("collision_mm", 0.0),
-                "footprint_err_mm": meta.get("footprint_err_mm", 0.0),
-                "walk_map_score": meta.get("walk_map_score", 100.0)})
-    return 0
-
-
-def _cmd_demo_tour(args) -> int:
-    from avatar_one.sdk.workflow.editor_api import EditorController
-
-    ctl = EditorController()
-    emit_event("demo.init", "running", 0.05, f"spouštím živou demonstraci editoru (pause={args.pause}s)")
-    steps = ctl.run_demo_tour(pause_s=float(args.pause))
-    emit_event("demo.done", "ok", 1.0, f"demonstrace dokončena ({len(steps)} kroků)", {"steps": len(steps)})
-    return 0
 
 

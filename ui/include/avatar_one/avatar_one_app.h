@@ -6,15 +6,14 @@
 #include "avatar_one/editor_controls.h"
 #include "avatar_one/editor_ctl.h"
 #include "avatar_one/head_hook.h"
-#include "avatar_one/mesh_clip.h"
+#include "avatar_one/live_preview_watcher.h"
 #include "avatar_one/preview_data.h"
+#include "avatar_one/scene_viewport_3d.h"
 #include "avatar_one/workflow_runner.h"
 
 #include <ithaca/gui/app.h>
 #include <ithaca/view/app.h>
-#include <ithaca/view3d/viewport.h>
 
-#include <array>
 #include <deque>
 #include <filesystem>
 #include <memory>
@@ -45,25 +44,14 @@ private:
     bool isClipCacheFresh(const ClipEntry& c) const;
     void enqueueStaleClips();
     void pumpStaleRecomputeQueue();
-    void applySceneModeStyles();
     void checkDiskAutoReload();
-    void pollLiveIterSnapshot();
-    void clearLiveIterSnapshot();
     void applyTabViewDefaults(int tab);
-    void applyCameraPreset(int preset);
+    void openImportDialog();
     void syncOverlayImage();
-    void drawViewport3D(ithaca::view::Ui& ui, ithaca::view::Box box);
     void releaseImages();
     void pollControlApi();
     void writeControlState();
     void drawClipSelector(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
-    void drawStepVideo(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
-    void drawStepContours(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
-    void drawStepMotionFit(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
-    void drawStepHeadUV(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
-    void drawStepTrainRL(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
-    void drawStepStudio(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
-    void drawGestureController(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
     void drawLiveProgressMonitor(ithaca::view::Ui& ui, ithaca::view::Box box, const WorkflowState& snap, bool busy);
     void drawViewportComputingBadge(ithaca::view::Canvas* ov, ithaca::view::Box vp_box, const WorkflowState& snap, bool busy);
     void drawPlaybackBar(ithaca::view::Ui& ui, ithaca::view::Box box);
@@ -79,6 +67,8 @@ private:
     ExtractedGestureList gestures_;
     HeadFitSummary head_summary_;
     EditorCtl ctl_;
+    SceneViewport3D scene_vp_;
+    LivePreviewWatcher live_preview_;
 
     int selected_tab_ = 0;  // 0=Video, 1=Contours, 2=MotionFit, 3=HeadUV, 4=TrainRL, 5=Studio
     int avatar_index_ = 1;  // 0=avatar_100, 1=avatar_101, 2=avatar_102
@@ -111,39 +101,7 @@ private:
     std::string preview_mesh_bin_path_ = "data/derived/editor/preview_mesh.bin";
     std::string preview_mesh_json_path_ = "data/derived/editor/preview_mesh.json";
 
-    struct AuxMeshLayer {
-        MeshClip clip;
-        ithaca::view3d::LayerId layer_id = 0;
-        ithaca::view::ImageId tex_id{};
-        ithaca::view::ImageId bump_id{};
-        std::vector<float> frame_buf;
-    };
-
-    // Hardware-accelerated interactive 3D UV avatar viewport (ithaca::view3d)
-    std::unique_ptr<ithaca::view3d::Viewport> viewport_3d_;
-    ithaca::view3d::OrbitCamera camera_3d_;
-    ithaca::view3d::LayerId body_mesh_layer_ = 0;
-    MeshClip mesh_clip_;
-    ithaca::view::ImageId body_uv_tex_id_{};
-    ithaca::view::ImageId body_bump_tex_id_{};
-    ithaca::view3d::MeshStyle body_base_style_{};
-    std::array<AuxMeshLayer, 4> aux_layers_{};  // 0=head, 1=eyes, 2=cornea, 3=hair
-    std::array<ithaca::view3d::MeshStyle, 4> aux_base_styles_{};
-    HeadExprBlendshapes head_expr_;
-    float last_expr_jaw_ = -1.0f;
-    float last_expr_smile_ = -1.0f;
-    float last_expr_brow_ = -1.0f;
-    float last_expr_blink_ = -1.0f;
-    int camera_preset_ = 0;  // 0=Full, 1=Upper, 2=Face
-    std::vector<float> mesh_frame_buf_;
-    int last_uploaded_mesh_frame_ = -1;
-    bool last_uploaded_mesh_treadmill_ = false;
-    float last_slider_cam_yaw_ = 0.0f;
-    float last_slider_cam_pitch_ = 0.0f;
-
     ViewMode view_mode_ = ViewMode::Contour;
-    ViewMode applied_style_mode_ = ViewMode::Contour;
-    bool style_dirty_ = true;
     std::string loading_clip_label_;
     bool show_capsules_ = true;
     bool show_video_compare_ = true;
@@ -169,21 +127,6 @@ private:
     ithaca::view::ImageId head_texture_id_{};
     std::string loaded_head_render_path_;
     ithaca::view::ImageId head_render_id_{};
-
-    // Live iteration viewer during infer-nn
-    bool follow_live_compute_ = true;
-    std::string live_iter_dir_;
-    std::filesystem::file_time_type live_iter_mtime_{};
-    bool has_live_iter_mtime_ = false;
-    ithaca::view::ImageId live_iter_image_id_{};
-    std::string live_iter_phase_;
-    std::string live_iter_clip_;
-    int live_iter_step_ = 0;
-    int live_iter_total_ = 0;
-    float live_iter_progress_ = 0.0f;
-    float live_iter_iou_ = 0.0f;
-    float live_iter_kp_err_ = 0.0f;
-    int live_iter_seq_ = 0;
 };
 
 }  // namespace avatar_one::ui

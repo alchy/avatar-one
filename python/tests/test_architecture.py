@@ -12,11 +12,9 @@ MAX_NEW_FILE_LINES = 800
 
 # Explicitní allowlist existujících větších souborů (nesmí dál růst nad aktuální strop).
 MONOLITH_LINE_ALLOWLIST: dict[str, int] = {
-    "sdk/fit/physics_losses.py": 2310,
     "sdk/fit/spacetime.py": 1510,
     "sdk/nn/refine.py": 1427,
     "sdk/runtime/preview.py": 1179,
-    "sdk/workflow/__main__.py": 1175,
     "sdk/head_bridge/spline_stitch.py": 1044,
     "sdk/fit/texture/body_bake.py": 932,
     "sdk/head_bridge/graft.py": 915,
