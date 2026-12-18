@@ -2,7 +2,41 @@
 
 from __future__ import annotations
 
+import numpy as np
 import torch
+
+
+def _smooth_1d_tridiag(x: np.ndarray, lam: float) -> np.ndarray:
+    T = len(x)
+    if T < 3 or lam <= 0:
+        return x.copy()
+    A = np.zeros((T, T), dtype=np.float64)
+    A[0, 0] = 1.0 + lam
+    A[0, 1] = -lam
+    A[-1, -1] = 1.0 + lam
+    A[-1, -2] = -lam
+    for t in range(1, T - 1):
+        A[t, t - 1] = -lam
+        A[t, t] = 1.0 + 2.0 * lam
+        A[t, t + 1] = -lam
+    return np.linalg.solve(A, x.astype(np.float64)).astype(np.float32)
+
+
+def _smooth_R_geodesic(R_in: np.ndarray, lam: float = 15.0, iters: int = 4) -> np.ndarray:
+    """Geodetické C² vyhlazení posloupnosti rotací R (T,3,3) na SO(3) (z ithaca-avatar4)."""
+    from scipy.spatial.transform import Rotation as _Rot
+    T = len(R_in)
+    if T < 3 or lam <= 0:
+        return np.asarray(R_in, dtype=np.float32).copy()
+    R = np.asarray(R_in, dtype=np.float64).copy()
+    for _ in range(iters):
+        R_rel = np.einsum("nji,njk->nik", R[:-1], R[1:])
+        w = _Rot.from_matrix(R_rel).as_rotvec()
+        cum = np.vstack([np.zeros((1, 3)), np.cumsum(w, axis=0)])
+        cum_sm = _smooth_1d_tridiag(cum, lam=lam).astype(np.float64)
+        delta = cum_sm - cum
+        R = np.einsum("nij,njk->nik", R, _Rot.from_rotvec(delta).as_matrix())
+    return R.astype(np.float32)
 
 
 def _bspline_basis(T: int, stride: int = 5, device="cpu") -> torch.Tensor:
@@ -34,4 +68,4 @@ def _fit_ctrl(B: torch.Tensor, y: torch.Tensor, lam: float = 1e-3) -> torch.Tens
     return torch.linalg.solve(BtB, B.T @ y)
 
 
-__all__ = ["_bspline_basis", "_fit_ctrl"]
+__all__ = ["_bspline_basis", "_fit_ctrl", "_smooth_1d_tridiag", "_smooth_R_geodesic"]

@@ -24,6 +24,7 @@ from avatar_one.sdk.fit.physics_losses import (
     capsule_self_collision_torch,
     weighted_wrist_instability_loss_torch,
 )
+from avatar_one.sdk.nn.anchor_propagate import bidirectional_anchor_warmstart
 from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
 from avatar_one.sdk.nn import model as FN
 
@@ -113,40 +114,7 @@ def clean_detections(
     return np.nan_to_num(kp, nan=0.0, posinf=0.0, neginf=0.0), w
 
 
-def _smooth_1d_tridiag(x: np.ndarray, lam: float) -> np.ndarray:
-    T = len(x)
-    if T < 3 or lam <= 0:
-        return x.copy()
-    A = np.zeros((T, T), dtype=np.float64)
-    A[0, 0] = 1.0 + lam
-    A[0, 1] = -lam
-    A[-1, -1] = 1.0 + lam
-    A[-1, -2] = -lam
-    for t in range(1, T - 1):
-        A[t, t - 1] = -lam
-        A[t, t] = 1.0 + 2.0 * lam
-        A[t, t + 1] = -lam
-    return np.linalg.solve(A, x.astype(np.float64)).astype(np.float32)
-
-
-def _smooth_R_geodesic(R_in: np.ndarray, lam: float = 15.0, iters: int = 4) -> np.ndarray:
-    """Geodetické C² vyhlazení posloupnosti rotací R (T,3,3) na SO(3) (z ithaca-avatar4)."""
-    from scipy.spatial.transform import Rotation as _Rot
-    T = len(R_in)
-    if T < 3 or lam <= 0:
-        return np.asarray(R_in, dtype=np.float32).copy()
-    R = np.asarray(R_in, dtype=np.float64).copy()
-    for _ in range(iters):
-        R_rel = np.einsum("nji,njk->nik", R[:-1], R[1:])
-        w = _Rot.from_matrix(R_rel).as_rotvec()
-        cum = np.vstack([np.zeros((1, 3)), np.cumsum(w, axis=0)])
-        cum_sm = _smooth_1d_tridiag(cum, lam=lam).astype(np.float64)
-        delta = cum_sm - cum
-        R = np.einsum("nij,njk->nik", R, _Rot.from_rotvec(delta).as_matrix())
-    return R.astype(np.float32)
-
-
-from avatar_one.sdk.core.bspline import _bspline_basis, _fit_ctrl
+from avatar_one.sdk.core.bspline import _bspline_basis, _fit_ctrl, _smooth_1d_tridiag, _smooth_R_geodesic
 
 
 def _lower_body_visibility(
@@ -659,6 +627,17 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
 
     hpx_est_np = _estimate_full_hpx(uv_obs, w_obs, ix, img_h=img_h) if any_cropped else None
     pel_ls = solve_root_ls(kp_loc0, uv_obs, w_obs, f_t, cx_t, cy_t, pel_fallback=pel_nn, lam_smooth=1.5, hpx_arr=hpx_est_np)
+    if steps > 0:
+        q_init_np, R_sm_np, pel_ls, _pinfo = bidirectional_anchor_warmstart(
+            q_init_np, R_sm_np, pel_ls, bone, uv_obs, w_obs, f_t, cx_t, cy_t, kin, solve_root_ls,
+            H=H, hpx_arr=hpx_est_np, on_progress=on_progress,
+        )
+        if _pinfo.get("repaired", 0) > 0:
+            qt0 = torch.as_tensor(q_init_np, dtype=torch.float32, device=dev)
+            Rt0 = torch.as_tensor(R_sm_np, dtype=torch.float32, device=dev)
+            with torch.no_grad():
+                Rw0, Pw0, sf0 = kin.fk(Rt0, torch.zeros(T, 3, device=dev), qt0, Hh, bt)
+                kp_loc0 = (kin.keypoints(Rw0, Pw0, sf0, Hh) - Pw0[:, :1]).cpu().numpy()
     X0 = kp_loc0 + pel_ls[:, None, :]
     floor_w = _standing_floor_weight(X0, q_init_np, ix, dof_ix, floor_n=fn_np, kind=kind)
     if any_cropped:
@@ -667,9 +646,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         X0, ix, fps, contact_prob=contact_prob, floor_n=fn_np, lock_standing_horiz=False
     )
     if any_cropped:
-        w_xz_np = w_xz_np * vis_lower_np[:, None]
-        w_y_np = w_y_np * vis_lower_np[:, None]
-        w_vel_np = w_vel_np * vis_lower_np[:, None]
+        w_xz_np, w_y_np, w_vel_np = w_xz_np * vis_lower_np[:, None], w_y_np * vis_lower_np[:, None], w_vel_np * vis_lower_np[:, None]
     if steps <= 0:
         return np.asarray(q_init_np, np.float32), np.asarray(R_sm_np, np.float32), pel_ls
 
