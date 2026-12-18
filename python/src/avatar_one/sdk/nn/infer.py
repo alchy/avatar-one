@@ -245,6 +245,7 @@ def infer_on_arrays(
     silhouette_steps: int = 18,
     video_stem: str | None = None,
     cache_dir: str | os.PathLike | None = None,
+    video_path: str | os.PathLike | None = None,
 ) -> MotionClip:
     """Načte `.arrays.npz`, spustí FitNet + `refine_segment` a vrátí kanonický `MotionClip/1`."""
     torch.set_num_threads(max(1, min(int(threads), 7)))
@@ -285,44 +286,58 @@ def infer_on_arrays(
     est_w = max(64.0, float(np.median(cx_t)) * 2.0)
     est_h = max(64.0, float(np.median(cy_t)) * 2.0)
 
-    # Volitelné siluetové dotažení (Kolo 2a/2b) proti předpočítané masce popředí
+    # Volitelné siluetové dotažení (Kolo 2a/2b): priorita 1 = cache (`masks.npz`), priorita 2 = ONNX fallback pro vzorkované snímky
     sil_masks: dict[int, np.ndarray] | None = None
     sil_scale = 1.0
     sil_mesh = None
     if refine_steps > 0 and silhouette_steps > 0:
         try:
-            from avatar_one.sdk.nn.masks import filter_disconnected_by_pose, find_mask_cache
+            from avatar_one.sdk.nn.masks import extract_foreground_masks, filter_disconnected_by_pose, find_mask_cache
             from avatar_one.sdk.nn.mesh import Mesh
 
-            stem = video_stem or (p.parent.parent.name if p.parent.name == "segments" else p.parent.name)
+            stem = video_stem or (pathlib.Path(video_path).stem if video_path else (p.parent.parent.name if p.parent.name == "segments" else p.parent.name))
             mp = find_mask_cache(stem, cache_dir=cache_dir)
             rig_p = _find_coarse_rig()
-            if mp is not None and rig_p is not None:
-                with np.load(mp, allow_pickle=False) as mz:
-                    fr_m = mz["frame"].astype(int) if "frame" in mz.files else np.arange(len(mz["mask"]), dtype=int)
-                    m_arr = mz["mask"]
-                    sil_scale = float(mz["scale"]) if "scale" in mz.files else 1.0
-                    op = mp.with_name("outline.npz")
-                    if op.is_file():
-                        oz = np.load(op, allow_pickle=True)
-                        om = oz["mask"]
-                        if len(om) >= len(m_arr):
-                            om_sub = om[:len(m_arr)]
-                            rm_cov = float(m_arr.mean())
-                            om_cov = float(om_sub.mean())
-                            mode = str(oz["mode"].item()) if "mode" in oz.files else ""
-                            lo_r = 0.20 if mode in ("temporal", "stabilized", "repair") else 0.50
-                            hi_r = 1.65 if mode == "repair" else 1.50
-                            if 0.008 <= om_cov < 0.45 and (rm_cov <= 1e-6 or lo_r * rm_cov <= om_cov <= hi_r * rm_cov):
-                                m_arr = om_sub
-                    ix_m = {int(f): i for i, f in enumerate(fr_m)}
-                    sil_masks = {}
-                    for ti, fi in enumerate(fr):
-                        if int(fi) in ix_m:
-                            mf = np.asarray(m_arr[ix_m[int(fi)]]) > 0
-                            mf = filter_disconnected_by_pose(mf, kp2d[ti], scale=sil_scale)
-                            sil_masks[int(fi)] = mf
-                if len(sil_masks) >= 2:
+            if rig_p is not None:
+                if mp is not None:
+                    with np.load(mp, allow_pickle=False) as mz:
+                        fr_m = mz["frame"].astype(int) if "frame" in mz.files else np.arange(len(mz["mask"]), dtype=int)
+                        m_arr = mz["mask"]
+                        sil_scale = float(mz["scale"]) if "scale" in mz.files else 1.0
+                        op = mp.with_name("outline.npz")
+                        if op.is_file():
+                            oz = np.load(op, allow_pickle=True)
+                            om = oz["mask"]
+                            if len(om) >= len(m_arr):
+                                om_sub = om[:len(m_arr)]
+                                rm_cov = float(m_arr.mean())
+                                om_cov = float(om_sub.mean())
+                                mode = str(oz["mode"].item()) if "mode" in oz.files else ""
+                                lo_r = 0.20 if mode in ("temporal", "stabilized", "repair") else 0.50
+                                hi_r = 1.65 if mode == "repair" else 1.50
+                                if 0.008 <= om_cov < 0.45 and (rm_cov <= 1e-6 or lo_r * rm_cov <= om_cov <= hi_r * rm_cov):
+                                    m_arr = om_sub
+                        ix_m = {int(f): i for i, f in enumerate(fr_m)}
+                        sil_masks = {}
+                        for ti, fi in enumerate(fr):
+                            if int(fi) in ix_m:
+                                mf = np.asarray(m_arr[ix_m[int(fi)]]) > 0
+                                mf = filter_disconnected_by_pose(mf, kp2d[ti], scale=sil_scale)
+                                sil_masks[int(fi)] = mf
+                # Pokud cache nepokrývá segment (např. 001-walk/0-89) a máme video, dopočítáme ONNX masky pro ~18 klíčových snímků
+                if (sil_masks is None or len(sil_masks) < max(2, min(8, T // 2))) and video_path and pathlib.Path(video_path).is_file():
+                    n_samp = min(T, 18)
+                    samp_idx = sorted({int(x) for x in np.linspace(0, T - 1, n_samp)})
+                    samp_fr = [int(fr[i]) for i in samp_idx]
+                    kp_map = {int(fr[i]): kp2d[i] for i in samp_idx}
+                    fg = extract_foreground_masks(
+                        video_path, samp_fr, max_width=480, prefer_outline=True,
+                        cache_dir=cache_dir, kp2d_by_frame=kp_map, threads=max(1, int(threads)), video_stem=stem,
+                    )
+                    if fg.masks and len(fg.masks) >= 2:
+                        sil_masks = fg.masks
+                        sil_scale = float(fg.scale)
+                if sil_masks and len(sil_masks) >= 2:
                     sil_mesh = Mesh.from_rig(rig_p, coarse=True, device=device)
         except Exception:
             sil_masks = None

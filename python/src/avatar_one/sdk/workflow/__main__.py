@@ -800,7 +800,10 @@ def _cmd_infer_nn(args) -> int:
     emit_event("infer.init", "running", 0.1,
                f"FitNet inference ({npz_path.stem if npz_path else 'demo'}, ckpt={ckpt_label}, refine={args.refine})")
     if npz_path and npz_path.is_file():
-        clip = infer_on_arrays(npz_path, ckpt_path=ckpt_path, refine_steps=args.refine, threads=2, template=tpl)
+        clip = infer_on_arrays(
+            npz_path, ckpt_path=ckpt_path, refine_steps=args.refine, threads=2, template=tpl,
+            video_path=getattr(args, "video", "") or None,
+        )
         label = f"{npz_path.stem} (FitNet {ckpt_path.stem if ckpt_path else 'init'})"
     else:
         clip = _make_demo_clip(tpl, n_frames=24)
@@ -834,6 +837,14 @@ def _cmd_infer_nn(args) -> int:
     )
     bs_src = bs_p.name if bs_p is not None else "default"
     explicit_bs = bool(getattr(args, "body_shape", ""))
+    # Odmítnout rozbitý cached body_shape.json (např. starý 001-walk.json s iou_after=0.385!)
+    if bone_shape is not None and not explicit_bs and bs_p is not None and bs_p.is_file():
+        try:
+            bs_meta = json.loads(bs_p.read_text(encoding="utf-8"))
+            if float(bs_meta.get("iou_after", 1.0)) < 0.65:
+                bone_shape, girth_shape, bs_src = None, None, "fitnet"
+        except Exception:
+            pass
     if (bone_shape is None or (not explicit_bs and clip.meta.get("silhouette_refined"))) and isinstance(clip.meta, dict) and "fitnet_shape" in clip.meta:
         fs = clip.meta["fitnet_shape"]
         bone_shape = np.asarray(fs["bone_vec"], dtype=np.float32)

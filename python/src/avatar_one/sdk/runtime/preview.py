@@ -326,9 +326,13 @@ def _rasterize_dqs_mesh(
         (u_f.max(axis=1) >= 0.0) & (u_f.min(axis=1) < float(W))
         & (v_f.max(axis=1) >= 0.0) & (v_f.min(axis=1) < float(H))
     )
-    front = (n_u[:, 2] < 0.0) & (z_min_tri > 0.15) & in_vp
+    # Do `mesh_mask` rasterizujeme bez back-face cullingu -> zadní stěna hlavy geometricky zavře oční důlky,
+    # nosní dírky i ústa, zatímco skutečné mezery mezi pažemi/trupem a nohama zůstanou zachovány.
+    all_vis = (z_min_tri > 0.15) & in_vp
+    front = (n_u[:, 2] < 0.0) & all_vis
     f_idx = np.where(front)[0]
     order = f_idx[np.argsort(-z_tri[f_idx])]
+    back_idx = np.where(all_vis & (~front))[0]
 
     light = np.array([-0.22, -0.42, -0.88], dtype=np.float32)
     light /= np.linalg.norm(light)
@@ -347,6 +351,15 @@ def _rasterize_dqs_mesh(
     shade_img = np.zeros((H, W), dtype=np.uint8)
 
     x_hi, y_hi = float(W - 1), float(H - 1)
+    for pf in pts2d[faces[back_idx]]:
+        if (pf[:, 0].min() < 0.0) or (pf[:, 0].max() > x_hi) or (pf[:, 1].min() < 0.0) or (pf[:, 1].max() > y_hi):
+            pts = _clip_poly_to_viewport(pf, W, H)
+            if len(pts) < 3:
+                continue
+        else:
+            pts = np.round(pf).astype(np.int32)
+        cv2.fillConvexPoly(mesh_mask, pts, 255)
+
     for k in range(len(order)):
         pf = tri_pts_f[k]
         if (pf[:, 0].min() < 0.0) or (pf[:, 0].max() > x_hi) or (pf[:, 1].min() < 0.0) or (pf[:, 1].max() > y_hi):
@@ -418,33 +431,29 @@ def _render_video_overlays(
     gt_masks_list: list[np.ndarray] = []
     uv_kp_scaled_list: list[np.ndarray] = []
     grays_list: list[np.ndarray] = []
-    # 0) Volitelné načtení přesných GT masek z ../ithaca-avatar4/data/nn/real/<video>/{outline.npz, masks.npz}
+    # 0) Načtení přesných GT masek: priorita 1 = cache (`data/masks/<video>` nebo `ithaca-avatar4`), priorita 2 = ONNX `u2net_human_seg`
     a4_gt_map: dict[int, np.ndarray] = {}
+    gt_src_map: dict[int, str] = {}
     try:
+        from avatar_one.sdk.nn.masks import extract_foreground_masks, extract_mask_contours, filter_disconnected_by_pose
+
         v_stem_a4 = pathlib.Path(video_path).stem
-        a4_real_dir = pathlib.Path(__file__).resolve().parents[6] / "ithaca-avatar4" / "data" / "nn" / "real" / v_stem_a4
-        mz_p = a4_real_dir / "masks.npz"
-        op_p = a4_real_dir / "outline.npz"
-        if mz_p.is_file():
-            mz = np.load(mz_p, allow_pickle=False)
-            fr_arr = mz["frame"] if "frame" in mz.files else np.arange(len(mz["mask"]))
-            m_arr = mz["mask"]
-            if op_p.is_file():
-                oz = np.load(op_p, allow_pickle=True)
-                om = oz["mask"]
-                if len(om) >= len(m_arr):
-                    om_sub = om[:len(m_arr)]
-                    rm_cov = float(m_arr.mean())
-                    om_cov = float(om_sub.mean())
-                    mode = str(oz["mode"].item()) if "mode" in oz.files else ""
-                    lo_ratio = 0.20 if mode in ("temporal", "stabilized", "repair") else 0.50
-                    hi_ratio = 1.65 if mode == "repair" else 1.50
-                    if 0.008 <= om_cov < 0.45 and (rm_cov <= 1e-6 or lo_ratio * rm_cov <= om_cov <= hi_ratio * rm_cov):
-                        m_arr = om_sub
-            for idx_m, f_id in enumerate(fr_arr):
-                a4_gt_map[int(f_id)] = m_arr[idx_m]
+        want_fr = sorted({int(f) for f in clip.frames})
+        kp2d_map: dict[int, np.ndarray] | None = None
+        if kp2d_det is not None:
+            kp2d_map = {int(clip.frames[ti]): kp2d_det[ti] for ti in range(min(clip.T, len(kp2d_det)))}
+        fg = extract_foreground_masks(
+            video_path, want_fr, max_width=max_width, prefer_outline=True,
+            kp2d_by_frame=kp2d_map, threads=4, video_stem=v_stem_a4,
+        )
+        src_lbl = "masks.npz" if fg.source == "cache" else ("ONNX-GT" if fg.source == "onnx" else "GrabCut-GT")
+        for fi_k, mf_k in fg.masks.items():
+            a4_gt_map[int(fi_k)] = mf_k
+            gt_src_map[int(fi_k)] = src_lbl
     except Exception:
+        extract_mask_contours = None  # type: ignore[assignment]
         a4_gt_map = {}
+        gt_src_map = {}
 
     try:
         for t in range(clip.T):
@@ -529,29 +538,35 @@ def _render_video_overlays(
                         cv2.circle(mask, pb, rad_px, 255, -1, lineType=cv2.LINE_AA)
 
             # Presny obrys postavy z videa (ground truth):
-            # priorita 1 = přesné masky z ../ithaca-avatar4 (outline.npz / masks.npz), priorita 2 = extract_clean_silhouette
+            # priorita 1 = cache (`masks.npz` / `outline.npz`), priorita 2 = ONNX `u2net_human_seg`, priorita 3 = GrabCut fallback
+            gt_contours_list: list[np.ndarray] = []
+            src_tag = gt_src_map.get(f_num, "GrabCut-GT")
             if f_num in a4_gt_map:
                 gm_raw = a4_gt_map[f_num]
                 gt_mask = (cv2.resize(gm_raw.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0).astype(np.uint8) * 255
                 if is_mir:
                     gt_mask = cv2.flip(gt_mask, 1)
-                cs_gt, _ = cv2.findContours(gt_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-                gt_spline = max(cs_gt, key=cv2.contourArea).reshape(-1, 2) if cs_gt else np.zeros((0, 2), dtype=np.int32)
+                if extract_mask_contours is not None:
+                    gt_contours_list = extract_mask_contours(gt_mask, min_hole_area=20.0, smooth_win=2)
+                else:
+                    cs_gt, _ = cv2.findContours(gt_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+                    gt_contours_list = [c.reshape(-1, 2).astype(np.float32) for c in cs_gt if cv2.contourArea(c) >= 20.0]
                 inter = float(np.logical_and(mask > 0, gt_mask > 0).sum())
                 union = float(np.logical_or(mask > 0, gt_mask > 0).sum())
                 iou_pct = (100.0 * inter / union) if union > 50.0 else 0.0
             elif extract_clean_silhouette is not None:
-                gt_mask, gt_spline = extract_clean_silhouette(src_img, hint_mask=mask)
+                gt_mask, gt_spline = extract_clean_silhouette(src_img, hint_mask=None)
+                if len(gt_spline) >= 8:
+                    gt_contours_list = [gt_spline.astype(np.float32)]
                 inter = float(np.logical_and(mask > 0, gt_mask > 0).sum())
                 union = float(np.logical_or(mask > 0, gt_mask > 0).sum())
                 iou_pct = (100.0 * inter / union) if union > 50.0 else 0.0
             else:
                 gt_mask = mask
-                gt_spline = np.zeros((0, 2), dtype=np.int32)
                 iou_pct = 0.0
             gt_masks_list.append((gt_mask > 0).astype(np.uint8))
 
-            # Průhledný stínovaný 3D mesh přes video + MODRÝ přesný obrys videa + ZELENÝ obrys DQS meshe
+            # Průhledný stínovaný 3D mesh přes video + MODRÝ přesný obrys videa (vč. vnitřních děr) + ZELENÝ obrys DQS meshe
             tint = img.copy()
             if clay_img is not None:
                 m_on = mask > 0
@@ -560,10 +575,12 @@ def _render_video_overlays(
                 tint[mask > 0] = (tint[mask > 0].astype(np.float32) * 0.76 + np.array([220, 180, 30], np.float32) * 0.24).astype(np.uint8)
             img = tint
 
-            if len(gt_spline) >= 8:
-                cv2.polylines(img, [gt_spline.reshape(-1, 1, 2)], True, (255, 145, 40), 2, lineType=cv2.LINE_AA)
+            if gt_contours_list:
+                polys_gt = [np.round(c).astype(np.int32).reshape(-1, 1, 2) for c in gt_contours_list if len(c) >= 3]
+                if polys_gt:
+                    cv2.polylines(img, polys_gt, True, (255, 145, 40), 2, lineType=cv2.LINE_AA)
 
-            contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            contours, _ = cv2.findContours(mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
             cv2.drawContours(img, contours, -1, (60, 235, 130), 2, lineType=cv2.LINE_AA)
 
             # Zjednodušená normalizovaná kontura pro vektorový 2D/3D náhled
@@ -606,8 +623,8 @@ def _render_video_overlays(
             frame_kp_list.append(round(med_err, 2))
             iou_txt = f" | IoU {iou_pct:.1f}%" if iou_pct > 0 else ""
             cv2.rectangle(img, (0, 0), (W, 28), (22, 26, 34), -1)
-            cv2.putText(img, f"VIDEO fr {f_num} ({clip.solver}){iou_txt}{err_txt}", (10, 19),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.48, (240, 246, 255), 1, cv2.LINE_AA)
+            cv2.putText(img, f"VIDEO fr {f_num} ({clip.solver}, {src_tag}){iou_txt}{err_txt}", (10, 19),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.46, (240, 246, 255), 1, cv2.LINE_AA)
             cv2.rectangle(img, (0, H - 22), (W, H), (22, 26, 34), -1)
             cv2.putText(img, "blue=GT spline  green=3D avatar  red=2D det", (10, H - 7),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.42, (220, 230, 240), 1, cv2.LINE_AA)
@@ -648,36 +665,43 @@ def _render_video_overlays(
                     al_img = al_full
 
                 aH, aW = al_img.shape[:2]
-                # Pravý doplňkový panel z ithaca-avatar4/video_eval.py: 32 vodorovných řezů šířky (hlava nahoře → nohy dole)
+                # Pravý doplňkový panel: 32 vodorovných řezů zarovnaných 1:1 s [y0, y1] siluety vlevo!
+                # Vlevo modře = chybějící GT (FN), vpravo červeně = přečnívající model (FP) — horizontální posun se nevyruší.
                 sl_w = 116
                 sl_panel = np.full((aH, sl_w, 3), 14, dtype=np.uint8)
-                ys_mk = np.nonzero(m_gt.any(1))[0]
-                if len(ys_mk) >= 32:
-                    y0_m, y1_m = int(ys_mk[0]), int(ys_mk[-1])
-                    hp_m = max(1, y1_m - y0_m)
-                    cx_bar = sl_w // 2
-                    cv2.line(sl_panel, (cx_bar, 6), (cx_bar, aH - 6), (65, 70, 80), 1)
-                    for k_s in range(32):
-                        r_s = slice(int(y0_m + k_s * hp_m / 32), int(y0_m + (k_s + 1) * hp_m / 32) + 1)
-                        a_row = m_fit[r_s].any(0)
-                        m_row = m_gt[r_s].any(0)
-                        wa = (int(np.nonzero(a_row)[0][-1] - np.nonzero(a_row)[0][0] + 1)) if a_row.any() else 0
-                        wm = (int(np.nonzero(m_row)[0][-1] - np.nonzero(m_row)[0][0] + 1)) if m_row.any() else 0
-                        diff_pct = 100.0 * (wa - wm) / hp_m  # + = model širší (červená), - = užší (modrá)
-                        by0 = int(6 + k_s * (aH - 12) / 32)
-                        by1 = max(by0 + 1, int(6 + (k_s + 1) * (aH - 12) / 32) - 1)
-                        bw_px = int(round(np.clip(diff_pct / 12.0, -1.0, 1.0) * (sl_w * 0.44)))
-                        if abs(diff_pct) <= 1.8:
-                            cv2.rectangle(sl_panel, (cx_bar - 3, by0), (cx_bar + 3, by1), (110, 110, 110), -1)
-                        elif bw_px > 0:
-                            cv2.rectangle(sl_panel, (cx_bar, by0), (cx_bar + bw_px, by1), (40, 40, 230), -1)
-                        else:
-                            cv2.rectangle(sl_panel, (cx_bar + bw_px, by0), (cx_bar, by1), (230, 120, 40), -1)
+                y0_sl = y0 if len(ys_u) >= 20 else 0
+                y1_sl = y1 if len(ys_u) >= 20 else H
+                span_sl = max(1, y1_sl - y0_sl)
+                cx_bar = sl_w // 2
+                cv2.line(sl_panel, (cx_bar, 0), (cx_bar, aH - 1), (65, 70, 80), 1)
+                hp_ref = max(float(span_sl), 24.0)
+                for k_s in range(32):
+                    ry0 = int(y0_sl + k_s * span_sl / 32)
+                    ry1 = max(ry0 + 1, int(y0_sl + (k_s + 1) * span_sl / 32))
+                    mf_s = m_fit[ry0:ry1]
+                    mg_s = m_gt[ry0:ry1]
+                    if not (mf_s.any() or mg_s.any()):
+                        continue
+                    sh_s = max(1.0, float(ry1 - ry0))
+                    fn_pct = 100.0 * float((mg_s & (~mf_s)).sum()) / (sh_s * hp_ref)
+                    fp_pct = 100.0 * float((mf_s & (~mg_s)).sum()) / (sh_s * hp_ref)
+                    by0 = int(k_s * aH / 32)
+                    by1 = max(by0 + 1, int((k_s + 1) * aH / 32) - 1)
+                    if fn_pct <= 1.2 and fp_pct <= 1.2:
+                        cv2.rectangle(sl_panel, (cx_bar - 3, by0), (cx_bar + 3, by1), (110, 110, 110), -1)
+                    else:
+                        if fn_pct > 1.2:
+                            bw_fn = int(round(np.clip(fn_pct / 12.0, 0.0, 1.0) * (sl_w * 0.44)))
+                            if bw_fn >= 1:
+                                cv2.rectangle(sl_panel, (cx_bar - bw_fn, by0), (cx_bar, by1), (230, 120, 40), -1)
+                        if fp_pct > 1.2:
+                            bw_fp = int(round(np.clip(fp_pct / 12.0, 0.0, 1.0) * (sl_w * 0.44)))
+                            if bw_fp >= 1:
+                                cv2.rectangle(sl_panel, (cx_bar, by0), (cx_bar + bw_fp, by1), (40, 40, 230), -1)
                 cv2.putText(sl_panel, "32 rezu", (6, 14), cv2.FONT_HERSHEY_SIMPLEX, 0.36, (185, 195, 210), 1, cv2.LINE_AA)
                 body_comb = np.hstack([al_img, sl_panel])
                 cW = body_comb.shape[1]
                 hdr_bar = np.full((24, cW, 3), 18, dtype=np.uint8)
-                src_tag = "avatar4-GT" if f_num in a4_gt_map else "auto-GT"
                 cv2.putText(hdr_bar, f"OBRYS fr {f_num} ({clip.solver}, {src_tag}){iou_txt}{err_txt}", (6, 17),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.42, (235, 245, 255), 1, cv2.LINE_AA)
                 leg_bar = np.full((24, cW, 3), 25, dtype=np.uint8)

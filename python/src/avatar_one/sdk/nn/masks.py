@@ -77,11 +77,13 @@ def find_u2net_onnx(onnx_path: str | os.PathLike | None = None) -> pathlib.Path 
     return None
 
 
-def _clean_largest_component(mask_u8: np.ndarray) -> np.ndarray:
-    """Morfologické vyčištění + ponechání největší souvislé oblasti (zachovává vnitřní díry)."""
-    k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+def _clean_largest_component(mask_u8: np.ndarray, close_ksize: int = 3) -> np.ndarray:
+    """Morfologické vyčištění + ponechání největší souvislé oblasti (zachovává vnitřní díry / mezeru pod paží)."""
+    m = mask_u8
+    if close_ksize >= 3:
+        kc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (close_ksize, close_ksize))
+        m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, kc)
     k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    m = cv2.morphologyEx(mask_u8, cv2.MORPH_CLOSE, k5)
     m = cv2.morphologyEx(m, cv2.MORPH_OPEN, k3)
     n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
     if n_lbl <= 1:
@@ -160,6 +162,41 @@ def segment_person_opencv(
         if hint_mask is not None and hint_mask.shape[:2] == (H, W):
             return (hint_mask > 0), "grabcut"
         return np.zeros((H, W), dtype=bool), "grabcut"
+
+
+def extract_mask_contours(
+    mask: np.ndarray,
+    min_hole_area: float = 24.0,
+    smooth_win: int = 3,
+) -> list[np.ndarray]:
+    """Extrahuje vnější obrys i vnitřní díry (např. mezeru mezi rukou a pasem) přes `cv2.RETR_CCOMP`."""
+    m_u8 = (np.asarray(mask) > 0).astype(np.uint8) * 255
+    contours, hier = cv2.findContours(m_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    if not contours or hier is None:
+        return []
+    h0 = hier[0]
+    outer_ids = [i for i in range(len(contours)) if int(h0[i][3]) == -1]
+    if not outer_ids:
+        return []
+    best_outer = max(outer_ids, key=lambda i: cv2.contourArea(contours[i]))
+    keep_ids = [best_outer]
+    for i in range(len(contours)):
+        if int(h0[i][3]) == best_outer and cv2.contourArea(contours[i]) >= float(min_hole_area):
+            keep_ids.append(i)
+
+    out: list[np.ndarray] = []
+    w = int(smooth_win)
+    for cid in keep_ids:
+        pts = contours[cid].reshape(-1, 2).astype(np.float32)
+        if w > 0 and len(pts) >= 2 * w + 3:
+            pad = np.vstack([pts[-w:], pts, pts[:w]])
+            ker = np.ones(2 * w + 1, dtype=np.float32) / float(2 * w + 1)
+            sx = np.convolve(pad[:, 0], ker, mode="valid")
+            sy = np.convolve(pad[:, 1], ker, mode="valid")
+            pts = np.stack([sx, sy], axis=-1).astype(np.float32)
+        if len(pts) >= 3:
+            out.append(pts)
+    return out
 
 
 def extract_mask_spline(mask: np.ndarray, smooth_win: int = 7) -> np.ndarray:
@@ -266,7 +303,10 @@ def extract_foreground_masks(
     if not want:
         return ForegroundMasks({}, 1.0, (0, 0), "cache")
 
-    # 1) Rychlá cache z předpočítaných masek (pokud pokrývá všechny požadované snímky)
+    # 1) Rychlá cache z předpočítaných masek (včetně částečného zásahu — chybějící snímky dopočítá ONNX a uloží do data/masks)
+    cached_masks: dict[int, np.ndarray] = {}
+    cached_scale: float | None = None
+    cached_src: tuple[int, int] | None = None
     cache_p = find_mask_cache(stem, cache_dir=cache_dir)
     if cache_p is not None:
         try:
@@ -288,21 +328,27 @@ def extract_foreground_masks(
                         if 0.008 <= om_cov < 0.45 and (rm_cov <= 1e-6 or lo_ratio * rm_cov <= om_cov <= hi_ratio * rm_cov):
                             m_arr = om_sub
                 ix = {int(f): i for i, f in enumerate(fr_arr)}
-                if all(f in ix for f in want):
-                    sc = float(mz["scale"]) if "scale" in mz.files else 1.0
-                    out = {}
-                    for f in want:
+                sc = float(mz["scale"]) if "scale" in mz.files else 1.0
+                hit_frames = [f for f in want if f in ix]
+                if hit_frames:
+                    cached_scale = sc
+                    W0 = int(mz["W"]) if "W" in mz.files else m_arr[ix[hit_frames[0]]].shape[1]
+                    H0 = int(mz["H"]) if "H" in mz.files else m_arr[ix[hit_frames[0]]].shape[0]
+                    cached_src = (W0, H0)
+                    for f in hit_frames:
                         mf = np.asarray(m_arr[ix[f]]) > 0
                         if kp2d_by_frame is not None and f in kp2d_by_frame:
                             mf = filter_disconnected_by_pose(mf, kp2d_by_frame[f], scale=sc)
-                        out[f] = mf
-                    W0 = int(mz["W"]) if "W" in mz.files else out[want[0]].shape[1]
-                    H0 = int(mz["H"]) if "H" in mz.files else out[want[0]].shape[0]
-                    return ForegroundMasks(out, sc, (W0, H0), "cache")
+                        cached_masks[f] = mf
+                    if len(cached_masks) == len(want):
+                        return ForegroundMasks(cached_masks, sc, (W0, H0), "cache")
         except Exception:
-            pass
+            cached_masks = {}
 
+    missing = [f for f in want if f not in cached_masks]
     if not vp.is_file():
+        if cached_masks and cached_scale is not None and cached_src is not None:
+            return ForegroundMasks(cached_masks, cached_scale, cached_src, "cache")
         raise FileNotFoundError(f"Video nebylo nalezeno: {vp}")
 
     # 2) Přímý ONNX `u2net_human_seg.onnx` přes onnxruntime (pokud je k dispozici)
@@ -325,18 +371,19 @@ def extract_foreground_masks(
 
     W0 = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     H0 = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    scale = min(1.0, float(max_width) / max(W0, H0, 1))
+    scale = cached_scale if cached_scale is not None else min(1.0, float(max_width) / max(W0, H0, 1))
     W, H = max(1, int(round(W0 * scale))), max(1, int(round(H0 * scale)))
 
-    masks: dict[int, np.ndarray] = {}
+    masks: dict[int, np.ndarray] = dict(cached_masks)
+    newly_computed: dict[int, np.ndarray] = {}
     src_used = "onnx" if session is not None else "grabcut"
     try:
-        for f_idx in want:
+        for f_idx in missing:
             cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
             ok, bgr = cap.read()
             if not ok or bgr is None:
                 continue
-            im = cv2.resize(bgr, (W, H), interpolation=cv2.INTER_AREA) if scale < 1.0 else bgr
+            im = cv2.resize(bgr, (W, H), interpolation=cv2.INTER_AREA) if (bgr.shape[1] != W or bgr.shape[0] != H) else bgr
             if session is not None:
                 mf = segment_person_onnx(im, session)
                 src_used = "onnx"
@@ -345,10 +392,41 @@ def extract_foreground_masks(
                 if hm is not None and hm.shape[:2] != (H, W):
                     hm = cv2.resize((hm > 0).astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0
                 mf, src_used = segment_person_opencv(im, hint_mask=hm)
+            newly_computed[f_idx] = mf
             if kp2d_by_frame is not None and f_idx in kp2d_by_frame:
                 mf = filter_disconnected_by_pose(mf, kp2d_by_frame[f_idx], scale=scale)
             masks[f_idx] = mf
     finally:
         cap.release()
+
+    # Uložíme/sloučíme nově spočítané ONNX masky do lokální cache `data/masks/<stem>/masks.npz`
+    if session is not None and newly_computed:
+        try:
+            repo = pathlib.Path(__file__).resolve().parents[5]
+            local_cache = (pathlib.Path(cache_dir) / "masks.npz") if cache_dir else (repo / "data" / "masks" / stem / "masks.npz")
+            local_cache.parent.mkdir(parents=True, exist_ok=True)
+            merged: dict[int, np.ndarray] = {}
+            if local_cache.is_file():
+                try:
+                    with np.load(local_cache, allow_pickle=False) as old:
+                        old_fr = old["frame"].astype(int)
+                        old_m = old["mask"]
+                        if len(old_m) > 0 and old_m.shape[1:] == (H, W):
+                            for fi_o, mo in zip(old_fr, old_m):
+                                merged[int(fi_o)] = (np.asarray(mo) > 0)
+                except Exception:
+                    merged = {}
+            for fi_n, mn in newly_computed.items():
+                if mn.shape == (H, W):
+                    merged[int(fi_n)] = (mn > 0)
+            if merged:
+                s_fr = sorted(merged.keys())
+                m_stack = np.stack([merged[k] for k in s_fr], axis=0).astype(bool)
+                tmp_p = local_cache.with_name("masks.tmp.npz")
+                np.savez_compressed(tmp_p, frame=np.asarray(s_fr, dtype=np.int32), mask=m_stack,
+                                    scale=np.float32(scale), W=np.int32(W0), H=np.int32(H0))
+                tmp_p.replace(local_cache)
+        except Exception:
+            pass
 
     return ForegroundMasks(masks=masks, scale=scale, src_size=(W0, H0), source=src_used)

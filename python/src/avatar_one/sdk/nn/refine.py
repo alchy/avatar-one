@@ -698,9 +698,9 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         return np.asarray(q_init_np, np.float32), np.asarray(R_sm_np, np.float32), pel_ls
 
     # Dvourychlostní kubická C² B-spline parametrizace (z ithaca-avatar4 dffbf4c/d0bc98c):
-    # stride=3 pro nohy I paže (plný krok + přesná 2D poloha předloktí), stride=5 pro trup, hlavu, rotaci a pánev
+    # stride=3 pro nohy, paže i klíční kosti (přesná 2D poloha ramen/předloktí), stride=5 pro trup, hlavu, rotaci a pánev
     leg_idx = [i for i, d_ in enumerate(kin.t.dofs)
-               if d_.name.startswith(("hip_", "knee_", "ankle_", "shoulder_", "elbow_", "forearm_"))]
+               if d_.name.startswith(("hip_", "knee_", "ankle_", "shoulder_", "elbow_", "forearm_", "sternoclavicular_"))]
     leg_set = set(leg_idx)
     up_idx = [i for i in range(qt0.shape[1]) if i not in leg_set]
     B_lo = _bspline_basis(T, stride=5, device=dev)
@@ -745,7 +745,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
     limb_boost = {
         "wrist_l": 2.0, "wrist_r": 2.0, "elbow_l": 1.6, "elbow_r": 1.6,
         "ankle_l": 1.6, "ankle_r": 1.6, "knee_l": 1.45, "knee_r": 1.45,
-        "nose": 1.4, "shoulder_l": 1.3, "shoulder_r": 1.3,
+        "nose": 1.4, "head_top": 1.6, "shoulder_l": 1.35, "shoulder_r": 1.35,
     }
     for kname, mult in limb_boost.items():
         if kname in ix:
@@ -1155,7 +1155,7 @@ def refine_shape_silhouette(
                 loss_rim = (w_rim_eff * (sdf_val ** 2)).sum() / w_rim_eff.sum().clamp(min=1.0)
                 ps = part_and_slice_contour_loss_torch(
                     u_v[j], v_v[j], sdf_val, w_rim, part_idx=part_idx, n_horiz=24, n_vert=12,
-                    vertex_weight=w_fr, under_weight=0.10,
+                    slice_thr_pct=1.5, vertex_weight=w_fr, under_weight=0.10,
                 )
                 loss_out = (w_fr * (F.relu(sdf_val) ** 2)).sum() / w_fr.sum().clamp(min=1.0)
                 loss_in = Vt.new_zeros(())
@@ -1171,6 +1171,7 @@ def refine_shape_silhouette(
                 loss_rim = (w_rim * (sdf_val ** 2)).sum() / w_rim.sum().clamp(min=1.0)
                 ps = part_and_slice_contour_loss_torch(
                     u_v[j], v_v[j], sdf_val, w_rim, part_idx=part_idx, n_horiz=24, n_vert=12,
+                    slice_thr_pct=1.5,
                 )
                 loss_out = (F.relu(sdf_val) ** 2).mean()
                 loss_in = Vt.new_zeros(())
@@ -1182,15 +1183,15 @@ def refine_shape_silhouette(
                 ls.append(0.05 * (loss_rim + 0.45 * ps["casti_exp"] + 0.45 * ps["rezy_exp"] + 0.30 * loss_out + 0.50 * loss_in))
         return ls
 
-    # --- Kolo 2a: kalibrace tvaru (obvody, délky kostí) a globální hloubky Z proti siluetě ---
+    # --- Kolo 2a: kalibrace tvaru (obvody, délky kostí) a globální hloubky Z proti siluetě + 2D kotvě ---
     head_neck = {"krk", "hlava"}
     arm_sec = {"nadloktí", "předloktí"}
     lo_g = torch.tensor(
-        [math.log(0.88 if nm in head_neck else (0.80 if nm in arm_sec else 0.76)) for nm in FN.BODY],
+        [math.log(0.92 if nm in head_neck else (0.80 if nm in arm_sec else 0.76)) for nm in FN.BODY],
         dtype=torch.float32, device=dev,
     )
     hi_g = torch.tensor(
-        [math.log(1.12 if nm in head_neck else (1.12 if nm in arm_sec else 1.22)) for nm in FN.BODY],
+        [math.log(1.08 if nm in head_neck else (1.14 if nm in arm_sec else 1.22)) for nm in FN.BODY],
         dtype=torch.float32, device=dev,
     )
     lo_z, hi_z = math.log(0.86), math.log(1.14)
@@ -1205,6 +1206,12 @@ def refine_shape_silhouette(
     log_sz = torch.tensor(0.0, dtype=torch.float32, device=dev, requires_grad=True)
     log_b = torch.zeros(len(bone_out), dtype=torch.float32, device=dev, requires_grad=not lock_shape)
     bone_base = torch.as_tensor(bone_out, dtype=torch.float32, device=dev)
+
+    uv_sub_a, w_sub_a, hpx_sub_a = None, None, None
+    if uv_obs is not None and w_obs is not None:
+        uv_sub_a = torch.as_tensor(np.asarray(uv_obs[idx], dtype=np.float32) * sc_m, dtype=torch.float32, device=dev)
+        w_sub_a = torch.as_tensor(np.asarray(w_obs[idx], dtype=np.float32), dtype=torch.float32, device=dev)
+        hpx_sub_a = torch.as_tensor(h_px_list, dtype=torch.float32, device=dev)[:, None]
 
     if steps_shape > 0:
         opt_p = [{"params": [log_sz], "lr": 0.018}]
@@ -1224,12 +1231,20 @@ def refine_shape_silhouette(
             kp_s = mesh.k.keypoints(Rw_s, Pw_s, sf_s, Hh)
             L_coll = capsule_self_collision_torch(kp_s, mesh.k.kp_names, height=float(H))
             ls = _sil_frame_losses(Vt, Nr)
+            L_2d_shape = Vt.new_zeros(())
+            if uv_sub_a is not None and w_sub_a is not None and hpx_sub_a is not None:
+                z_ks = kp_s[..., 2].clamp(min=0.1)
+                uv_ks = torch.stack([fa * kp_s[..., 0] / z_ks + ca, fa * kp_s[..., 1] / z_ks + da], dim=-1)
+                d2_ks = (uv_ks - uv_sub_a).norm(dim=-1) / hpx_sub_a
+                h2_ks = torch.where(d2_ks < 0.02, 0.5 * d2_ks * d2_ks / 0.02, d2_ks - 0.01)
+                L_2d_shape = (w_sub_a * h2_ks).sum() / w_sub_a.sum().clamp(min=1.0)
             loss_a = (
                 exp_frame_aggregate(torch.stack(ls))
+                + 15.0 * L_2d_shape
                 + 1.5 * L_coll
                 + 0.05 * (log_g - log_g0).pow(2).mean()
                 + 0.15 * log_sz.pow(2)
-                + 0.40 * log_b.pow(2).mean()
+                + 0.25 * log_b.pow(2).mean()
             )
             if not torch.isfinite(loss_a):
                 break
@@ -1327,7 +1342,7 @@ def refine_shape_silhouette(
                 )
             loss_b = (
                 exp_frame_aggregate(torch.stack(ls_b))
-                + 3.5 * L_2d_a
+                + 15.0 * L_2d_a
                 + 1.2 * L_coll_a
                 + 12.0 * L_rom_a
                 + floor_w_s * (1.2 * L_tw_a + L_bal_a + L_fl_a)
