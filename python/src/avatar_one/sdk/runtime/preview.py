@@ -339,9 +339,17 @@ def _render_video_overlays(
             fr_arr = mz["frame"] if "frame" in mz.files else np.arange(len(mz["mask"]))
             m_arr = mz["mask"]
             if op_p.is_file():
-                om = np.load(op_p, allow_pickle=True)["mask"]
+                oz = np.load(op_p, allow_pickle=True)
+                om = oz["mask"]
                 if len(om) >= len(m_arr):
-                    m_arr = om[:len(m_arr)]
+                    om_sub = om[:len(m_arr)]
+                    rm_cov = float(m_arr.mean())
+                    om_cov = float(om_sub.mean())
+                    mode = str(oz["mode"].item()) if "mode" in oz.files else ""
+                    lo_ratio = 0.20 if mode in ("temporal", "stabilized", "repair") else 0.50
+                    hi_ratio = 1.65 if mode == "repair" else 1.50
+                    if 0.008 <= om_cov < 0.45 and (rm_cov <= 1e-6 or lo_ratio * rm_cov <= om_cov <= hi_ratio * rm_cov):
+                        m_arr = om_sub
             for idx_m, f_id in enumerate(fr_arr):
                 a4_gt_map[int(f_id)] = m_arr[idx_m]
     except Exception:

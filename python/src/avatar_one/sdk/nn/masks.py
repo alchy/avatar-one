@@ -7,6 +7,7 @@
 
 Exportované pomocné funkce:
   - `extract_foreground_masks(...) -> ForegroundMasks`
+  - `filter_disconnected_by_pose(mask, kp2d, scale=1.0, radius=6) -> np.ndarray`
   - `extract_mask_spline(mask) -> np.ndarray (K, 2)`
   - `compute_mask_iou(mask_a, mask_b) -> float`
 """
@@ -191,6 +192,50 @@ def compute_mask_iou(mask_a: np.ndarray, mask_b: np.ndarray) -> float:
     return float((a & b).sum()) / float(union)
 
 
+def filter_disconnected_by_pose(
+    mask: np.ndarray,
+    kp2d: np.ndarray | None,
+    scale: float = 1.0,
+    radius: int = 6,
+) -> np.ndarray:
+    """Odstraní nespojité komponenty masky mimo ragdoll kostru (svítidla, stativy, vodoznaky, 2. osoba).
+
+    Ponechá pouze souvislé 8-komponenty obsahující alespoň 1 validní 2D kloub v toleranci `radius` px.
+    Portováno z `ithaca-avatar4` (07901e9 + 1fbafdf).
+    """
+    m = np.asarray(mask) > 0
+    if kp2d is None or not m.any():
+        return m
+    h, w = m.shape[:2]
+    n_cc, labels, _, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8), 8)
+    if n_cc <= 2:
+        return m  # max 1 komponenta popředí → nic neodstraňujeme
+    kp = np.asarray(kp2d, dtype=np.float32)[..., :2] * float(scale)
+    finite = (
+        np.isfinite(kp[:, 0]) & np.isfinite(kp[:, 1])
+        & (kp[:, 0] > 0) & (kp[:, 0] < w)
+        & (kp[:, 1] > 0) & (kp[:, 1] < h)
+    )
+    pts = kp[finite]
+    if len(pts) < 4:
+        return m
+    hits = np.zeros(n_cc, dtype=int)
+    rad = max(1, int(radius))
+    for x, y in pts:
+        ix, iy = int(round(float(x))), int(round(float(y)))
+        patch = labels[max(0, iy - rad):min(h, iy + rad + 1), max(0, ix - rad):min(w, ix + rad + 1)]
+        for lb in np.unique(patch):
+            if lb > 0:
+                hits[int(lb)] += 1
+    if hits[1:].max() == 0:
+        return m
+    keep_ids = np.nonzero(hits >= 1)[0]
+    keep_ids = keep_ids[keep_ids > 0]
+    if len(keep_ids) == 0:
+        return m
+    return np.isin(labels, keep_ids)
+
+
 def extract_foreground_masks(
     video_path: str | os.PathLike,
     frames: list[int] | np.ndarray,
@@ -201,6 +246,7 @@ def extract_foreground_masks(
     hint_masks: dict[int, np.ndarray] | None = None,
     threads: int = 2,
     video_stem: str | None = None,
+    kp2d_by_frame: dict[int, np.ndarray] | None = None,
 ) -> ForegroundMasks:
     """Extrahuje čisté masky popředí pro zadané snímky videa (`cache -> ONNX u2net_human_seg -> OpenCV`).
 
@@ -229,13 +275,27 @@ def extract_foreground_masks(
                 m_arr = mz["mask"]
                 op = cache_p.with_name("outline.npz")
                 if prefer_outline and op.is_file():
-                    om = np.load(op, allow_pickle=True)["mask"]
+                    oz = np.load(op, allow_pickle=True)
+                    om = oz["mask"]
                     if len(om) >= len(m_arr):
-                        m_arr = om[:len(m_arr)]
+                        om_sub = om[:len(m_arr)]
+                        rm_cov = float(m_arr.mean())
+                        om_cov = float(om_sub.mean())
+                        mode = str(oz["mode"].item()) if "mode" in oz.files else ""
+                        lo_ratio = 0.20 if mode in ("temporal", "stabilized", "repair") else 0.50
+                        hi_ratio = 1.65 if mode == "repair" else 1.50
+                        # Ochrana proti rozbitému outline.npz na nestudiových videích (ac8b82b + 07901e9)
+                        if 0.008 <= om_cov < 0.45 and (rm_cov <= 1e-6 or lo_ratio * rm_cov <= om_cov <= hi_ratio * rm_cov):
+                            m_arr = om_sub
                 ix = {int(f): i for i, f in enumerate(fr_arr)}
                 if all(f in ix for f in want):
-                    out = {f: (np.asarray(m_arr[ix[f]]) > 0) for f in want}
                     sc = float(mz["scale"]) if "scale" in mz.files else 1.0
+                    out = {}
+                    for f in want:
+                        mf = np.asarray(m_arr[ix[f]]) > 0
+                        if kp2d_by_frame is not None and f in kp2d_by_frame:
+                            mf = filter_disconnected_by_pose(mf, kp2d_by_frame[f], scale=sc)
+                        out[f] = mf
                     W0 = int(mz["W"]) if "W" in mz.files else out[want[0]].shape[1]
                     H0 = int(mz["H"]) if "H" in mz.files else out[want[0]].shape[0]
                     return ForegroundMasks(out, sc, (W0, H0), "cache")
@@ -278,13 +338,16 @@ def extract_foreground_masks(
                 continue
             im = cv2.resize(bgr, (W, H), interpolation=cv2.INTER_AREA) if scale < 1.0 else bgr
             if session is not None:
-                masks[f_idx] = segment_person_onnx(im, session)
+                mf = segment_person_onnx(im, session)
                 src_used = "onnx"
             else:
                 hm = hint_masks.get(f_idx) if hint_masks else None
                 if hm is not None and hm.shape[:2] != (H, W):
                     hm = cv2.resize((hm > 0).astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0
-                masks[f_idx], src_used = segment_person_opencv(im, hint_mask=hm)
+                mf, src_used = segment_person_opencv(im, hint_mask=hm)
+            if kp2d_by_frame is not None and f_idx in kp2d_by_frame:
+                mf = filter_disconnected_by_pose(mf, kp2d_by_frame[f_idx], scale=scale)
+            masks[f_idx] = mf
     finally:
         cap.release()
 
