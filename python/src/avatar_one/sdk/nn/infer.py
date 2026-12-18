@@ -44,6 +44,8 @@ def predict_clip(
     lock_shape: bool = False,
     on_progress=None,
     progress_every: int = 10,
+    video_path: str | os.PathLike | None = None,
+    disambig_lr_flow: bool = True,
 ) -> MotionClip:
     """Spustí FitNet + Viterbi (w_r) + volitelné `refine_segment` a vrátí kanonický `MotionClip/1`.
 
@@ -127,6 +129,37 @@ def predict_clip(
         progress_every=int(progress_every),
     )
 
+    lr_info: dict = {"status": "skipped", "reason": "disabled_or_no_video"}
+    if disambig_lr_flow and refine_steps > 0 and video_path and mesh is not None:
+        from avatar_one.sdk.nn.lr_flow_disambig import disambiguate_lr_by_flow
+
+        q_sel, kp_c, w_c, cp_sw, lr_info = disambiguate_lr_by_flow(
+            q_sel, R_sel, pel_sel, bone, girth, fr, f_t, cx_t, cy_t,
+            kp_c, w_c, kin, mesh,
+            video_path=video_path, masks=masks, cp_model=cp_model, fps=fps, H=height_m,
+        )
+        if cp_sw is not None:
+            cp_model = cp_sw
+        if lr_info.get("status") != "skipped" and on_progress is not None:
+            tag_sw = []
+            if lr_info.get("swapped_legs"):
+                tag_sw.append("legs")
+            if lr_info.get("swapped_arms"):
+                tag_sw.append("arms")
+            ph_lbl = f"L/R Flow (swap {'+'.join(tag_sw)})" if tag_sw else "L/R Flow (verified)"
+            on_progress({
+                "phase": ph_lbl,
+                "phase_id": "lr_disambig",
+                "step": 1,
+                "total_steps": 1,
+                "loss": 0.0,
+                "q": q_sel,
+                "R": R_sel,
+                "pel": pel_sel,
+                "bone": bone,
+                "girth": girth,
+            })
+
     sil_done = False
     if refine_steps > 0 and silhouette_steps > 0 and masks and mesh is not None:
         q_sel, R_sel, pel_sel, bone, girth = refine_shape_silhouette(
@@ -175,6 +208,7 @@ def predict_clip(
         "girth_vec": [round(float(x), 4) for x in girth],
     }
     mc.meta["silhouette_refined"] = bool(sil_done)
+    mc.meta["lr_flow_disambig"] = lr_info
     return mc
 
 
@@ -412,6 +446,7 @@ def infer_on_arrays(
         silhouette_steps=int(silhouette_steps),
         on_progress=progress_cb,
         progress_every=int(progress_every),
+        video_path=video_path,
     )
     if resolved is not None:
         tag = "+sil" if mc.meta.get("silhouette_refined") else ""
