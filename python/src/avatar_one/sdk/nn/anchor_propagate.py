@@ -14,6 +14,8 @@ from typing import Any
 import numpy as np
 import torch
 
+from avatar_one.sdk.core.bspline import _smooth_1d_tridiag, _smooth_R_geodesic
+from avatar_one.sdk.fit.physics_losses import capsule_self_collision_np
 from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
 
 
@@ -259,11 +261,15 @@ def bidirectional_anchor_warmstart(
                         repaired_frames.append(t)
             prev = t
 
+    if repaired > 0:
+        R_out = _smooth_R_geodesic(R_out, lam=8.0, iters=3)
+        pel_out = _smooth_1d_tridiag(pel_out, lam=2.0)
+
     if repaired > 0 and on_progress is not None:
         fin = loss_cur[np.isfinite(loss_cur)]
         on_progress({
             "phase": f"Anchor prop (t*={anchor_idx}, fixed {repaired})",
-            "phase_id": "fitnet_raw",
+            "phase_id": "anchor_prop",
             "step": 1,
             "total_steps": 1,
             "loss": float(np.median(fin)) if len(fin) > 0 else best_loss,
@@ -288,6 +294,7 @@ def standing_floor_weights(
     dof_ix: dict[str, int],
     up: np.ndarray,
     kind: str = "",
+    fps: float = 30.0,
 ) -> tuple[float, np.ndarray]:
     """Vrací `(floor_w, floor_w_t)` v `[0.05, 1.0]`: per-frame váha podlahy pro přechody sed↔stoj i akrobacii."""
     T = len(kp3_np)
@@ -319,6 +326,23 @@ def standing_floor_weights(
             wt = np.where((hd_h - pel_h) < 0.15, np.minimum(wt, 0.05), wt)
             if float(np.percentile(hd_h - pel_h, 10)) < 0.15:
                 w = min(w, 0.05)
+        # Geometrický detektor sedu i při kind="": stacionární pánev + šikmé nohy (>22°) nebo posun kotníků (>0.25 m)
+        if "ankle_l" in ix and "ankle_r" in ix:
+            vps_med = float(np.median(np.linalg.norm(np.diff(pel, axis=0), axis=-1) * float(fps))) if T > 1 else 0.0
+            if vps_med < 0.15:
+                v_l = kp3_np[:, ix["ankle_l"]] - kp3_np[:, ix["hip_l"]]
+                v_r = kp3_np[:, ix["ankle_r"]] - kp3_np[:, ix["hip_r"]]
+                c_l = np.clip((-v_l @ up) / np.maximum(np.linalg.norm(v_l, axis=-1), 1e-6), -1.0, 1.0)
+                c_r = np.clip((-v_r @ up) / np.maximum(np.linalg.norm(v_r, axis=-1), 1e-6), -1.0, 1.0)
+                leg_ang_deg = 0.5 * (np.degrees(np.arccos(c_l)) + np.degrees(np.arccos(c_r)))
+                ank_mid = 0.5 * (kp3_np[:, ix["ankle_l"]] + kp3_np[:, ix["ankle_r"]])
+                d_pa = ank_mid - pel
+                d_pa_h = d_pa - (d_pa @ up)[:, None] * up[None, :]
+                horiz_shift = np.linalg.norm(d_pa_h, axis=-1)
+                s_ang = np.clip((leg_ang_deg - 22.0) / 8.0, 0.0, 1.0)
+                s_sh = np.clip((horiz_shift - 0.25) / 0.10, 0.0, 1.0)
+                sit_s = np.maximum(s_ang, s_sh)
+                wt = np.minimum(wt, (1.0 - 0.95 * sit_s).astype(np.float32))
     return float(min(w, float(np.mean(wt)))), wt.astype(np.float32)
 
 
@@ -335,9 +359,12 @@ def align_upright_rotations(
     R_out = R_sm_np.copy()
     up_w = fn_np.astype(np.float64)
     cos_thr = math.cos(math.radians(12.0))
-    allow_full = not any(tok in (kind or "").lower() for tok in ("acro", "beam", "gym", "lie", "floor", "yoga"))
+    allow_full = not any(tok in (kind or "").lower() for tok in ("acro", "beam", "gym", "lie", "floor", "yoga", "sit"))
     head_ks = [ix[k] for k in ("head_top", "nose", "neck") if k in ix]
     foot_ks = [ix[k] for k in ("ankle_l", "ankle_r", "heel_l", "heel_r", "toe_l", "toe_r") if k in ix]
+    has_lr_torso = all(k in ix for k in ("hip_l", "hip_r", "shoulder_l", "shoulder_r"))
+    hpx = _compute_hpx(uv_obs, w_obs, None) if has_lr_torso else None
+    R_flip180 = 2.0 * np.outer(up_w, up_w) - np.eye(3, dtype=np.float64)
     for ti in range(len(R_out)):
         do_align = bool(cropped_np[ti])
         if not do_align and allow_full and head_ks and foot_ks:
@@ -368,4 +395,110 @@ def align_upright_rotations(
                     right /= rnorm
                     fwd = np.cross(right, up_w)
                     R_out[ti] = np.column_stack([right, up_w, fwd]).astype(np.float32)
+        if has_lr_torso and hpx is not None:
+            ihl, ihr, isl, isr = ix["hip_l"], ix["hip_r"], ix["shoulder_l"], ix["shoulder_r"]
+            if min(w_obs[ti, ihl], w_obs[ti, ihr], w_obs[ti, isl], w_obs[ti, isr]) > 0.35:
+                wo = float((uv_obs[ti, ihl, 0] - uv_obs[ti, ihr, 0]) + (uv_obs[ti, isl, 0] - uv_obs[ti, isr, 0]))
+                thr_wo = 0.14 * float(hpx[ti])
+                r22 = float(R_out[ti, 2, 2])
+                if (wo < -thr_wo and r22 < -0.25) or (wo > thr_wo and r22 > 0.25):
+                    R_out[ti] = (R_flip180 @ R_out[ti].astype(np.float64)).astype(np.float32)
     return R_out
+
+
+def adaptive_tilt_rate_deg_s(
+    uv_obs: np.ndarray,
+    w_obs: np.ndarray,
+    ix: dict[str, int],
+    hpx_arr: np.ndarray,
+    base_rate: float,
+) -> float:
+    """Při širokých gestech paží (`max_arm_span > 0.28 * hpx`) uvolní `max_tilt_rate_deg_s` na 55 °/s."""
+    if base_rate <= 0.0 or base_rate >= 55.0:
+        return float(base_rate)
+    hpx_safe = np.maximum(np.asarray(hpx_arr, dtype=np.float64), 50.0)
+    max_span = 0.0
+    for s in ("l", "r"):
+        iw, ish = ix.get(f"wrist_{s}"), ix.get(f"shoulder_{s}")
+        if iw is not None and ish is not None:
+            ok = (w_obs[:, iw] > 0.35) & (w_obs[:, ish] > 0.35)
+            if ok.any():
+                span = np.abs(uv_obs[ok, iw, 0] - uv_obs[ok, ish, 0]) / hpx_safe[ok]
+                max_span = max(max_span, float(np.max(span)))
+    return 55.0 if max_span > 0.28 else float(base_rate)
+
+
+def compute_frontal_ratio(R_np: np.ndarray) -> float:
+    """Medián `|R[:, 2, 2]|` (1.0 = čelem/zády ke kameře, < 0.45 = silný boční profil)."""
+    if len(R_np) == 0:
+        return 1.0
+    return float(np.median(np.abs(np.asarray(R_np, dtype=np.float64)[:, 2, 2])))
+
+
+def silhouette_pose_accept_gate(
+    kin: Kin,
+    idx: list[int],
+    kp_before_np: np.ndarray,
+    q_after: np.ndarray,
+    R_after: np.ndarray,
+    pel_after: np.ndarray,
+    bone_after: np.ndarray,
+    uv_obs: np.ndarray | None,
+    w_obs: np.ndarray | None,
+    f_t: np.ndarray,
+    cx_t: np.ndarray,
+    cy_t: np.ndarray,
+    h_px_list: list[float],
+    mask_scale: float,
+    H: float,
+    sil_loss_before: float | None = None,
+    sil_loss_after: float | None = None,
+) -> bool:
+    """Zero-regression accept gate po Kolu 2b: zamítne při zhoršení 2D `kp_err` > 45 % nebo kolizi > +30 mm bez zisku."""
+    n = len(idx)
+    if n == 0:
+        return True
+    dev = kin.offset.device
+    with torch.no_grad():
+        qt = torch.as_tensor(q_after[idx], dtype=torch.float32, device=dev)
+        Rt = torch.as_tensor(R_after[idx], dtype=torch.float32, device=dev)
+        pt = torch.as_tensor(pel_after[idx], dtype=torch.float32, device=dev)
+        bt = torch.as_tensor(bone_after, dtype=torch.float32, device=dev)[None].expand(n, -1)
+        Hh = torch.full((n,), float(H), dtype=torch.float32, device=dev)
+        off0 = kin.offset[0] * float(H)
+        Rw, Pw, sf = kin.fk(Rt, pt - (Rt @ off0), qt, Hh, bt)
+        kp_after_np = kin.keypoints(Rw, Pw, sf, Hh).cpu().numpy()
+
+    err_b, err_a = None, None
+    if uv_obs is not None and w_obs is not None:
+        uv_s = np.asarray(uv_obs[idx], dtype=np.float64)
+        w_s = np.asarray(w_obs[idx], dtype=np.float64)
+        w_sum = max(float(w_s.sum()), 1e-6)
+        hpx_s = np.maximum(np.asarray(h_px_list, dtype=np.float64) / max(float(mask_scale), 1e-6), 50.0)[:, None]
+        fa = np.asarray(f_t[idx], dtype=np.float64)[:, None]
+        ca = np.asarray(cx_t[idx], dtype=np.float64)[:, None]
+        da = np.asarray(cy_t[idx], dtype=np.float64)[:, None]
+
+        def _kp_err(kp3: np.ndarray) -> float:
+            zc = np.maximum(kp3[..., 2], 0.1)
+            uv = np.stack([fa * kp3[..., 0] / zc + ca, fa * kp3[..., 1] / zc + da], axis=-1)
+            return float((w_s * (np.linalg.norm(uv - uv_s, axis=-1) / hpx_s)).sum() / w_sum)
+
+        err_b = _kp_err(kp_before_np)
+        err_a = _kp_err(kp_after_np)
+        if err_a > err_b * 1.45 and (err_a - err_b) > 0.005:
+            return False
+
+    _, st_b = capsule_self_collision_np(kp_before_np, kin.kp_names, height=float(H))
+    _, st_a = capsule_self_collision_np(kp_after_np, kin.kp_names, height=float(H))
+    coll_inc_mm = float(st_a["max_pen_mm"]) - float(st_b["max_pen_mm"])
+    if coll_inc_mm > 30.0:
+        small_sil_gain = (
+            sil_loss_before is None
+            or sil_loss_after is None
+            or sil_loss_after > 0.85 * sil_loss_before
+        )
+        small_kp_gain = err_b is None or err_a is None or err_a >= 0.85 * err_b
+        if small_sil_gain and small_kp_gain:
+            return False
+    return True

@@ -25,8 +25,11 @@ from avatar_one.sdk.fit.physics_losses import (
     weighted_wrist_instability_loss_torch,
 )
 from avatar_one.sdk.nn.anchor_propagate import (
+    adaptive_tilt_rate_deg_s,
     align_upright_rotations,
     bidirectional_anchor_warmstart,
+    compute_frontal_ratio,
+    silhouette_pose_accept_gate,
     standing_floor_weights,
 )
 from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
@@ -388,7 +391,7 @@ def _posture_prior_losses(
         ipr = dix.get(f"sternoclavicular_protraction_{s}")
         if kp3 is not None and ix is not None and fn_t is not None and f"elbow_{s}" in ix and f"wrist_{s}" in ix:
             drop = ((kp3[:, ix[f"elbow_{s}"]] - kp3[:, ix[f"wrist_{s}"]]) * fn_t[None, :]).sum(dim=-1)
-            w_hang = torch.sigmoid(15.0 * (drop - 0.18)) * ws
+            w_hang = (torch.sigmoid(15.0 * (drop - 0.18)) * ws).detach()
             if ief is not None:
                 l_arm = l_arm + (w_hang * torch.relu(q[:, ief] - math.radians(15.0)).pow(2)).mean()
             if isf is not None:
@@ -612,7 +615,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                 Rw0, Pw0, sf0 = kin.fk(Rt0, torch.zeros(T, 3, device=dev), qt0, Hh, bt)
                 kp_loc0 = (kin.keypoints(Rw0, Pw0, sf0, Hh) - Pw0[:, :1]).cpu().numpy()
     X0 = kp_loc0 + pel_ls[:, None, :]
-    floor_w, floor_w_t_np = standing_floor_weights(X0, q_init_np, ix, dof_ix, fn_np, kind=kind)
+    floor_w, floor_w_t_np = standing_floor_weights(X0, q_init_np, ix, dof_ix, fn_np, kind=kind, fps=fps)
     if any_cropped:
         floor_w_t_np = (floor_w_t_np * vis_lower_np).astype(np.float32)
         floor_w = float(floor_w * float(np.mean(vis_lower_np)))
@@ -635,8 +638,10 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
     q_up_ctrl = _fit_ctrl(B_lo, qt0[:, up_idx]).detach().requires_grad_(True)
     q_leg_ctrl = _fit_ctrl(B_hi, qt0[:, leg_idx]).detach().requires_grad_(True)
     drot_ctrl = torch.zeros((B_lo.shape[1], 3), dtype=torch.float32, device=dev, requires_grad=True)
+    z_med = float(np.median(pel_ls[:, 2])) if len(pel_ls) > 0 else 3.0
+    pel_sc = torch.tensor([1.0, 1.0, max(1.0, min(10.0, z_med / 3.0))], dtype=torch.float32, device=dev)
     pel_ls_t = torch.as_tensor(pel_ls, dtype=torch.float32, device=dev)
-    pel_ctrl = _fit_ctrl(B_lo, pel_ls_t).detach().requires_grad_(True)
+    pel_ctrl = _fit_ctrl(B_lo, pel_ls_t / pel_sc).detach().requires_grad_(True)
 
     uv_t = torch.as_tensor(uv_obs, dtype=torch.float32, device=dev)
     w_t = torch.as_tensor(w_obs, dtype=torch.float32, device=dev)
@@ -718,25 +723,24 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         horiz_vec = diff_xyz - up_comp.unsqueeze(-1) * fn_t
         return (horiz_vec * horiz_vec).sum(dim=-1), up_comp * up_comp
 
-    z_med = float(np.median(pel_ls[:, 2])) if len(pel_ls) > 0 else 3.0
-    lr_pel = 0.025 * max(0.5, min(8.0, z_med / 3.0))
+    eff_tilt_rate = adaptive_tilt_rate_deg_s(uv_obs, w_obs, ix, hpx_arr, max_tilt_rate_deg_s)
     anc_s = max(0.08, 1.0 / (1.0 + max(0.0, (init_err_2d - 0.04) / 0.03) ** 2))
     opt = torch.optim.Adam([
         {"params": [q_up_ctrl, q_leg_ctrl], "lr": 0.045},
         {"params": [drot_ctrl], "lr": 0.025},
-        {"params": [pel_ctrl], "lr": lr_pel},
+        {"params": [pel_ctrl], "lr": 0.025},
     ])
 
     for st in range(steps):
         scale = 0.03 + 0.97 * 0.5 * (1.0 + math.cos(math.pi * st / max(1, steps - 1)))
-        for pg, base_lr in zip(opt.param_groups, (0.045, 0.025, lr_pel)):
+        for pg, base_lr in zip(opt.param_groups, (0.045, 0.025, 0.025)):
             pg["lr"] = base_lr * scale
 
         q = torch.empty((T, qt0.shape[1]), dtype=torch.float32, device=dev)
         q[:, up_idx] = B_lo @ q_up_ctrl
         q[:, leg_idx] = B_hi @ q_leg_ctrl
         d_rot = B_lo @ drot_ctrl
-        pel = B_lo @ pel_ctrl
+        pel = (B_lo @ pel_ctrl) * pel_sc
 
         R = Rt0 @ rotvec_to_R(d_rot)
         Rw, Pw, sf = kin.fk(R, pel - (R @ off0), q, Hh, bt)
@@ -791,12 +795,12 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         L_instab = weighted_wrist_instability_loss_torch(kp3, kin.kp_names, floor_n=fn_t, height=float(H), fps=fps, obs_w=w_t)
         # Omezovač rychlosti náklonu trupu (<= max_tilt_rate_deg_s °/s) — na 3D ose trupu i přímo na páteři
         L_tilt_rate = torch.tensor(0.0, device=dev)
-        if T > 1 and max_tilt_rate_deg_s > 0.0:
+        if T > 1 and eff_tilt_rate > 0.0:
             t_vec = 0.5 * (kp3[:, is_l] + kp3[:, is_r]) - 0.5 * (kp3[:, ih_l] + kp3[:, ih_r])
             t_h = t_vec - (t_vec * fn_t[None, :]).sum(dim=-1, keepdim=True) * fn_t[None, :]
             L_torso = max(0.30 * float(H), 0.35)
             tilt_rate = (t_h[1:] - t_h[:-1]).norm(dim=-1) * (float(fps) / L_torso)
-            lim_rad_s = math.radians(max(2.0, float(max_tilt_rate_deg_s)))
+            lim_rad_s = math.radians(max(2.0, float(eff_tilt_rate)))
             L_tilt_rate = 30.0 * torch.relu(tilt_rate - lim_rad_s).pow(2).mean() + 0.8 * tilt_rate.pow(2).mean()
             spine_idx = [i for i, d_ in enumerate(kin.t.dofs) if d_.name in ("lumbar_bend", "lumbar_flexion", "thoracic_bend", "thoracic_flexion")]
             if spine_idx:
@@ -818,7 +822,8 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
             break
         opt.zero_grad()
         loss.backward()
-        torch.nn.utils.clip_grad_norm_([q_up_ctrl, q_leg_ctrl, drot_ctrl, pel_ctrl], 1.0)
+        torch.nn.utils.clip_grad_norm_([q_leg_ctrl], 1.0)
+        torch.nn.utils.clip_grad_norm_([q_up_ctrl, drot_ctrl, pel_ctrl], 1.0)
         opt.step()
         if on_progress is not None and (st == 0 or (st + 1) % max(1, int(progress_every)) == 0 or st == steps - 1):
             with torch.no_grad():
@@ -826,7 +831,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                 q_snap[:, up_idx] = B_lo @ q_up_ctrl
                 q_snap[:, leg_idx] = B_hi @ q_leg_ctrl
                 R_snap = Rt0 @ rotvec_to_R(B_lo @ drot_ctrl)
-                pel_snap = B_lo @ pel_ctrl
+                pel_snap = (B_lo @ pel_ctrl) * pel_sc
                 on_progress({
                     "phase": "Refine Phase 1",
                     "phase_id": "refine_1",
@@ -844,7 +849,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         q[:, up_idx] = B_lo @ q_up_ctrl
         q[:, leg_idx] = B_hi @ q_leg_ctrl
         d_rot = B_lo @ drot_ctrl
-        pel = B_lo @ pel_ctrl
+        pel = (B_lo @ pel_ctrl) * pel_sc
 
     # Fáze 2: foot-lock polish jen na dolních končetinách (only_leg_idx: hip/knee/ankle) + omezený B-spline posun pánve (d0bc98c)
     if only_leg_idx and steps >= 20 and (not any_cropped or float(vis_lower_np.mean()) >= 0.25):
@@ -867,7 +872,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
             w_bal2 = torch.maximum(stand2_t, 0.35 * both2.to(torch.float32))
             w_vel2_m = torch.minimum(w_vel2[1:], w_vel2[:-1])
             w_y2_m = torch.minimum(w_y2[1:], w_y2[:-1])
-            floor_w2, fw2_np = standing_floor_weights(X1, q_fix.cpu().numpy(), ix, dof_ix, fn_np, kind=kind)
+            floor_w2, fw2_np = standing_floor_weights(X1, q_fix.cpu().numpy(), ix, dof_ix, fn_np, kind=kind, fps=fps)
             if any_cropped:
                 fw2_np = (fw2_np * vis_lower_np).astype(np.float32)
                 floor_w2 = float(floor_w2 * float(np.mean(vis_lower_np)))
@@ -1191,10 +1196,11 @@ def refine_shape_silhouette(
     hi_b = torch.tensor([math.log(1.10 if i in wide_b else 1.08) for i in range(len(bone_out))],
                         dtype=torch.float32, device=dev)
 
+    eff_lock_shape = bool(lock_shape) or (compute_frontal_ratio(R_out[idx]) < 0.45)
     log_g0 = torch.log(torch.as_tensor(girth_out, dtype=torch.float32, device=dev).clamp(0.76, 1.22)).clamp(lo_g, hi_g)
-    log_g = log_g0.clone().detach().requires_grad_(not lock_shape)
+    log_g = log_g0.clone().detach().requires_grad_(not eff_lock_shape)
     log_sz = torch.tensor(0.0, dtype=torch.float32, device=dev, requires_grad=True)
-    log_b = torch.zeros(len(bone_out), dtype=torch.float32, device=dev, requires_grad=not lock_shape)
+    log_b = torch.zeros(len(bone_out), dtype=torch.float32, device=dev, requires_grad=not eff_lock_shape)
     bone_base = torch.as_tensor(bone_out, dtype=torch.float32, device=dev)
 
     uv_sub_a, w_sub_a, hpx_sub_a = None, None, None
@@ -1205,7 +1211,7 @@ def refine_shape_silhouette(
 
     if steps_shape > 0:
         opt_p = [{"params": [log_sz], "lr": 0.018}]
-        if not lock_shape:
+        if not eff_lock_shape:
             opt_p.append({"params": [log_g], "lr": 0.04})
             opt_p.append({"params": [log_b], "lr": 0.015})
         opt_a = torch.optim.Adam(opt_p)
@@ -1245,8 +1251,8 @@ def refine_shape_silhouette(
             if on_progress is not None and (st_a == 0 or (st_a + 1) % max(1, int(progress_every)) == 0 or st_a == n_sa - 1):
                 with torch.no_grad():
                     sz_snap = float(torch.exp(log_sz.clamp(lo_z, hi_z)).item())
-                    g_snap = torch.exp(log_g.clamp(lo_g, hi_g)).cpu().numpy().astype(np.float32) if not lock_shape else girth_out
-                    b_snap = (bone_base * torch.exp(log_b.clamp(lo_b, hi_b))).cpu().numpy().astype(np.float32) if not lock_shape else bone_out
+                    g_snap = torch.exp(log_g.clamp(lo_g, hi_g)).cpu().numpy().astype(np.float32) if not eff_lock_shape else girth_out
+                    b_snap = (bone_base * torch.exp(log_b.clamp(lo_b, hi_b))).cpu().numpy().astype(np.float32) if not eff_lock_shape else bone_out
                     on_progress({
                         "phase": "Kolo 2a (shape)",
                         "phase_id": "sil_shape",
@@ -1263,7 +1269,7 @@ def refine_shape_silhouette(
     with torch.no_grad():
         sz_f = float(torch.exp(log_sz.clamp(lo_z, hi_z)).item())
         pel_out = (pel_out * sz_f).astype(np.float32)
-        if not lock_shape:
+        if not eff_lock_shape:
             girth_out = torch.exp(log_g.clamp(lo_g, hi_g)).cpu().numpy().astype(np.float32)
             bone_out = (bone_base * torch.exp(log_b.clamp(lo_b, hi_b))).cpu().numpy().astype(np.float32)
 
@@ -1306,6 +1312,10 @@ def refine_shape_silhouette(
             dtype=torch.float32, device=dev,
         )[None, :]
 
+        z_med_s = float(np.median(pel_out[idx, 2])) if len(idx) > 0 else 3.0
+        dp_lim = torch.tensor([0.06, 0.06, 0.06 * max(1.0, min(10.0, z_med_s / 3.0))], dtype=torch.float32, device=dev)
+        sil0_loss: float | None = None
+        sil1_loss: float | None = None
         opt_b = torch.optim.Adam([
             {"params": [dq_ctrl], "lr": 0.025},
             {"params": [dr_ctrl], "lr": 0.012},
@@ -1315,7 +1325,7 @@ def refine_shape_silhouette(
         for st_b in range(n_sb):
             dq_s = torch.clamp(B_sub @ dq_ctrl, min=-arm_dof_lim, max=arm_dof_lim)
             dr_s = (B_sub @ dr_ctrl).clamp(-0.12, 0.12)
-            dp_s = (B_sub @ dp_ctrl).clamp(-0.06, 0.06)
+            dp_s = torch.clamp(B_sub @ dp_ctrl, min=-dp_lim, max=dp_lim)
             q_cur = (qt + dq_s).clamp(mesh.k.rom_lo, mesh.k.rom_hi)
             R_cur = Rt @ rotvec_to_R(dr_s)
             pel_cur = pel_sub0 + dp_s
@@ -1352,10 +1362,14 @@ def refine_shape_silhouette(
                     + 5.0 * (dr_ctrl[2:] - 2.0 * dr_ctrl[1:-1] + dr_ctrl[:-2]).pow(2).mean()
                     + 6.0 * (dp_ctrl[2:] - 2.0 * dp_ctrl[1:-1] + dp_ctrl[:-2]).pow(2).mean()
                 )
+            sil_b = exp_frame_aggregate(torch.stack(ls_b))
+            if sil0_loss is None:
+                sil0_loss = float(sil_b.item())
+            sil1_loss = float(sil_b.item())
             loss_b = (
-                exp_frame_aggregate(torch.stack(ls_b))
+                sil_b
                 + 15.0 * L_2d_a
-                + 5.0 * L_coll_a
+                + 30.0 * L_coll_a
                 + 12.0 * L_rom_a
                 + floor_w_s * (1.2 * L_tw_a + L_bal_a + L_fl_a)
                 + L_reg
@@ -1370,7 +1384,7 @@ def refine_shape_silhouette(
                 with torch.no_grad():
                     dq_f = torch.clamp(B_sil @ dq_ctrl, min=-arm_dof_lim, max=arm_dof_lim).cpu().numpy()
                     dr_f = (B_sil @ dr_ctrl).clamp(-0.12, 0.12)
-                    dp_f = (B_sil @ dp_ctrl).clamp(-0.06, 0.06).cpu().numpy()
+                    dp_f = torch.clamp(B_sil @ dp_ctrl, min=-dp_lim, max=dp_lim).cpu().numpy()
                     lo_np = mesh.k.rom_lo.cpu().numpy()
                     hi_np = mesh.k.rom_hi.cpu().numpy()
                     q_snap_b = np.clip(q_out + dq_f, lo_np, hi_np).astype(np.float32)
@@ -1392,11 +1406,18 @@ def refine_shape_silhouette(
         with torch.no_grad():
             dq_full = torch.clamp(B_sil @ dq_ctrl, min=-arm_dof_lim, max=arm_dof_lim).cpu().numpy()
             dr_full = (B_sil @ dr_ctrl).clamp(-0.12, 0.12)
-            dp_full = (B_sil @ dp_ctrl).clamp(-0.06, 0.06).cpu().numpy()
+            dp_full = torch.clamp(B_sil @ dp_ctrl, min=-dp_lim, max=dp_lim).cpu().numpy()
             lo_all = mesh.k.rom_lo.cpu().numpy()
             hi_all = mesh.k.rom_hi.cpu().numpy()
             q_out = np.clip(q_out + dq_full, lo_all, hi_all).astype(np.float32)
             R_out = (torch.as_tensor(R_out, device=dev) @ rotvec_to_R(dr_full)).cpu().numpy().astype(np.float32)
             pel_out = (pel_out + dp_full).astype(np.float32)
+        if not silhouette_pose_accept_gate(
+            mesh.k, idx, kp0_np, q_out, R_out, pel_out, bone_out, uv_obs, w_obs,
+            f_t, cx_t, cy_t, h_px_list, sc_m, float(H), sil_loss_before=sil0_loss, sil_loss_after=sil1_loss,
+        ):
+            return (np.asarray(q_in, np.float32).copy(), np.asarray(R_in, np.float32).copy(),
+                    np.asarray(pel_in, np.float32).copy(), np.asarray(bone_in, np.float32).copy(),
+                    np.asarray(girth_in, np.float32).copy())
 
     return q_out, R_out, pel_out, bone_out, girth_out

@@ -19,9 +19,10 @@ import torch
 
 _PHASE_PROGRESS: dict[str, tuple[float, float]] = {
     "fitnet_raw": (0.10, 0.12),
-    "balloon_init": (0.12, 0.16),
-    "refine_1": (0.16, 0.42),
-    "refine_2": (0.42, 0.58),
+    "balloon_init": (0.12, 0.14),
+    "anchor_prop": (0.14, 0.17),
+    "refine_1": (0.17, 0.44),
+    "refine_2": (0.44, 0.58),
     "lr_disambig": (0.58, 0.62),
     "sil_shape": (0.62, 0.78),
     "sil_pose": (0.78, 0.92),
@@ -112,12 +113,12 @@ class LiveIterVisualizer:
         self.first_kp_err_px: float | None = None
         self.history_iou: list[float] = []
         self.history_kp: list[float] = []
+        self._last_coll_mm: float = 0.0
+        self._last_pel_z_m: float = 0.0
 
         self.key_indices = self._pick_keyframes(masks, n_tiles=4)
         self.key_idx = self.key_indices[len(self.key_indices) // 2]
         self.key_frame = int(self.frames[self.key_idx]) if len(self.frames) > 0 else 0
-        self.grid_cols = 2 if len(self.key_indices) > 1 else 1
-        self.grid_rows = 2 if len(self.key_indices) > 2 else 1
 
         # Načíst pozadí vybraných snímků z videa jednou na celý klip
         src_w = max(64.0, float(np.median(self.cx_t)) * 2.0)
@@ -128,7 +129,16 @@ class LiveIterVisualizer:
                 src_h, src_w = float(rf.shape[0]), float(rf.shape[1])
                 break
 
-        tile_max_w = max(160, int(max_width) // self.grid_cols)
+        if src_h > src_w and len(self.key_indices) >= 3:
+            self.grid_cols = len(self.key_indices)
+            self.grid_rows = 1
+            eff_max_width = max(int(max_width), 880)
+        else:
+            self.grid_cols = 2 if len(self.key_indices) > 1 else 1
+            self.grid_rows = 2 if len(self.key_indices) > 2 else 1
+            eff_max_width = int(max_width)
+
+        tile_max_w = max(160, eff_max_width // self.grid_cols)
         scale = min(1.0, float(tile_max_w) / max(src_w, 1.0))
         self.tile_W = max(160, int(round(src_w * scale)))
         self.tile_H = max(100, int(round(src_h * scale)))
@@ -136,9 +146,15 @@ class LiveIterVisualizer:
         self.W = self.tile_W * self.grid_cols
         self.H = self.tile_H * self.grid_rows
 
+        from avatar_one.sdk.nn.masks import complete_mask_missing_limbs
+
+        ix = {nm: i for i, nm in enumerate(self.kin.kp_names)}
+        self.edges = [(ix[a], ix[b]) for a, b in _SKEL_PAIRS if a in ix and b in ix]
+
         self.tile_bgs: list[np.ndarray] = []
         self.tile_gt_masks: list[np.ndarray | None] = []
         self.tile_gt_contours: list[list[np.ndarray]] = []
+        self.tile_gt_comp_contours: list[list[np.ndarray]] = []
         for idx in self.key_indices:
             fnum = int(self.frames[idx])
             raw_bgr = raw_frames.get(fnum)
@@ -151,20 +167,35 @@ class LiveIterVisualizer:
 
             gt_m = None
             gt_c: list[np.ndarray] = []
+            gt_comp_c: list[np.ndarray] = []
             if masks and fnum in masks:
                 m = np.asarray(masks[fnum]) > 0
                 if m.any():
+                    m_comp = complete_mask_missing_limbs(
+                        m, self.kp2d[idx], self.score[idx], ix, scale=float(mask_scale),
+                    )
                     m_u8 = (m.astype(np.uint8) * 255)
                     if m_u8.shape[0] != self.tile_H or m_u8.shape[1] != self.tile_W:
                         m_u8 = cv2.resize(m_u8, (self.tile_W, self.tile_H), interpolation=cv2.INTER_NEAREST)
-                    gt_m = m_u8 > 0
                     cnts, _ = cv2.findContours(m_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
                     gt_c = list(cnts)
+
+                    added = m_comp & (~m)
+                    if added.any():
+                        mc_u8 = (m_comp.astype(np.uint8) * 255)
+                        if mc_u8.shape[0] != self.tile_H or mc_u8.shape[1] != self.tile_W:
+                            mc_u8 = cv2.resize(mc_u8, (self.tile_W, self.tile_H), interpolation=cv2.INTER_NEAREST)
+                        gt_m = mc_u8 > 0
+                        add_u8 = (added.astype(np.uint8) * 255)
+                        if add_u8.shape[0] != self.tile_H or add_u8.shape[1] != self.tile_W:
+                            add_u8 = cv2.resize(add_u8, (self.tile_W, self.tile_H), interpolation=cv2.INTER_NEAREST)
+                        acnts, _ = cv2.findContours(add_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+                        gt_comp_c = list(acnts)
+                    else:
+                        gt_m = m_u8 > 0
             self.tile_gt_masks.append(gt_m)
             self.tile_gt_contours.append(gt_c)
-
-        ix = {nm: i for i, nm in enumerate(self.kin.kp_names)}
-        self.edges = [(ix[a], ix[b]) for a, b in _SKEL_PAIRS if a in ix and b in ix]
+            self.tile_gt_comp_contours.append(gt_comp_c)
 
     def _pick_keyframes(self, masks: dict[int, np.ndarray] | None, n_tiles: int = 4) -> list[int]:
         T = len(self.frames)
@@ -241,9 +272,12 @@ class LiveIterVisualizer:
             pts_iou = np.stack([xs, ys_iou], axis=-1).astype(np.int32).reshape(-1, 1, 2)
             cv2.polylines(panel, [pts_iou], False, (85, 240, 135), 2, lineType=cv2.LINE_AA)
 
-            # Oranžová křivka kp_err (normalizovaná k maximu historie)
+            # Oranžová křivka kp_err (od 3. bodu ignorujeme extrémní 1. bod z fitnet_raw)
             kp_arr = np.asarray(self.history_kp, dtype=np.float32)
-            kp_max = max(float(kp_arr.max()), 20.0)
+            if len(self.history_kp) >= 3:
+                kp_max = max(float(np.max(kp_arr[1:])), 15.0)
+            else:
+                kp_max = max(float(kp_arr.max()), 20.0)
             ys_kp = pad_y + gh - 2 - np.clip(kp_arr / kp_max, 0.0, 1.0) * (gh - 4)
             pts_kp = np.stack([xs, ys_kp], axis=-1).astype(np.int32).reshape(-1, 1, 2)
             cv2.polylines(panel, [pts_kp], False, (55, 165, 255), 1, lineType=cv2.LINE_AA)
@@ -264,6 +298,7 @@ class LiveIterVisualizer:
         """Vykreslí průběžný stav 2×2 klíčových snímků + konvergenční graf a atomicky uloží PNG + JSON."""
         import cv2
         from avatar_one.sdk.core.dqs_raster import _rasterize_dqs_mesh
+        from avatar_one.sdk.fit.physics_geometry import capsule_self_collision_np
 
         phase = str(ev.get("phase", "Infer"))
         phase_id = str(ev.get("phase_id", "refine_1"))
@@ -289,6 +324,8 @@ class LiveIterVisualizer:
                 "progress": round(progress, 4),
                 "iou_pct": self.history_iou[-1] if self.history_iou else 0.0,
                 "kp_err_px": self.history_kp[-1] if self.history_kp else 0.0,
+                "collision_mm": self._last_coll_mm,
+                "pel_z_m": self._last_pel_z_m,
                 "loss": round(loss, 5),
                 "frame_idx": self.key_frame,
                 "image_path": str(self.png_path),
@@ -378,6 +415,8 @@ class LiveIterVisualizer:
                     tile_iou = (100.0 * inter / union) if union > 0 else 0.0
                     ious.append(tile_iou)
 
+            if self.tile_gt_comp_contours[ti]:
+                cv2.drawContours(tile, self.tile_gt_comp_contours[ti], -1, (255, 225, 155), 1, lineType=cv2.LINE_AA)
             if self.tile_gt_contours[ti]:
                 cv2.drawContours(tile, self.tile_gt_contours[ti], -1, (255, 175, 55), 2, lineType=cv2.LINE_AA)
 
@@ -405,6 +444,11 @@ class LiveIterVisualizer:
 
         iou_pct = float(np.mean(ious)) if ious else 0.0
         kp_err_px = float(np.mean(kp_errs)) if kp_errs else 0.0
+        _, coll_stats = capsule_self_collision_np(kp3_all, self.kin.kp_names, height=self.height_m)
+        coll_mm = float(coll_stats.get("max_pen_mm", 0.0))
+        pel_z_m = float(np.median(pel_sub[:, 2])) if len(pel_sub) > 0 else 0.0
+        self._last_coll_mm = round(coll_mm, 2)
+        self._last_pel_z_m = round(pel_z_m, 3)
 
         if self.first_iou_pct is None and iou_pct > 0.0:
             self.first_iou_pct = iou_pct
@@ -413,15 +457,16 @@ class LiveIterVisualizer:
         self.history_iou.append(round(iou_pct, 2))
         self.history_kp.append(round(kp_err_px, 2))
 
-        # Sestavit výsledný obraz: horní HUD (32px) + 2×2 mřížka + spodní sparkline (42px)
+        # Sestavit výsledný obraz: horní HUD (32px) + mřížka + spodní sparkline (42px)
         hud_h = 32
         spark_h = 42
         hud = np.full((hud_h, self.W, 3), (16, 20, 28), dtype=np.uint8)
         iou_txt = f"IoU {iou_pct:.1f}%"
         if self.first_iou_pct is not None and len(self.history_iou) > 1:
             iou_txt += f" ({iou_pct - self.first_iou_pct:+.1f}%)"
-        hud_line = f"{phase} [{step}/{total_steps}]  |  {iou_txt}  |  kp {kp_err_px:.1f}px"
-        cv2.putText(hud, hud_line, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (240, 244, 248), 1, cv2.LINE_AA)
+        hud_line = f"{phase} [{step}/{total_steps}] | {iou_txt} | kp {kp_err_px:.1f}px | coll {coll_mm:.0f}mm | z {pel_z_m:.1f}m"
+        hud_scale = 0.46 if self.W >= 760 else 0.41
+        cv2.putText(hud, hud_line, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, hud_scale, (240, 244, 248), 1, cv2.LINE_AA)
         bar_w = int(round((self.W - 20) * progress))
         cv2.rectangle(hud, (10, hud_h - 5), (self.W - 10, hud_h - 2), (55, 62, 74), -1)
         cv2.rectangle(hud, (10, hud_h - 5), (10 + max(2, bar_w), hud_h - 2), (85, 235, 145), -1)
@@ -443,6 +488,8 @@ class LiveIterVisualizer:
             "progress": round(progress, 4),
             "iou_pct": round(iou_pct, 2),
             "kp_err_px": round(kp_err_px, 2),
+            "collision_mm": round(coll_mm, 2),
+            "pel_z_m": round(pel_z_m, 3),
             "loss": round(loss, 5),
             "frame_idx": self.key_frame,
             "image_path": str(self.png_path),

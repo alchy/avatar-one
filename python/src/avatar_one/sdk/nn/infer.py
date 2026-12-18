@@ -68,9 +68,10 @@ def predict_clip(
     flow = np.zeros_like(kp_c)
     if T > 1:
         flow[:-1] = kp_c[1:] - kp_c[:-1]
-    # Extrémní teleobjektiv (f / max(W, H) > 3.0): zastropovat vstupní ohnisko FitNetu a hloubku přeškálovat po predikci
+    # Extrémní teleobjektiv: škálovat vstupní ohnisko FitNetu konstantním faktorem (zachová zoom poměr stab[:, 0])
     max_dim = max(float(width), float(height), 1.0)
-    f_nn = np.where(f_t > 3.0 * max_dim, np.minimum(f_t, 2.5 * max_dim), f_t).astype(np.float32)
+    scale_f = min(1.0, (2.5 * max_dim) / max(float(np.median(f_t)), 1.0))
+    f_nn = (f_t * scale_f).astype(np.float32)
     rays = np.stack([(kp_c[..., 0] - cx_t[:, None]) / np.maximum(f_nn[:, None], 1.0),
                      (kp_c[..., 1] - cy_t[:, None]) / np.maximum(f_nn[:, None], 1.0)], -1) * (w_c > 0)[..., None]
     fl = np.clip(flow / np.maximum(f_nn[:, None, None], 1.0) * 100.0 * (w_c > 0)[..., None], -10.0, 10.0)

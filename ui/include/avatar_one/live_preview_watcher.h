@@ -52,6 +52,8 @@ private:
     float progress_ = 0.0f;
     float iou_ = 0.0f;
     float kp_err_ = 0.0f;
+    float live_iter_coll_mm_ = 0.0f;
+    float live_iter_pel_z_ = 0.0f;
     int seq_ = 0;
 };
 

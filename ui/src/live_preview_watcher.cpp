@@ -73,6 +73,8 @@ void LivePreviewWatcher::clear(ithaca::gui::AppServices& services) {
     progress_ = 0.0f;
     iou_ = 0.0f;
     kp_err_ = 0.0f;
+    live_iter_coll_mm_ = 0.0f;
+    live_iter_pel_z_ = 0.0f;
     seq_ = 0;
 }
 
@@ -121,6 +123,8 @@ void LivePreviewWatcher::poll(ithaca::gui::AppServices& services, bool running_i
         progress_ = j.value("progress", 0.0f);
         iou_ = j.value("iou_pct", 0.0f);
         kp_err_ = j.value("kp_err_px", 0.0f);
+        live_iter_coll_mm_ = j.value("collision_mm", 0.0f);
+        live_iter_pel_z_ = j.value("pel_z_m", 0.0f);
     } catch (...) {
         // Ignore transient partial read
     }
@@ -147,11 +151,21 @@ void LivePreviewWatcher::drawPanel(
 
     const float pulse = 0.55f + 0.45f * std::sin(static_cast<float>(last_time) * 6.0f);
     lc.circle({hdr_box.x + 10.f, hdr_box.y + 13.f}, 5.f, Paint(Ink::Apricot, pulse));
-    char live_hdr[220];
+    char live_hdr[280];
     const char* clip_lbl = clip_.empty() ? fallback_label.c_str() : clip_.c_str();
     if (image_id_.valid() && total_ > 0) {
-        std::snprintf(live_hdr, sizeof(live_hdr), "LIVE: %s  |  %s [%d/%d]  |  IoU %.1f%% · kp %.1fpx",
-                      clip_lbl, phase_.c_str(), step_, total_, iou_, kp_err_);
+        std::snprintf(
+            live_hdr,
+            sizeof(live_hdr),
+            "LIVE: %s | %s [%d/%d] | IoU %.1f%% · kp %.1fpx · coll %.0fmm · z %.1fm",
+            clip_lbl,
+            phase_.c_str(),
+            step_,
+            total_,
+            iou_,
+            kp_err_,
+            live_iter_coll_mm_,
+            live_iter_pel_z_);
     } else {
         const double elapsed = std::max(0.0, last_time - job_start_time);
         std::snprintf(live_hdr, sizeof(live_hdr), "LIVE: %s  |  Preparing FitNet & masks... (%.1fs)",
@@ -170,7 +184,7 @@ void LivePreviewWatcher::drawPanel(
     }
 
     lc.textFit({ftr_box.x + 4.f, ftr_box.y + 3.f},
-               "Blue = Video GT contour  |  Green = 3D Mesh fit  |  Yellow = Skeleton  |  Orange = 2D keypoints",
+               "Blue = Video GT contour  |  Green = 3D Mesh fit  |  Cyan = Skeleton  |  Orange = 2D keypoints",
                ftr_box.w - 8.f, Ink::Hint, Font::Label, Align::Center);
 }
 
