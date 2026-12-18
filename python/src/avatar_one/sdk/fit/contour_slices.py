@@ -100,6 +100,8 @@ def part_and_slice_contour_loss_torch(
     slice_thr_pct: float = 3.0,
     jump_thr_pct: float = 2.0,
     exp_alpha: float = 0.45,
+    vertex_weight: torch.Tensor | None = None,
+    under_weight: float = 0.45,
 ) -> dict[str, torch.Tensor]:
     """Diferencovatelný loss pro 6 částí těla (`casti_exp`) + 32 vodorovných a 16 vertikálních řezů (`rezy_exp`).
 
@@ -108,9 +110,13 @@ def part_and_slice_contour_loss_torch(
       sdf_pct: `(N_v,)` znaménková vzdálenost od GT obrysu v **procentech výšky postavy** (`> 0` vně, `< 0` uvnitř).
       w_rim: `(N_v,)` váha obrysových vrcholů (`exp(-(n_z/0.25)^2)`).
       part_idx: `(N_v,)` indexy částí těla `0..5` (`hlava, trup, nadlokti, predlokti, stehna, lytka`).
+      vertex_weight: volitelná `(N_v,)` hladká váha viditelnosti vrcholu v záběru (např. soft-frustum ∈ [0, 1]).
+        Části těla s celkovou vahou `< 4.0` jsou přeskočeny (neviditelné nohy mimo záběr se nepenalizují).
+      under_weight: váha penalizace nedoplnění řezů `nedoplni_rezy` (u oříznutých záběrů lze utlumit).
     """
     dev = sdf_pct.device
     zero = sdf_pct.new_zeros(())
+    vw = vertex_weight if (vertex_weight is not None and len(vertex_weight) == len(sdf_pct)) else None
 
     # 1) Části těla zvlášť (přečnívání + okrajová odchylka od kontury) -> casti_exp
     casti_terms: list[torch.Tensor] = []
@@ -120,9 +126,18 @@ def part_and_slice_contour_loss_torch(
             if int(pm.sum()) < 8:
                 continue
             sdf_p = sdf_pct[pm]
-            wr_p = w_rim[pm]
-            rim_err = (wr_p * sdf_p.abs()).sum() / wr_p.sum().clamp(min=1e-3)
-            over_err = F.relu(sdf_p).mean()
+            if vw is not None:
+                vw_p = vw[pm]
+                vw_sum = vw_p.sum()
+                if float(vw_sum.detach().item()) < 4.0:
+                    continue
+                wr_p = w_rim[pm] * vw_p
+                rim_err = (wr_p * sdf_p.abs()).sum() / wr_p.sum().clamp(min=1e-3)
+                over_err = (vw_p * F.relu(sdf_p)).sum() / vw_sum.clamp(min=1e-3)
+            else:
+                wr_p = w_rim[pm]
+                rim_err = (wr_p * sdf_p.abs()).sum() / wr_p.sum().clamp(min=1e-3)
+                over_err = F.relu(sdf_p).mean()
             part_err = rim_err + 0.6 * over_err
             ex_p = F.relu(part_err - float(slice_thr_pct))
             casti_terms.append(torch.expm1(torch.clamp(float(exp_alpha) * ex_p, 0.0, 4.0)))
@@ -133,8 +148,15 @@ def part_and_slice_contour_loss_torch(
     def _axis_slices_exp(coord: torch.Tensor, n_bins: int) -> tuple[torch.Tensor, torch.Tensor]:
         if len(coord) < 16 or n_bins < 2:
             return zero, zero
-        c_min = coord.detach().min()
-        c_max = coord.detach().max()
+        if vw is not None:
+            vis_m = vw.detach() > 0.25
+            if int(vis_m.sum()) < 16:
+                return zero, zero
+            c_ref = coord.detach()[vis_m]
+        else:
+            c_ref = coord.detach()
+        c_min = c_ref.min()
+        c_max = c_ref.max()
         span = (c_max - c_min).clamp(min=1.0)
         bin_id = torch.clamp(((coord.detach() - c_min) / span * float(n_bins)).long(), 0, n_bins - 1)
 
@@ -144,10 +166,22 @@ def part_and_slice_contour_loss_torch(
             bm = bin_id == b
             if int(bm.sum()) < 4:
                 continue
-            wr_b = w_rim[bm]
             sdf_b = sdf_pct[bm]
-            err_b = (wr_b * sdf_b.abs()).sum() / wr_b.sum().clamp(min=1e-3) + 0.5 * F.relu(sdf_b).mean()
-            under_b = (wr_b * F.relu(-sdf_b - 1.2)).sum() / wr_b.sum().clamp(min=1e-3)
+            if vw is not None:
+                vw_b = vw[bm]
+                vw_b_sum = vw_b.sum()
+                if float(vw_b_sum.detach().item()) < 2.0:
+                    continue
+                wr_b = w_rim[bm] * vw_b
+                err_b = (
+                    (wr_b * sdf_b.abs()).sum() / wr_b.sum().clamp(min=1e-3)
+                    + 0.5 * (vw_b * F.relu(sdf_b)).sum() / vw_b_sum.clamp(min=1e-3)
+                )
+                under_b = (wr_b * F.relu(-sdf_b - 1.2)).sum() / wr_b.sum().clamp(min=1e-3)
+            else:
+                wr_b = w_rim[bm]
+                err_b = (wr_b * sdf_b.abs()).sum() / wr_b.sum().clamp(min=1e-3) + 0.5 * F.relu(sdf_b).mean()
+                under_b = (wr_b * F.relu(-sdf_b - 1.2)).sum() / wr_b.sum().clamp(min=1e-3)
             slice_errs.append(err_b)
             under_errs.append(under_b)
         if not slice_errs:
@@ -168,7 +202,7 @@ def part_and_slice_contour_loss_torch(
     rezy_h, under_h = _axis_slices_exp(v, int(n_horiz))
     rezy_v, under_v = _axis_slices_exp(u, int(n_vert))
     nedoplni_rezy = 0.6 * under_h + 0.4 * under_v
-    rezy_exp = 0.6 * rezy_h + 0.4 * rezy_v + 0.45 * nedoplni_rezy
+    rezy_exp = 0.6 * rezy_h + 0.4 * rezy_v + float(under_weight) * nedoplni_rezy
 
     return {
         "casti_exp": casti_exp,
@@ -221,18 +255,53 @@ def compute_outer_distance_field(mask: np.ndarray) -> np.ndarray:
     return (d_out_px / h_sil).astype(np.float32)
 
 
-def compute_signed_distance_field(mask: np.ndarray) -> np.ndarray:
+def compute_signed_distance_field(
+    mask: np.ndarray,
+    open_borders: bool = False,
+    norm_height: float | None = None,
+) -> np.ndarray:
     """Spočítá znaménkové vzdálenostní pole `sdf_norm (H, W)` float32 normované výškou siluety:
       - `< 0` uvnitř kontury (hloubka v měkkých tkáních),
       - `0` na hraně kontury,
       - `> 0` vně kontury.
+
+    Při `open_borders=True` jsou hrany obrazu, kterých se maska dotýká (oříznutý záběr),
+    před `distanceTransform` doplněny replikací (~25 % rozměru) a poté oříznuty zpět,
+    takže okraj snímku není považován za obrys těla.
     """
     import cv2
 
     m_bin = (np.asarray(mask) > 0).astype(np.uint8)
     H, W = m_bin.shape[:2]
-    ys = np.where(m_bin.any(axis=1))[0]
-    h_sil = float(max(int(ys[-1] - ys[0] + 1), 16)) if len(ys) >= 2 else float(max(H * 0.65, 16.0))
+    if norm_height is not None and float(norm_height) > 1.0:
+        h_sil = float(norm_height)
+    else:
+        ys = np.where(m_bin.any(axis=1))[0]
+        h_sil = float(max(int(ys[-1] - ys[0] + 1), 16)) if len(ys) >= 2 else float(max(H * 0.65, 16.0))
+
+    if open_borders and H >= 4 and W >= 4:
+        pad_sz = max(24, int(round(0.25 * max(H, W))))
+        pad_t = pad_sz if bool(m_bin[:2, :].any()) else 0
+        pad_b = pad_sz if bool(m_bin[-2:, :].any()) else 0
+        pad_l = pad_sz if bool(m_bin[:, :2].any()) else 0
+        pad_r = pad_sz if bool(m_bin[:, -2:].any()) else 0
+        if pad_t or pad_b or pad_l or pad_r:
+            m_work = m_bin.copy()
+            if pad_t:
+                m_work[0, :] |= m_work[1, :]
+            if pad_b:
+                m_work[-1, :] |= m_work[-2, :]
+            if pad_l:
+                m_work[:, 0] |= m_work[:, 1]
+            if pad_r:
+                m_work[:, -1] |= m_work[:, -2]
+            m_pad = cv2.copyMakeBorder(m_work, pad_t, pad_b, pad_l, pad_r, cv2.BORDER_REPLICATE)
+            d_out_p = cv2.distanceTransform((1 - m_pad).astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
+            d_in_p = cv2.distanceTransform(m_pad, cv2.DIST_L2, 5).astype(np.float32)
+            d_out = d_out_p[pad_t:pad_t + H, pad_l:pad_l + W]
+            d_in = d_in_p[pad_t:pad_t + H, pad_l:pad_l + W]
+            return ((d_out - d_in) / h_sil).astype(np.float32)
+
     d_out = cv2.distanceTransform((1 - m_bin).astype(np.uint8), cv2.DIST_L2, 5).astype(np.float32)
     d_in = cv2.distanceTransform(m_bin, cv2.DIST_L2, 5).astype(np.float32)
     return ((d_out - d_in) / h_sil).astype(np.float32)

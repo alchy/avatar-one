@@ -2487,12 +2487,12 @@ void AvatarOneApp::draw(Ui& ui) {
                       loading_clip_label_.empty() ? active_action_label_.c_str() : loading_clip_label_.c_str(),
                       elapsed);
         lc.text({cx, cy + 36.f}, lmsg, Ink::Apricot, Font::Label, Align::Center);
-    } else if (has_hw_3d && has_video_panel) {
-        // Fixed 2-panel stacked layout for EVERY scene mode:
-        //   Top    = active synthesized view (Wireframe / Textured Avatar / Contour / Just Meshes)
-        //   Bottom = ALWAYS the synchronized original video of this fit
+    } else if (!force_head_2d_inspector) {
+        // Fixed 50/50 vertical split layout for EVERY clip and EVERY scene mode:
+        //   Top half    = active synthesized view (Wireframe / Textured Avatar / Contour / Just Meshes)
+        //   Bottom half = ALWAYS the synchronized original video of this fit (or placeholder if not yet extracted)
         const float gap = 6.f;
-        const float top_h = std::max(60.f, (preview_box.h - gap) * 0.52f);
+        const float top_h = std::max(60.f, (preview_box.h - gap) * 0.50f);
         const float bot_h = std::max(60.f, preview_box.h - gap - top_h);
         const Box top_box{preview_box.x, preview_box.y, preview_box.w, top_h};
         const Box bot_box{preview_box.x, preview_box.y + top_h + gap, preview_box.w, bot_h};
@@ -2502,23 +2502,36 @@ void AvatarOneApp::draw(Ui& ui) {
             tc.rect(top_box, Ink::Trough, 6.f);
             tc.frame(top_box, Ink::Line, 6.f, 1.f);
             ui.image(aligned_avatar_image_id_, top_box.inset(3.f), ithaca::view::ImageFit::Contain);
-        } else {
+        } else if (has_hw_3d) {
             drawViewport3D(ui, top_box);
+        } else {
+            PreviewRenderOptions ropts;
+            ropts.view_mode = view_mode_;
+            ropts.show_capsules = show_capsules_;
+            ropts.show_video_compare = false;
+            ropts.overlay_image_id = {};
+            ropts.aligned_avatar_image_id = aligned_avatar_image_id_;
+            ropts.textured_image_id = textured_image_id_;
+            drawAvatarPreview3D(
+                ui,
+                top_box,
+                controls_,
+                preview_clip_.empty() ? nullptr : &preview_clip_,
+                &playback_,
+                head_summary_.loaded ? &head_summary_ : nullptr,
+                ropts);
         }
 
         Canvas& vc = ui.canvas("original_video_bottom", bot_box);
         vc.rect(bot_box, Ink::Panel, 6.f);
         vc.frame(bot_box, Ink::Line, 6.f, 1.f);
-        ui.image(overlay_image_id_, bot_box.inset(3.f), ithaca::view::ImageFit::Contain);
-    } else if (has_hw_3d) {
-        // Synthetic clip without source video: full height for active synthesized view
-        if (view_mode_ == ViewMode::Contour && aligned_avatar_image_id_.valid()) {
-            Canvas& tc = ui.canvas("contour_tricolor_full", preview_box);
-            tc.rect(preview_box, Ink::Trough, 6.f);
-            tc.frame(preview_box, Ink::Line, 6.f, 1.f);
-            ui.image(aligned_avatar_image_id_, preview_box.inset(3.f), ithaca::view::ImageFit::Contain);
+        if (has_video_panel) {
+            ui.image(overlay_image_id_, bot_box.inset(3.f), ithaca::view::ImageFit::Contain);
         } else {
-            drawViewport3D(ui, preview_box);
+            const float vcx = bot_box.x + bot_box.w * 0.5f;
+            const float vcy = bot_box.y + bot_box.h * 0.5f;
+            vc.text({vcx, vcy - 10.f}, "ORIGINAL VIDEO (not cached for this clip)", Paint(Ink::Text, 0.65f), Font::Label, Align::Center);
+            vc.text({vcx, vcy + 10.f}, "Re-run Export Preview / NN Fit to generate video & contour frames", Paint(Ink::Text, 0.45f), Font::Small, Align::Center);
         }
     } else {
         PreviewRenderOptions ropts;

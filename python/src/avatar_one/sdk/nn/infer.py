@@ -14,7 +14,7 @@ from scipy.spatial.transform import Rotation
 from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.nn import model as FN
 from avatar_one.sdk.nn.kin import Kin
-from avatar_one.sdk.nn.refine import clean_detections, refine_segment
+from avatar_one.sdk.nn.refine import clean_detections, refine_segment, refine_shape_silhouette
 
 
 def predict_clip(
@@ -37,6 +37,11 @@ def predict_clip(
     ground_d: float = 0.0,
     R_cw: np.ndarray | None = None,
     t_cw: np.ndarray | None = None,
+    masks: dict[int, np.ndarray] | None = None,
+    mask_scale: float = 1.0,
+    mesh=None,
+    silhouette_steps: int = 18,
+    lock_shape: bool = False,
 ) -> MotionClip:
     """Spustí FitNet + Viterbi (w_r) + volitelné `refine_segment` a vrátí kanonický `MotionClip/1`.
 
@@ -53,7 +58,7 @@ def predict_clip(
     cx_t = np.broadcast_to(np.asarray(cx_t, dtype=np.float32), (T,)).copy()
     cy_t = np.broadcast_to(np.asarray(cy_t, dtype=np.float32), (T,)).copy()
 
-    kp_c, w_c = clean_detections(kp2d, score, ix)
+    kp_c, w_c = clean_detections(kp2d, score, ix, img_w=width, img_h=height)
     flow = np.zeros_like(kp_c)
     if T > 1:
         flow[:-1] = kp_c[1:] - kp_c[:-1]
@@ -101,7 +106,20 @@ def predict_clip(
     q_sel, R_sel, pel_sel = refine_segment(
         q_sel, R_sel, pel_sel, bone, kp_c, w_c, f_t, cx_t, cy_t,
         kin, fps=fps, contact_prob=cp_model if "contact" in out else None, steps=max(0, int(refine_steps)), H=height_m,
+        img_w=width, img_h=height,
     )
+
+    sil_done = False
+    if refine_steps > 0 and silhouette_steps > 0 and masks and mesh is not None:
+        q_sel, R_sel, pel_sel, bone, girth = refine_shape_silhouette(
+            q_sel, R_sel, pel_sel, bone, girth, fr, f_t, cx_t, cy_t,
+            masks=masks, mask_scale=float(mask_scale), mesh=mesh, H=height_m,
+            uv_obs=kp_c, w_obs=w_c,
+            steps_shape=int(silhouette_steps),
+            steps_pose=int(silhouette_steps),
+            lock_shape=bool(lock_shape),
+        )
+        sil_done = True
 
     # OpenCV kamera → buď přesně do world rámu přes (R_cw, t_cw), nebo SDK kamera (×(-1,-1,1)) → rám podlahy
     off0 = kin.offset[0].cpu().numpy() * height_m
@@ -136,6 +154,7 @@ def predict_clip(
         "bone_vec": [round(float(x), 4) for x in bone],
         "girth_vec": [round(float(x), 4) for x in girth],
     }
+    mc.meta["silhouette_refined"] = bool(sil_done)
     return mc
 
 
@@ -199,6 +218,21 @@ def find_default_checkpoint(ckpt_path: str | os.PathLike | None = None) -> pathl
     return None
 
 
+def _find_coarse_rig() -> pathlib.Path | None:
+    """Najde výchozí `base_rig.npz` pro diferencovatelný DQS `Mesh`."""
+    repo = pathlib.Path(__file__).resolve().parents[5]
+    cands = [
+        repo / "data" / "derived" / "avatar" / "_base" / "base_rig.npz",
+        repo.parent / "ithaca-avatar3" / "data" / "derived" / "avatar" / "_base" / "base_rig.npz",
+        repo.parent.parent / "ithaca-avatar3" / "data" / "derived" / "avatar" / "_base" / "base_rig.npz",
+        pathlib.Path.home() / "Projects" / "ithaca-avatar3" / "data" / "derived" / "avatar" / "_base" / "base_rig.npz",
+    ]
+    for p in cands:
+        if p.is_file():
+            return p
+    return None
+
+
 def infer_on_arrays(
     arrays_path: str | os.PathLike,
     ckpt_path: str | os.PathLike | None = None,
@@ -208,6 +242,9 @@ def infer_on_arrays(
     template=None,
     device: str = "cpu",
     auto_ckpt: bool = True,
+    silhouette_steps: int = 18,
+    video_stem: str | None = None,
+    cache_dir: str | os.PathLike | None = None,
 ) -> MotionClip:
     """Načte `.arrays.npz`, spustí FitNet + `refine_segment` a vrátí kanonický `MotionClip/1`."""
     torch.set_num_threads(max(1, min(int(threads), 7)))
@@ -244,11 +281,58 @@ def infer_on_arrays(
     kin = Kin(template=template, device=device)
     est_w = max(64.0, float(np.median(cx_t)) * 2.0)
     est_h = max(64.0, float(np.median(cy_t)) * 2.0)
+
+    # Volitelné siluetové dotažení (Kolo 2a/2b) proti předpočítané masce popředí
+    sil_masks: dict[int, np.ndarray] | None = None
+    sil_scale = 1.0
+    sil_mesh = None
+    if refine_steps > 0 and silhouette_steps > 0:
+        try:
+            from avatar_one.sdk.nn.masks import filter_disconnected_by_pose, find_mask_cache
+            from avatar_one.sdk.nn.mesh import Mesh
+
+            stem = video_stem or (p.parent.parent.name if p.parent.name == "segments" else p.parent.name)
+            mp = find_mask_cache(stem, cache_dir=cache_dir)
+            rig_p = _find_coarse_rig()
+            if mp is not None and rig_p is not None:
+                with np.load(mp, allow_pickle=False) as mz:
+                    fr_m = mz["frame"].astype(int) if "frame" in mz.files else np.arange(len(mz["mask"]), dtype=int)
+                    m_arr = mz["mask"]
+                    sil_scale = float(mz["scale"]) if "scale" in mz.files else 1.0
+                    op = mp.with_name("outline.npz")
+                    if op.is_file():
+                        oz = np.load(op, allow_pickle=True)
+                        om = oz["mask"]
+                        if len(om) >= len(m_arr):
+                            om_sub = om[:len(m_arr)]
+                            rm_cov = float(m_arr.mean())
+                            om_cov = float(om_sub.mean())
+                            mode = str(oz["mode"].item()) if "mode" in oz.files else ""
+                            lo_r = 0.20 if mode in ("temporal", "stabilized", "repair") else 0.50
+                            hi_r = 1.65 if mode == "repair" else 1.50
+                            if 0.008 <= om_cov < 0.45 and (rm_cov <= 1e-6 or lo_r * rm_cov <= om_cov <= hi_r * rm_cov):
+                                m_arr = om_sub
+                    ix_m = {int(f): i for i, f in enumerate(fr_m)}
+                    sil_masks = {}
+                    for ti, fi in enumerate(fr):
+                        if int(fi) in ix_m:
+                            mf = np.asarray(m_arr[ix_m[int(fi)]]) > 0
+                            mf = filter_disconnected_by_pose(mf, kp2d[ti], scale=sil_scale)
+                            sil_masks[int(fi)] = mf
+                if len(sil_masks) >= 2:
+                    sil_mesh = Mesh.from_rig(rig_p, coarse=True, device=device)
+        except Exception:
+            sil_masks = None
+            sil_mesh = None
+
     mc = predict_clip(
         kp2d, sc, f_t, cx_t, cy_t, model, kin=kin, frames=fr, fps=fps,
         width=est_w, height=est_h,
         viterbi_r=viterbi_r, refine_steps=refine_steps, R_cw=R_cw_seq, t_cw=t_cw_seq,
+        masks=sil_masks, mask_scale=sil_scale, mesh=sil_mesh,
+        silhouette_steps=int(silhouette_steps),
     )
     if resolved is not None:
-        mc.solver = f"fitnet/{resolved.stem}+refine" if refine_steps > 0 else f"fitnet/{resolved.stem}"
+        tag = "+sil" if mc.meta.get("silhouette_refined") else ""
+        mc.solver = f"fitnet/{resolved.stem}+refine{tag}" if refine_steps > 0 else f"fitnet/{resolved.stem}"
     return mc

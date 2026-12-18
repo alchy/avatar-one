@@ -213,6 +213,50 @@ def _compute_dqs_mesh(
         return None, None
 
 
+def _clip_poly_to_viewport(poly: np.ndarray, W: int, H: int) -> np.ndarray:
+    """Sutherland-Hodgman oříznutí 2D konvexního polygonu na viditelný viewport `[0, W-1] × [0, H-1]`."""
+    pts = [(float(p[0]), float(p[1])) for p in poly]
+    if len(pts) < 3:
+        return np.zeros((0, 2), dtype=np.int32)
+    x_min, x_max = 0.0, float(max(W - 1, 0))
+    y_min, y_max = 0.0, float(max(H - 1, 0))
+
+    def _clip_edge(inp: list[tuple[float, float]], inside_fn, intersect_fn) -> list[tuple[float, float]]:
+        if not inp:
+            return []
+        out: list[tuple[float, float]] = []
+        s = inp[-1]
+        s_in = inside_fn(s)
+        for e in inp:
+            e_in = inside_fn(e)
+            if e_in:
+                if not s_in:
+                    out.append(intersect_fn(s, e))
+                out.append(e)
+            elif s_in:
+                out.append(intersect_fn(s, e))
+            s, s_in = e, e_in
+        return out
+
+    def _ix(a, b, x_val):
+        dx = b[0] - a[0]
+        t = 0.0 if abs(dx) < 1e-9 else (x_val - a[0]) / dx
+        return (x_val, a[1] + t * (b[1] - a[1]))
+
+    def _iy(a, b, y_val):
+        dy = b[1] - a[1]
+        t = 0.0 if abs(dy) < 1e-9 else (y_val - a[1]) / dy
+        return (a[0] + t * (b[0] - a[0]), y_val)
+
+    pts = _clip_edge(pts, lambda p: p[0] >= x_min, lambda a, b: _ix(a, b, x_min))
+    pts = _clip_edge(pts, lambda p: p[0] <= x_max, lambda a, b: _ix(a, b, x_max))
+    pts = _clip_edge(pts, lambda p: p[1] >= y_min, lambda a, b: _iy(a, b, y_min))
+    pts = _clip_edge(pts, lambda p: p[1] <= y_max, lambda a, b: _iy(a, b, y_max))
+    if len(pts) < 3:
+        return np.zeros((0, 2), dtype=np.int32)
+    return np.round(np.asarray(pts, dtype=np.float32)).astype(np.int32)
+
+
 def _rasterize_dqs_mesh(
     V_t: np.ndarray,
     faces: np.ndarray,
@@ -242,7 +286,14 @@ def _rasterize_dqs_mesh(
     n_u = n / np.maximum(n_len, 1e-8)
 
     z_tri = (pc[faces[:, 0], 2] + pc[faces[:, 1], 2] + pc[faces[:, 2], 2]) / 3.0
-    front = (n_u[:, 2] < 0.0) & (z_tri > 0.25)
+    z_min_tri = np.minimum(np.minimum(pc[faces[:, 0], 2], pc[faces[:, 1], 2]), pc[faces[:, 2], 2])
+    u_f = u[faces]
+    v_f = v[faces]
+    in_vp = (
+        (u_f.max(axis=1) >= 0.0) & (u_f.min(axis=1) < float(W))
+        & (v_f.max(axis=1) >= 0.0) & (v_f.min(axis=1) < float(H))
+    )
+    front = (n_u[:, 2] < 0.0) & (z_min_tri > 0.15) & in_vp
     f_idx = np.where(front)[0]
     order = f_idx[np.argsort(-z_tri[f_idx])]
 
@@ -252,7 +303,7 @@ def _rasterize_dqs_mesh(
     shade = (0.30 + 0.70 * ndotl).astype(np.float32)
 
     pts2d = np.stack([u, v], axis=-1)
-    tri_pts = np.round(pts2d[faces[order]]).astype(np.int32)
+    tri_pts_f = pts2d[faces[order]]
 
     clay_base = np.array([150.0, 185.0, 225.0], dtype=np.float32)
     clay_shaded = np.clip(clay_base[None, :] * shade[:, None], 0, 255).astype(np.uint8)
@@ -262,8 +313,15 @@ def _rasterize_dqs_mesh(
     clay_img = np.zeros((H, W, 3), dtype=np.uint8)
     shade_img = np.zeros((H, W), dtype=np.uint8)
 
+    x_hi, y_hi = float(W - 1), float(H - 1)
     for k in range(len(order)):
-        pts = tri_pts[k]
+        pf = tri_pts_f[k]
+        if (pf[:, 0].min() < 0.0) or (pf[:, 0].max() > x_hi) or (pf[:, 1].min() < 0.0) or (pf[:, 1].max() > y_hi):
+            pts = _clip_poly_to_viewport(pf, W, H)
+            if len(pts) < 3:
+                continue
+        else:
+            pts = np.round(pf).astype(np.int32)
         cv2.fillConvexPoly(mesh_mask, pts, 255)
         c_cl = clay_shaded[k]
         cv2.fillConvexPoly(clay_img, pts, (int(c_cl[0]), int(c_cl[1]), int(c_cl[2])))
@@ -423,14 +481,19 @@ def _render_video_overlays(
                 uv_b, z_b = _proj(Bw_world[t])
                 for c_i in range(len(R_cap)):
                     z_m = 0.5 * (float(z_a[c_i]) + float(z_b[c_i]))
-                    if z_m <= 0.2 or not (np.isfinite(uv_a[c_i]).all() and np.isfinite(uv_b[c_i]).all()):
+                    if min(float(z_a[c_i]), float(z_b[c_i])) <= 0.15 or z_m <= 0.2 or not (np.isfinite(uv_a[c_i]).all() and np.isfinite(uv_b[c_i]).all()):
                         continue
-                    rad_px = max(2, int(round(float(R_cap[c_i]) * fx / z_m * scale)))
+                    rad_px = max(2, min(max(W, H), int(round(float(R_cap[c_i]) * fx / z_m * scale))))
                     pa = (int(round(uv_a[c_i, 0] * scale)), int(round(uv_a[c_i, 1] * scale)))
                     pb = (int(round(uv_b[c_i, 0] * scale)), int(round(uv_b[c_i, 1] * scale)))
-                    cv2.line(mask, pa, pb, 255, thickness=max(2, 2 * rad_px), lineType=cv2.LINE_AA)
-                    cv2.circle(mask, pa, rad_px, 255, -1, lineType=cv2.LINE_AA)
-                    cv2.circle(mask, pb, rad_px, 255, -1, lineType=cv2.LINE_AA)
+                    ok_l, pa_c, pb_c = cv2.clipLine((-rad_px, -rad_px, W + 2 * rad_px, H + 2 * rad_px), pa, pb)
+                    if not ok_l:
+                        continue
+                    cv2.line(mask, pa_c, pb_c, 255, thickness=max(2, 2 * rad_px), lineType=cv2.LINE_AA)
+                    if -rad_px <= pa[0] <= W + rad_px and -rad_px <= pa[1] <= H + rad_px:
+                        cv2.circle(mask, pa, rad_px, 255, -1, lineType=cv2.LINE_AA)
+                    if -rad_px <= pb[0] <= W + rad_px and -rad_px <= pb[1] <= H + rad_px:
+                        cv2.circle(mask, pb, rad_px, 255, -1, lineType=cv2.LINE_AA)
 
             # Presny obrys postavy z videa (ground truth):
             # priorita 1 = přesné masky z ../ithaca-avatar4 (outline.npz / masks.npz), priorita 2 = extract_clean_silhouette
@@ -494,6 +557,8 @@ def _render_video_overlays(
                 for ki in range(min(kp2d_det.shape[1], len(uv_kp))):
                     if kp2d_score[t, ki] > 0.35 and np.isfinite(kp2d_det[t, ki]).all():
                         du, dv = float(kp2d_det[t, ki, 0]), float(kp2d_det[t, ki, 1])
+                        if not (0.0 <= du <= float(W0) and 0.0 <= dv <= float(H0)):
+                            continue
                         cv2.circle(img, (int(round(du * scale)), int(round(dv * scale))), 3, (50, 60, 255), -1, lineType=cv2.LINE_AA)
                         if np.isfinite(uv_kp[ki]).all():
                             err_px_list.append(float(np.hypot(du - uv_kp[ki, 0], dv - uv_kp[ki, 1])))

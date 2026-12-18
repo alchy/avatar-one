@@ -833,11 +833,12 @@ def _cmd_infer_nn(args) -> int:
         strict_video=True,
     )
     bs_src = bs_p.name if bs_p is not None else "default"
-    if bone_shape is None and isinstance(clip.meta, dict) and "fitnet_shape" in clip.meta:
+    explicit_bs = bool(getattr(args, "body_shape", ""))
+    if (bone_shape is None or (not explicit_bs and clip.meta.get("silhouette_refined"))) and isinstance(clip.meta, dict) and "fitnet_shape" in clip.meta:
         fs = clip.meta["fitnet_shape"]
         bone_shape = np.asarray(fs["bone_vec"], dtype=np.float32)
         girth_shape = np.asarray(fs["girth_vec"], dtype=np.float32)
-        bs_src = "fitnet"
+        bs_src = "fitnet+sil" if clip.meta.get("silhouette_refined") else "fitnet"
 
     payload = export_clip_preview(
         tpl, clip, out_p, gestures=gestures, label=label,
