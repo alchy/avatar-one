@@ -815,6 +815,8 @@ def _cmd_infer_nn(args) -> int:
         use_live = not bool(getattr(args, "no_live_preview", False))
 
         def _on_infer_progress(meta: dict) -> None:
+            if meta.get("skipped"):
+                return
             phase = str(meta.get("phase", "Infer"))
             st = int(meta.get("step", 1))
             tot = int(meta.get("total_steps", 1))
@@ -833,7 +835,7 @@ def _cmd_infer_nn(args) -> int:
             npz_path, ckpt_path=ckpt_path, refine_steps=args.refine, threads=2, template=tpl,
             video_path=getattr(args, "video", "") or None,
             on_progress=_on_infer_progress,
-            progress_every=int(getattr(args, "progress_every", 10) or 10),
+            progress_every=int(getattr(args, "progress_every", 2) or 2),
             live_dir=out_p.parent if use_live else None,
             live_label=live_label,
         )
@@ -1043,7 +1045,7 @@ def main() -> None:
     p_in.add_argument("--ckpt", type=str, default="", help="Volitelná cesta k .pt checkpointu FitNet")
     p_in.add_argument("--refine", type=int, default=35, help="Kroky refine.py (0 = surový FitNet)")
     p_in.add_argument("--out", type=str, default="", help="Výstupní preview_frames.json")
-    p_in.add_argument("--progress-every", type=int, default=10, help="Interval živého náhledu iterací (kroky)")
+    p_in.add_argument("--progress-every", type=int, default=2, help="Interval živého náhledu iterací (kroky)")
     p_in.add_argument("--no-live-preview", action="store_true", help="Vypnout průběžné ukládání live_iter.png/json")
 
     p_hd = sub.add_parser("fit-head", help="Multi-view fit 3D hlavy (+ volitelný 4K UV bake)")

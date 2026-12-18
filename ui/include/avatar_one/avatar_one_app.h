@@ -171,7 +171,7 @@ private:
     ithaca::view::ImageId head_render_id_{};
 
     // Live iteration viewer during infer-nn
-    bool follow_live_compute_ = false;
+    bool follow_live_compute_ = true;
     std::string live_iter_dir_;
     std::filesystem::file_time_type live_iter_mtime_{};
     bool has_live_iter_mtime_ = false;

@@ -1251,14 +1251,15 @@ void AvatarOneApp::pollLiveIterSnapshot() {
         const auto j = nlohmann::json::parse(f);
         if (!j.is_object()) return;
         const int seq = j.value("seq", 0);
-        if (seq <= 0) return;
+        if (seq <= 0 || seq == live_iter_seq_) return;
         const std::string img_path = j.value("image_path", (std::filesystem::path(live_iter_dir_) / "live_iter.png").string());
         if (!std::filesystem::exists(img_path, ec)) return;
-        auto res = services_.images().load(img_path);
-        if (!res.ok()) return;
         if (live_iter_image_id_.valid()) {
             services_.images().release(live_iter_image_id_);
+            live_iter_image_id_ = {};
         }
+        auto res = services_.images().load(img_path);
+        if (!res.ok()) return;
         live_iter_image_id_ = res.value();
         live_iter_mtime_ = mt;
         has_live_iter_mtime_ = true;
@@ -1522,7 +1523,7 @@ void AvatarOneApp::onFrameBegin(const FrameInfo& frame) {
             }
         }
     }
-    const double reload_interval = (runner_.running() && active_action_tag_ == "infer-nn") ? 0.20 : 0.40;
+    const double reload_interval = (runner_.running() && active_action_tag_ == "infer-nn") ? 0.15 : 0.40;
     if (frame.time - last_mtime_check_time_ >= reload_interval) {
         last_mtime_check_time_ = frame.time;
         checkDiskAutoReload();

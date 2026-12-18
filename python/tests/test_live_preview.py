@@ -42,6 +42,7 @@ def test_live_iter_visualizer_writes_png_and_json(tmp_path: pathlib.Path) -> Non
         masks=masks,
         mask_scale=0.5,
         mesh=None,
+        min_interval_s=0.0,
     )
 
     q = np.zeros((T, len(kin.t.dofs)), dtype=np.float32)

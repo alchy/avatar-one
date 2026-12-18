@@ -1,8 +1,8 @@
 """Živý průběžný náhled iterací `infer-nn` (`live_iter.png` + `live_iter.json`).
 
-Renderuje 1 reprezentativní klíčový snímek na každou reportovanou iteraci/fázi
-(FitNet raw → Refine Phase 1 → Refine Phase 2 → Kolo 2a → Kolo 2b) s atomickým
-zápisem na disk, aby jej C++ editor `avatar-one-gui` mohl plynule přenačítat.
+Renderuje 2×2 mřížku 4 reprezentativních klíčových snímků napříč klipem (15 %, 40 %, 65 %, 85 %)
++ živý konvergenční graf (IoU + kp_err) v reálném čase na každou fázi/iteraci
+(FitNet raw → Refine Phase 1 → Refine Phase 2 → Kolo 2a → Kolo 2b → Export).
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import time
 from typing import Any
 
 import numpy as np
@@ -17,11 +18,12 @@ import torch
 
 
 _PHASE_PROGRESS: dict[str, tuple[float, float]] = {
-    "fitnet_raw": (0.12, 0.15),
-    "refine_1": (0.15, 0.45),
-    "refine_2": (0.45, 0.65),
-    "sil_shape": (0.65, 0.80),
-    "sil_pose": (0.80, 0.95),
+    "fitnet_raw": (0.10, 0.14),
+    "refine_1": (0.14, 0.44),
+    "refine_2": (0.44, 0.62),
+    "sil_shape": (0.62, 0.78),
+    "sil_pose": (0.78, 0.92),
+    "export": (0.92, 0.99),
 }
 
 _SKEL_PAIRS: tuple[tuple[str, str], ...] = (
@@ -63,7 +65,7 @@ def _atomic_write_png(path: pathlib.Path, img_bgr: np.ndarray) -> bool:
 
 
 class LiveIterVisualizer:
-    """Lehký renderér průběžných iterací `infer-nn` pro živé sledování v editoru."""
+    """Lehký renderér průběžných iterací `infer-nn` (2×2 mřížka + konvergenční graf)."""
 
     def __init__(
         self,
@@ -83,6 +85,7 @@ class LiveIterVisualizer:
         mask_scale: float = 1.0,
         mesh=None,
         max_width: int = 640,
+        min_interval_s: float = 0.20,
     ) -> None:
         import cv2
 
@@ -100,90 +103,163 @@ class LiveIterVisualizer:
         self.kin = kin
         self.height_m = float(height_m)
         self.mesh = mesh
+        self.min_interval_s = float(min_interval_s)
+        self._last_write_t = 0.0
         self.seq = 0
         self.first_iou_pct: float | None = None
         self.first_kp_err_px: float | None = None
         self.history_iou: list[float] = []
         self.history_kp: list[float] = []
 
-        self.key_idx = self._pick_keyframe(masks)
+        self.key_indices = self._pick_keyframes(masks, n_tiles=4)
+        self.key_idx = self.key_indices[len(self.key_indices) // 2]
         self.key_frame = int(self.frames[self.key_idx]) if len(self.frames) > 0 else 0
+        self.grid_cols = 2 if len(self.key_indices) > 1 else 1
+        self.grid_rows = 2 if len(self.key_indices) > 2 else 1
 
-        # Načíst 1 pozadí z videa (jednou na celý klip)
+        # Načíst pozadí vybraných snímků z videa jednou na celý klip
         src_w = max(64.0, float(np.median(self.cx_t)) * 2.0)
         src_h = max(64.0, float(np.median(self.cy_t)) * 2.0)
-        raw_bgr = self._read_video_frame(video_path, self.key_frame)
-        if raw_bgr is not None:
-            src_h, src_w = float(raw_bgr.shape[0]), float(raw_bgr.shape[1])
+        raw_frames = self._read_video_frames(video_path, [int(self.frames[i]) for i in self.key_indices])
+        for rf in raw_frames.values():
+            if rf is not None:
+                src_h, src_w = float(rf.shape[0]), float(rf.shape[1])
+                break
 
-        scale = min(1.0, float(max_width) / max(src_w, 1.0))
-        self.W = max(160, int(round(src_w * scale)))
-        self.H = max(120, int(round(src_h * scale)))
-        self.scale = float(self.W) / max(src_w, 1.0)
+        tile_max_w = max(160, int(max_width) // self.grid_cols)
+        scale = min(1.0, float(tile_max_w) / max(src_w, 1.0))
+        self.tile_W = max(160, int(round(src_w * scale)))
+        self.tile_H = max(100, int(round(src_h * scale)))
+        self.scale = float(self.tile_W) / max(src_w, 1.0)
+        self.W = self.tile_W * self.grid_cols
+        self.H = self.tile_H * self.grid_rows
 
-        if raw_bgr is not None:
-            resized = cv2.resize(raw_bgr, (self.W, self.H), interpolation=cv2.INTER_AREA)
-            self.base_bg = np.clip(resized.astype(np.float32) * 0.50, 0, 255).astype(np.uint8)
-        else:
-            self.base_bg = np.full((self.H, self.W, 3), (24, 28, 36), dtype=np.uint8)
+        self.tile_bgs: list[np.ndarray] = []
+        self.tile_gt_masks: list[np.ndarray | None] = []
+        self.tile_gt_contours: list[list[np.ndarray]] = []
+        for idx in self.key_indices:
+            fnum = int(self.frames[idx])
+            raw_bgr = raw_frames.get(fnum)
+            if raw_bgr is not None:
+                resized = cv2.resize(raw_bgr, (self.tile_W, self.tile_H), interpolation=cv2.INTER_AREA)
+                bg = np.clip(resized.astype(np.float32) * 0.50, 0, 255).astype(np.uint8)
+            else:
+                bg = np.full((self.tile_H, self.tile_W, 3), (24, 28, 36), dtype=np.uint8)
+            self.tile_bgs.append(bg)
 
-        # Předpočítat modrou GT konturu masky (včetně děr RETR_CCOMP)
-        self.gt_mask: np.ndarray | None = None
-        self.gt_contours: list[np.ndarray] = []
-        if masks and self.key_frame in masks:
-            m = np.asarray(masks[self.key_frame]) > 0
-            if m.any():
-                m_u8 = (m.astype(np.uint8) * 255)
-                if m_u8.shape[0] != self.H or m_u8.shape[1] != self.W:
-                    m_u8 = cv2.resize(m_u8, (self.W, self.H), interpolation=cv2.INTER_NEAREST)
-                self.gt_mask = m_u8 > 0
-                cnts, _ = cv2.findContours(m_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-                self.gt_contours = list(cnts)
+            gt_m = None
+            gt_c: list[np.ndarray] = []
+            if masks and fnum in masks:
+                m = np.asarray(masks[fnum]) > 0
+                if m.any():
+                    m_u8 = (m.astype(np.uint8) * 255)
+                    if m_u8.shape[0] != self.tile_H or m_u8.shape[1] != self.tile_W:
+                        m_u8 = cv2.resize(m_u8, (self.tile_W, self.tile_H), interpolation=cv2.INTER_NEAREST)
+                    gt_m = m_u8 > 0
+                    cnts, _ = cv2.findContours(m_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+                    gt_c = list(cnts)
+            self.tile_gt_masks.append(gt_m)
+            self.tile_gt_contours.append(gt_c)
 
         ix = {nm: i for i, nm in enumerate(self.kin.kp_names)}
         self.edges = [(ix[a], ix[b]) for a, b in _SKEL_PAIRS if a in ix and b in ix]
 
-    def _pick_keyframe(self, masks: dict[int, np.ndarray] | None) -> int:
+    def _pick_keyframes(self, masks: dict[int, np.ndarray] | None, n_tiles: int = 4) -> list[int]:
         T = len(self.frames)
         if T <= 1:
-            return 0
-        mid = T // 2
-        best_i = mid
-        best_score = -1.0
-        lo = max(0, int(round(T * 0.2)))
-        hi = min(T, int(round(T * 0.8)) + 1)
-        for i in range(lo, max(lo + 1, hi)):
-            vis = float((self.score[i] > 0.3).sum())
-            has_m = bool(masks and int(self.frames[i]) in masks and np.asarray(masks[int(self.frames[i])]).any())
-            dist_pen = abs(i - mid) / max(float(T), 1.0)
-            sc = (100.0 if has_m else 0.0) + vis - 5.0 * dist_pen
-            if sc > best_score:
-                best_score = sc
-                best_i = i
-        return best_i
+            return [0]
+        if T < 4:
+            return [T // 2]
+        anchors = [0.15, 0.40, 0.65, 0.85][:n_tiles]
+        chosen: list[int] = []
+        used: set[int] = set()
+        win = max(1, T // 10)
+        for frac in anchors:
+            center = int(round(frac * (T - 1)))
+            lo = max(0, center - win)
+            hi = min(T - 1, center + win)
+            best_i = center
+            best_sc = -1e9
+            for i in range(lo, hi + 1):
+                if i in used:
+                    continue
+                vis = float((self.score[i] > 0.3).sum())
+                has_m = bool(masks and int(self.frames[i]) in masks and np.asarray(masks[int(self.frames[i])]).any())
+                sc = (100.0 if has_m else 0.0) + vis - 0.5 * abs(i - center)
+                if sc > best_sc:
+                    best_sc = sc
+                    best_i = i
+            used.add(best_i)
+            chosen.append(best_i)
+        return sorted(chosen)
 
     @staticmethod
-    def _read_video_frame(video_path: str | os.PathLike | None, frame_idx: int) -> np.ndarray | None:
+    def _read_video_frames(video_path: str | os.PathLike | None, frame_indices: list[int]) -> dict[int, np.ndarray | None]:
+        out: dict[int, np.ndarray | None] = {}
         if not video_path:
-            return None
+            return out
         vp = pathlib.Path(video_path)
         if not vp.is_file():
-            return None
+            return out
         try:
             import cv2
 
             cap = cv2.VideoCapture(str(vp))
             if not cap.isOpened():
-                return None
-            cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(frame_idx)))
-            ok, bgr = cap.read()
+                return out
+            for fidx in sorted(set(frame_indices)):
+                cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, int(fidx)))
+                ok, bgr = cap.read()
+                out[int(fidx)] = bgr if ok and bgr is not None else None
             cap.release()
-            return bgr if ok and bgr is not None else None
         except Exception:
-            return None
+            pass
+        return out
 
-    def update(self, ev: dict[str, Any]) -> dict[str, Any]:
-        """Vykreslí průběžný stav klíčového snímku a atomicky uloží PNG + JSON."""
+    def _draw_sparkline(self, width: int, height: int) -> np.ndarray:
+        """Spodní panel s živou křivkou IoU (zelená) a kp_err (oranžová)."""
+        import cv2
+
+        panel = np.full((height, width, 3), (18, 22, 30), dtype=np.uint8)
+        cv2.line(panel, (0, 0), (width - 1, 0), (50, 58, 72), 1)
+        pad_x = 10
+        pad_y = 6
+        gw = max(40, width - 2 * pad_x)
+        gh = max(12, height - 2 * pad_y)
+
+        # Mřížka
+        cv2.rectangle(panel, (pad_x, pad_y), (pad_x + gw, pad_y + gh), (34, 40, 52), 1)
+
+        n_pts = len(self.history_iou)
+        if n_pts >= 2:
+            # Zelená křivka IoU (0..100%)
+            xs = np.linspace(pad_x + 2, pad_x + gw - 2, n_pts)
+            iou_arr = np.clip(np.asarray(self.history_iou, dtype=np.float32), 0.0, 100.0)
+            ys_iou = pad_y + gh - 2 - (iou_arr / 100.0) * (gh - 4)
+            pts_iou = np.stack([xs, ys_iou], axis=-1).astype(np.int32).reshape(-1, 1, 2)
+            cv2.polylines(panel, [pts_iou], False, (85, 240, 135), 2, lineType=cv2.LINE_AA)
+
+            # Oranžová křivka kp_err (normalizovaná k maximu historie)
+            kp_arr = np.asarray(self.history_kp, dtype=np.float32)
+            kp_max = max(float(kp_arr.max()), 20.0)
+            ys_kp = pad_y + gh - 2 - np.clip(kp_arr / kp_max, 0.0, 1.0) * (gh - 4)
+            pts_kp = np.stack([xs, ys_kp], axis=-1).astype(np.int32).reshape(-1, 1, 2)
+            cv2.polylines(panel, [pts_kp], False, (55, 165, 255), 1, lineType=cv2.LINE_AA)
+
+        cv2.putText(
+            panel,
+            f"Convergence ({n_pts} updates): Green=IoU%  Orange=kp_err",
+            (pad_x + 6, pad_y + 13),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.38,
+            (175, 185, 200),
+            1,
+            cv2.LINE_AA,
+        )
+        return panel
+
+    def update(self, ev: dict[str, Any], force: bool = False) -> dict[str, Any]:
+        """Vykreslí průběžný stav 2×2 klíčových snímků + konvergenční graf a atomicky uloží PNG + JSON."""
         import cv2
         from avatar_one.sdk.runtime.preview import _rasterize_dqs_mesh
 
@@ -193,102 +269,140 @@ class LiveIterVisualizer:
         total_steps = max(1, int(ev.get("total_steps", 1)))
         loss = float(ev.get("loss", 0.0))
 
-        p0, p1 = _PHASE_PROGRESS.get(phase_id, (0.15, 0.95))
+        p0, p1 = _PHASE_PROGRESS.get(phase_id, (0.14, 0.92))
         frac = min(1.0, max(0.0, float(step) / float(total_steps)))
         progress = float(p0 + (p1 - p0) * frac)
 
-        k = self.key_idx
+        now = time.monotonic()
+        is_boundary = (step == 1 or step >= total_steps or phase_id == "fitnet_raw")
+        if not force and not is_boundary and (now - self._last_write_t) < self.min_interval_s:
+            return {
+                "format": "ithaca-live-iter/1",
+                "seq": self.seq,
+                "clip_label": self.clip_label,
+                "phase": phase,
+                "phase_id": phase_id,
+                "step": step,
+                "total_steps": total_steps,
+                "progress": round(progress, 4),
+                "iou_pct": self.history_iou[-1] if self.history_iou else 0.0,
+                "kp_err_px": self.history_kp[-1] if self.history_kp else 0.0,
+                "loss": round(loss, 5),
+                "frame_idx": self.key_frame,
+                "image_path": str(self.png_path),
+                "skipped": True,
+            }
+
         q_arr = np.asarray(ev["q"], dtype=np.float32)
         R_arr = np.asarray(ev["R"], dtype=np.float32)
         pel_arr = np.asarray(ev["pel"], dtype=np.float32)
-        bone_arr = np.asarray(ev.get("bone", np.ones(len(self.kin.bone_names) if hasattr(self.kin, "bone_names") else 12, np.float32)), dtype=np.float32)
+        bone_arr = np.asarray(
+            ev.get("bone", np.ones(len(self.kin.bone_names) if hasattr(self.kin, "bone_names") else 12, np.float32)),
+            dtype=np.float32,
+        )
         girth_arr = ev.get("girth")
 
-        q_k = q_arr[k:k + 1] if q_arr.ndim == 2 else q_arr[None]
-        R_k = R_arr[k:k + 1] if R_arr.ndim == 3 else R_arr[None]
-        pel_k = pel_arr[k:k + 1] if pel_arr.ndim == 2 else pel_arr[None]
+        idxs = self.key_indices
+        n_t = len(idxs)
+        q_sub = q_arr[idxs] if q_arr.ndim == 2 else np.repeat(q_arr[None], n_t, axis=0)
+        R_sub = R_arr[idxs] if R_arr.ndim == 3 else np.repeat(R_arr[None], n_t, axis=0)
+        pel_sub = pel_arr[idxs] if pel_arr.ndim == 2 else np.repeat(pel_arr[None], n_t, axis=0)
 
         dev = self.kin.offset.device
         with torch.no_grad():
-            qt = torch.as_tensor(q_k, dtype=torch.float32, device=dev)
-            Rt = torch.as_tensor(R_k, dtype=torch.float32, device=dev)
-            pt = torch.as_tensor(pel_k, dtype=torch.float32, device=dev)
-            bt = torch.as_tensor(bone_arr, dtype=torch.float32, device=dev)[None]
-            Hh = torch.full((1,), self.height_m, dtype=torch.float32, device=dev)
+            qt = torch.as_tensor(q_sub, dtype=torch.float32, device=dev)
+            Rt = torch.as_tensor(R_sub, dtype=torch.float32, device=dev)
+            pt = torch.as_tensor(pel_sub, dtype=torch.float32, device=dev)
+            bt = torch.as_tensor(bone_arr, dtype=torch.float32, device=dev)[None].expand(n_t, -1)
+            Hh = torch.full((n_t,), self.height_m, dtype=torch.float32, device=dev)
             off0 = self.kin.offset[0] * self.height_m
             rp = pt - (Rt @ off0)
             Rw, Pw, sf = self.kin.fk(Rt, rp, qt, Hh, bt)
-            kp3 = self.kin.keypoints(Rw, Pw, sf, Hh)[0].cpu().numpy()
+            kp3_all = self.kin.keypoints(Rw, Pw, sf, Hh).cpu().numpy()
 
-            V_k = None
+            V_all = None
             if self.mesh is not None:
                 from avatar_one.sdk.nn import model as FN
 
                 gt = (
-                    torch.as_tensor(np.asarray(girth_arr, dtype=np.float32), dtype=torch.float32, device=dev)[None]
+                    torch.as_tensor(np.asarray(girth_arr, dtype=np.float32), dtype=torch.float32, device=dev)[None].expand(n_t, -1)
                     if girth_arr is not None
-                    else torch.ones((1, len(FN.BODY)), dtype=torch.float32, device=dev)
+                    else torch.ones((n_t, len(FN.BODY)), dtype=torch.float32, device=dev)
                 )
                 try:
-                    V_k = self.mesh.vertices(Rt, rp, qt, Hh, bone=bt, girth=gt)[0].cpu().numpy()
+                    V_all = self.mesh.vertices(Rt, rp, qt, Hh, bone=bt, girth=gt).cpu().numpy()
                 except Exception:
-                    V_k = None
+                    V_all = None
 
-        fx = float(self.f_t[k])
-        cx = float(self.cx_t[k])
-        cy = float(self.cy_t[k])
-
-        # Projekce 3D klíčových bodů do 2D zdroje a na plátno
-        z_c = np.maximum(kp3[:, 2], 0.1)
-        uv_src = np.stack([fx * kp3[:, 0] / z_c + cx, fx * kp3[:, 1] / z_c + cy], axis=-1)
-        uv_obs = self.kp2d[k]
-        w_obs = self.score[k]
-        valid_kp = (w_obs > 0.3) & np.isfinite(uv_obs).all(-1)
-        kp_err_px = float(np.mean(np.linalg.norm(uv_src[valid_kp] - uv_obs[valid_kp], axis=-1))) if valid_kp.any() else 0.0
-
-        canvas = self.base_bg.copy()
-        iou_pct = 0.0
-
-        # Zelená silueta 3D DQS meshe (pokud máme mesh)
         faces_attr = getattr(self.mesh, "T", getattr(self.mesh, "faces", None)) if self.mesh is not None else None
-        if V_k is not None and faces_attr is not None:
-            faces_np = faces_attr.cpu().numpy() if hasattr(faces_attr, "cpu") else np.asarray(faces_attr)
-            mesh_mask, _, _ = _rasterize_dqs_mesh(
-                V_k, faces_np, np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32),
-                fx, fx, cx, cy, self.scale, self.W, self.H,
-            )
-            mm_bool = mesh_mask > 0
-            if mm_bool.any():
-                # Průsvitná smaragdová výplň + ostrý zelený obrys (včetně RETR_CCOMP děr)
-                green_fill = np.array([65.0, 210.0, 105.0], dtype=np.float32)
-                canvas[mm_bool] = np.clip(canvas[mm_bool].astype(np.float32) * 0.62 + green_fill * 0.38, 0, 255).astype(np.uint8)
-                mcnts, _ = cv2.findContours(mesh_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
-                cv2.drawContours(canvas, mcnts, -1, (85, 250, 130), 2, lineType=cv2.LINE_AA)
+        faces_np = (faces_attr.cpu().numpy() if hasattr(faces_attr, "cpu") else np.asarray(faces_attr)) if faces_attr is not None else None
 
-            if self.gt_mask is not None:
-                inter = int(np.logical_and(mm_bool, self.gt_mask).sum())
-                union = int(np.logical_or(mm_bool, self.gt_mask).sum())
-                iou_pct = (100.0 * inter / union) if union > 0 else 0.0
+        grid_img = np.zeros((self.H, self.W, 3), dtype=np.uint8)
+        ious: list[float] = []
+        kp_errs: list[float] = []
 
-        # Modrá pravdivá kontura masky videa
-        if self.gt_contours:
-            cv2.drawContours(canvas, self.gt_contours, -1, (255, 175, 55), 2, lineType=cv2.LINE_AA)
+        for ti, k in enumerate(idxs):
+            fx = float(self.f_t[k])
+            cx = float(self.cx_t[k])
+            cy = float(self.cy_t[k])
+            kp3 = kp3_all[ti]
 
-        # 2D kostra z aktuální iterace (tyrkysová) + pozorované 2D detekce (oranžové body)
-        uv_draw = uv_src * self.scale
-        obs_draw = uv_obs * self.scale
-        for a, b in self.edges:
-            if np.isfinite(uv_draw[a]).all() and np.isfinite(uv_draw[b]).all():
-                pa = (int(round(uv_draw[a, 0])), int(round(uv_draw[a, 1])))
-                pb = (int(round(uv_draw[b, 0])), int(round(uv_draw[b, 1])))
-                cv2.line(canvas, pa, pb, (230, 220, 70), 2, lineType=cv2.LINE_AA)
-        for j in range(len(uv_draw)):
-            if valid_kp[j]:
-                po = (int(round(obs_draw[j, 0])), int(round(obs_draw[j, 1])))
-                cv2.circle(canvas, po, 3, (40, 145, 255), -1, lineType=cv2.LINE_AA)
-            if np.isfinite(uv_draw[j]).all():
-                pp = (int(round(uv_draw[j, 0])), int(round(uv_draw[j, 1])))
-                cv2.circle(canvas, pp, 2, (255, 255, 255), -1, lineType=cv2.LINE_AA)
+            z_c = np.maximum(kp3[:, 2], 0.1)
+            uv_src = np.stack([fx * kp3[:, 0] / z_c + cx, fx * kp3[:, 1] / z_c + cy], axis=-1)
+            uv_obs = self.kp2d[k]
+            w_obs = self.score[k]
+            valid_kp = (w_obs > 0.3) & np.isfinite(uv_obs).all(-1)
+            if valid_kp.any():
+                kp_errs.append(float(np.mean(np.linalg.norm(uv_src[valid_kp] - uv_obs[valid_kp], axis=-1))))
+
+            tile = self.tile_bgs[ti].copy()
+            tile_iou = 0.0
+            if V_all is not None and faces_np is not None:
+                mesh_mask, _, _ = _rasterize_dqs_mesh(
+                    V_all[ti], faces_np, np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32),
+                    fx, fx, cx, cy, self.scale, self.tile_W, self.tile_H,
+                )
+                mm_bool = mesh_mask > 0
+                if mm_bool.any():
+                    green_fill = np.array([65.0, 210.0, 105.0], dtype=np.float32)
+                    tile[mm_bool] = np.clip(tile[mm_bool].astype(np.float32) * 0.62 + green_fill * 0.38, 0, 255).astype(np.uint8)
+                    mcnts, _ = cv2.findContours(mesh_mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_SIMPLE)
+                    cv2.drawContours(tile, mcnts, -1, (85, 250, 130), 2, lineType=cv2.LINE_AA)
+
+                gt_m = self.tile_gt_masks[ti]
+                if gt_m is not None:
+                    inter = int(np.logical_and(mm_bool, gt_m).sum())
+                    union = int(np.logical_or(mm_bool, gt_m).sum())
+                    tile_iou = (100.0 * inter / union) if union > 0 else 0.0
+                    ious.append(tile_iou)
+
+            if self.tile_gt_contours[ti]:
+                cv2.drawContours(tile, self.tile_gt_contours[ti], -1, (255, 175, 55), 2, lineType=cv2.LINE_AA)
+
+            uv_draw = uv_src * self.scale
+            obs_draw = uv_obs * self.scale
+            for a, b in self.edges:
+                if np.isfinite(uv_draw[a]).all() and np.isfinite(uv_draw[b]).all():
+                    pa = (int(round(uv_draw[a, 0])), int(round(uv_draw[a, 1])))
+                    pb = (int(round(uv_draw[b, 0])), int(round(uv_draw[b, 1])))
+                    cv2.line(tile, pa, pb, (230, 220, 70), 1, lineType=cv2.LINE_AA)
+            for j in range(len(uv_draw)):
+                if valid_kp[j]:
+                    po = (int(round(obs_draw[j, 0])), int(round(obs_draw[j, 1])))
+                    cv2.circle(tile, po, 2, (40, 145, 255), -1, lineType=cv2.LINE_AA)
+
+            # Štítek snímku v rohu dlaždice
+            lbl = f"fr {int(self.frames[k])}" + (f" · {tile_iou:.0f}%" if tile_iou > 0 else "")
+            cv2.rectangle(tile, (4, 4), (4 + max(68, len(lbl) * 7), 20), (16, 20, 28), -1)
+            cv2.putText(tile, lbl, (8, 15), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (220, 230, 240), 1, cv2.LINE_AA)
+            cv2.rectangle(tile, (0, 0), (self.tile_W - 1, self.tile_H - 1), (42, 48, 60), 1)
+
+            r = ti // self.grid_cols
+            c = ti % self.grid_cols
+            grid_img[r * self.tile_H:(r + 1) * self.tile_H, c * self.tile_W:(c + 1) * self.tile_W] = tile
+
+        iou_pct = float(np.mean(ious)) if ious else 0.0
+        kp_err_px = float(np.mean(kp_errs)) if kp_errs else 0.0
 
         if self.first_iou_pct is None and iou_pct > 0.0:
             self.first_iou_pct = iou_pct
@@ -297,24 +411,25 @@ class LiveIterVisualizer:
         self.history_iou.append(round(iou_pct, 2))
         self.history_kp.append(round(kp_err_px, 2))
 
-        # Kompaktní HUD lišta v horní části snímku
-        hud_h = 34
-        overlay = canvas.copy()
-        cv2.rectangle(overlay, (0, 0), (self.W, hud_h), (16, 20, 28), -1)
-        canvas = cv2.addWeighted(overlay, 0.80, canvas, 0.20, 0)
+        # Sestavit výsledný obraz: horní HUD (32px) + 2×2 mřížka + spodní sparkline (42px)
+        hud_h = 32
+        spark_h = 42
+        hud = np.full((hud_h, self.W, 3), (16, 20, 28), dtype=np.uint8)
         iou_txt = f"IoU {iou_pct:.1f}%"
         if self.first_iou_pct is not None and len(self.history_iou) > 1:
-            d_iou = iou_pct - self.first_iou_pct
-            iou_txt += f" ({d_iou:+.1f}%)"
+            iou_txt += f" ({iou_pct - self.first_iou_pct:+.1f}%)"
         hud_line = f"{phase} [{step}/{total_steps}]  |  {iou_txt}  |  kp {kp_err_px:.1f}px"
-        cv2.putText(canvas, hud_line, (10, 21), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (240, 244, 248), 1, cv2.LINE_AA)
-        # Spodní tenký progress bar v HUD
+        cv2.putText(hud, hud_line, (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.46, (240, 244, 248), 1, cv2.LINE_AA)
         bar_w = int(round((self.W - 20) * progress))
-        cv2.rectangle(canvas, (10, hud_h - 5), (self.W - 10, hud_h - 2), (55, 62, 74), -1)
-        cv2.rectangle(canvas, (10, hud_h - 5), (10 + max(2, bar_w), hud_h - 2), (85, 235, 145), -1)
+        cv2.rectangle(hud, (10, hud_h - 5), (self.W - 10, hud_h - 2), (55, 62, 74), -1)
+        cv2.rectangle(hud, (10, hud_h - 5), (10 + max(2, bar_w), hud_h - 2), (85, 235, 145), -1)
+
+        spark = self._draw_sparkline(self.W, spark_h)
+        full_img = np.vstack([hud, grid_img, spark])
 
         self.seq += 1
-        _atomic_write_png(self.png_path, canvas)
+        self._last_write_t = now
+        _atomic_write_png(self.png_path, full_img)
         meta = {
             "format": "ithaca-live-iter/1",
             "seq": self.seq,
