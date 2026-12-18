@@ -245,7 +245,12 @@ def _check_ambiguity(
             crossing_frac = float((np.abs(dx) < 0.06 * max(hpx, 50.0)).mean())
             sign_flip = bool((dx.min() < -0.02 * hpx) and (dx.max() > 0.02 * hpx))
 
-    ambiguous = (frontal_ratio <= 0.65) or (crossing_frac >= 0.15) or sign_flip
+    if frontal_ratio > 0.80:
+        return False, frontal_ratio
+    if group == "arms":
+        ambiguous = (frontal_ratio <= 0.65) or (crossing_frac >= 0.30)
+    else:
+        ambiguous = (frontal_ratio <= 0.65) or (crossing_frac >= 0.15) or sign_flip
     return ambiguous, frontal_ratio
 
 
@@ -619,11 +624,39 @@ def disambiguate_lr_by_flow(
         if iou_a_list and iou_b_list:
             iou_ok = float(np.mean(iou_b_list)) >= float(np.mean(iou_a_list)) - 0.015
 
+        # Pojistka proti zhoršení 2D reprojekční chyby při globálním L/R swapu
+        kp_ok = True
+        with torch.no_grad():
+            uv_sw_tmp = swap_limb_keypoints(uv_cur, kin, group)
+            w_sw_tmp = swap_limb_keypoints(w_cur, kin, group)
+            qa_t = torch.as_tensor(q_cur[sel_t], dtype=torch.float32, device=dev)
+            qb_t = torch.as_tensor(q_sw[sel_t], dtype=torch.float32, device=dev)
+            Rs_t = torch.as_tensor(R_in[sel_t], dtype=torch.float32, device=dev)
+            ps_t = torch.as_tensor(pel_in[sel_t], dtype=torch.float32, device=dev)
+            bs_t = torch.as_tensor(bone, dtype=torch.float32, device=dev)[None].expand(len(sel_t), -1)
+            Hs_t = torch.full((len(sel_t),), float(H), dtype=torch.float32, device=dev)
+            off0_s = kin.offset[0] * float(H)
+            kp3_a = kin.keypoints(*kin.fk(Rs_t, ps_t - (Rs_t @ off0_s), qa_t, Hs_t, bs_t), Hs_t).cpu().numpy()
+            kp3_b = kin.keypoints(*kin.fk(Rs_t, ps_t - (Rs_t @ off0_s), qb_t, Hs_t, bs_t), Hs_t).cpu().numpy()
+            fs = np.asarray(f_t[sel_t], dtype=np.float64)[:, None]
+            cxs = np.asarray(cx_t[sel_t], dtype=np.float64)[:, None]
+            cys = np.asarray(cy_t[sel_t], dtype=np.float64)[:, None]
+            uv_a_p = np.stack([fs * kp3_a[..., 0] / np.maximum(kp3_a[..., 2], 0.1) + cxs,
+                               fs * kp3_a[..., 1] / np.maximum(kp3_a[..., 2], 0.1) + cys], axis=-1)
+            uv_b_p = np.stack([fs * kp3_b[..., 0] / np.maximum(kp3_b[..., 2], 0.1) + cxs,
+                               fs * kp3_b[..., 1] / np.maximum(kp3_b[..., 2], 0.1) + cys], axis=-1)
+            wa_s = np.asarray(w_cur[sel_t], dtype=np.float64)
+            wb_s = np.asarray(w_sw_tmp[sel_t], dtype=np.float64)
+            ekp_a = float((wa_s * np.linalg.norm(uv_a_p - uv_cur[sel_t], axis=-1)).sum() / max(wa_s.sum(), 1e-6))
+            ekp_b = float((wb_s * np.linalg.norm(uv_b_p - uv_sw_tmp[sel_t], axis=-1)).sum() / max(wb_s.sum(), 1e-6))
+            kp_ok = ekp_b <= ekp_a * 1.10 + 1.0
+
         do_swap = (
             (margin >= float(min_margin))
             and ((mean_a - mean_b) >= float(min_abs_gain))
             and (agree >= float(min_agree_frac))
             and iou_ok
+            and kp_ok
         )
         group_results[group] = {
             "status": "swapped" if do_swap else "kept",

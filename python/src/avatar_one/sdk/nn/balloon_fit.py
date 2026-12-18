@@ -396,9 +396,9 @@ def balloon_fit_frame(
             guards=guards,
         )
 
-    # Počáteční zarovnání těžiště avatara na těžiště outline (pokud je velká odchylka na celotělovém snímku)
+    # Počáteční zarovnání těžiště avatara na těžiště outline (pokud je velká odchylka na celotělovém čelním snímku)
     pel_start = pel_in.copy()
-    if c_mask_t is not None and not guards["is_cropped"] and centroid_before >= cfg.centroid_trigger_frac:
+    if c_mask_t is not None and not guards["is_cropped"] and not guards["is_profile"] and centroid_before >= cfg.centroid_trigger_frac:
         with torch.no_grad():
             com0 = _compute_com_3d(kp3_0, ix)[0].cpu().numpy()
             c_m_np = c_mask_t[0].cpu().numpy()
@@ -563,8 +563,8 @@ def balloon_fit_frame(
                     q_abd[di] = float(np.clip(q_abd[di] + delta, kin.rom_lo[di].item(), kin.rom_hi[di].item()))
             candidates.append(q_abd)
 
-            # Tah B: L/P permutace pro symetrické kolize končetin
-            if _CAP_LEVEL.get(c1, 0) == _CAP_LEVEL.get(c2, 0) and _CAP_LEVEL.get(c1, 0) > 0:
+            # Tah B: L/P permutace pro symetrické kolize končetin (vypnuto na bočním profilu — 1-snímkový swap rozbíjí krok)
+            if not guards["is_profile"] and _CAP_LEVEL.get(c1, 0) == _CAP_LEVEL.get(c2, 0) and _CAP_LEVEL.get(c1, 0) > 0:
                 grp = "legs" if _CAP_LEVEL[c1] == 1 else "arms"
                 candidates.append(swap_limb_dofs(q_best, kin, grp))
 

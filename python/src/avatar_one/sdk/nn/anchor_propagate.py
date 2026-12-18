@@ -15,7 +15,8 @@ import numpy as np
 import torch
 
 from avatar_one.sdk.core.bspline import _smooth_1d_tridiag, _smooth_R_geodesic
-from avatar_one.sdk.fit.physics_losses import capsule_self_collision_np
+from avatar_one.sdk.core.dqs_raster import _rasterize_dqs_mesh
+from avatar_one.sdk.fit.physics_losses import capsule_self_collision_np, capsule_self_collision_torch
 from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
 
 
@@ -149,7 +150,8 @@ def _polish_single_frame(
         l_2d = (w_t * h2).sum() / w_sum
         l_anc = 0.12 * (q_var - q0_t).pow(2).mean() + 0.30 * drot_var.pow(2).mean() + 0.50 * (pel_var - pel_anc).pow(2).mean()
         l_rom = (torch.relu(kin.rom_lo - q_var) + torch.relu(q_var - kin.rom_hi)).pow(2).mean()
-        loss = 20.0 * l_2d + l_anc + 8.0 * l_rom
+        l_coll = capsule_self_collision_torch(kp3, kin.kp_names, height=float(H))
+        loss = 20.0 * l_2d + l_anc + 8.0 * l_rom + 10.0 * l_coll
         if not torch.isfinite(loss):
             break
         opt.zero_grad()
@@ -205,13 +207,16 @@ def bidirectional_anchor_warmstart(
         return q_out, R_out, pel_out, {"repaired": 0, "anchor_idx": -1}
 
     anchor_idx = int(np.argmin(loss_init))
+    best_loss_raw = float(loss_init[anchor_idx])
     if anchor_init_fn is not None:
         q_out, R_out, pel_out = anchor_init_fn(q_out, R_out, pel_out, anchor_idx)
         loss_init = _eval_per_frame_loss(
             q_out, R_out, pel_out, bone, uv_obs, w_obs, f_t, cx_t, cy_t, hpx, kin, H,
         )
     best_loss = float(loss_init[anchor_idx])
-    good_thr = min(max(float(min_bad_loss), best_loss * float(bad_ratio)), 0.12)
+    # Práh good_thr odvozujeme z původního best_loss_raw (před 1-snímkovým ballooningem t*),
+    # aby lokální doladění jednoho snímku nezpůsobilo falešné označení celé sekvence za vadnou.
+    good_thr = min(max(float(min_bad_loss), best_loss_raw * float(bad_ratio)), 0.12)
     bad_mask = loss_init > good_thr
     if not bad_mask.any():
         return q_out, R_out, pel_out, {
@@ -253,17 +258,34 @@ def bidirectional_anchor_warmstart(
                         kin, H,
                     )[0])
                     if np.isfinite(l_c) and l_c < loss_cur[t]:
-                        q_out[t] = q_c
-                        R_out[t] = R_c
-                        pel_out[t] = pel_c
-                        loss_cur[t] = l_c
-                        repaired += 1
-                        repaired_frames.append(t)
+                        # Kolizní pojistka: nepřijmout opravu, která vrazí končetiny do trupu/sebe
+                        dev_k = kin.offset.device
+                        with torch.no_grad():
+                            bt_1 = torch.as_tensor(bone, dtype=torch.float32, device=dev_k)[None]
+                            H_1 = torch.tensor([float(H)], dtype=torch.float32, device=dev_k)
+                            off0_1 = kin.offset[0] * float(H)
+                            q_o1 = torch.as_tensor(q_out[t:t + 1], dtype=torch.float32, device=dev_k)
+                            R_o1 = torch.as_tensor(R_out[t:t + 1], dtype=torch.float32, device=dev_k)
+                            p_o1 = torch.as_tensor(pel_out[t:t + 1], dtype=torch.float32, device=dev_k)
+                            kp_o1 = kin.keypoints(*kin.fk(R_o1, p_o1 - (R_o1 @ off0_1), q_o1, H_1, bt_1), H_1).cpu().numpy()
+                            q_c1 = torch.as_tensor(q_c[None], dtype=torch.float32, device=dev_k)
+                            R_c1 = torch.as_tensor(R_c[None], dtype=torch.float32, device=dev_k)
+                            p_c1 = torch.as_tensor(pel_c[None], dtype=torch.float32, device=dev_k)
+                            kp_c1 = kin.keypoints(*kin.fk(R_c1, p_c1 - (R_c1 @ off0_1), q_c1, H_1, bt_1), H_1).cpu().numpy()
+                        _, st_o1 = capsule_self_collision_np(kp_o1, kin.kp_names, height=float(H))
+                        _, st_c1 = capsule_self_collision_np(kp_c1, kin.kp_names, height=float(H))
+                        if float(st_c1["max_pen_mm"]) <= max(float(st_o1["max_pen_mm"]) + 12.0, 22.0):
+                            q_out[t] = q_c
+                            R_out[t] = R_c
+                            pel_out[t] = pel_c
+                            loss_cur[t] = l_c
+                            repaired += 1
+                            repaired_frames.append(t)
             prev = t
 
     if repaired > 0:
-        R_out = _smooth_R_geodesic(R_out, lam=8.0, iters=3)
-        pel_out = _smooth_1d_tridiag(pel_out, lam=2.0)
+        R_out = _smooth_R_geodesic(R_out, lam=3.0, iters=2)
+        pel_out = _smooth_1d_tridiag(pel_out, lam=1.0)
 
     if repaired > 0 and on_progress is not None:
         fin = loss_cur[np.isfinite(loss_cur)]
@@ -341,7 +363,8 @@ def standing_floor_weights(
                 horiz_shift = np.linalg.norm(d_pa_h, axis=-1)
                 s_ang = np.clip((leg_ang_deg - 22.0) / 8.0, 0.0, 1.0)
                 s_sh = np.clip((horiz_shift - 0.25) / 0.10, 0.0, 1.0)
-                sit_s = np.maximum(s_ang, s_sh)
+                low_pel = ((pel_h - feet_h) < 0.78).astype(np.float32)
+                sit_s = np.maximum(np.minimum(s_ang, s_sh), low_pel * np.maximum(s_ang, s_sh))
                 wt = np.minimum(wt, (1.0 - 0.95 * sit_s).astype(np.float32))
     return float(min(w, float(np.mean(wt)))), wt.astype(np.float32)
 
@@ -365,6 +388,7 @@ def align_upright_rotations(
     has_lr_torso = all(k in ix for k in ("hip_l", "hip_r", "shoulder_l", "shoulder_r"))
     hpx = _compute_hpx(uv_obs, w_obs, None) if has_lr_torso else None
     R_flip180 = 2.0 * np.outer(up_w, up_w) - np.eye(3, dtype=np.float64)
+    flip_flags = np.zeros(len(R_out), dtype=bool)
     for ti in range(len(R_out)):
         do_align = bool(cropped_np[ti])
         if not do_align and allow_full and head_ks and foot_ks:
@@ -402,7 +426,26 @@ def align_upright_rotations(
                 thr_wo = 0.14 * float(hpx[ti])
                 r22 = float(R_out[ti, 2, 2])
                 if (wo < -thr_wo and r22 < -0.25) or (wo > thr_wo and r22 > 0.25):
+                    flip_flags[ti] = True
+    # Časová hystereze pro 180° flip (brání nespojitým 1-snímkovým skokům v chůzi/otočkách)
+    if flip_flags.any():
+        min_run = min(5, max(1, len(R_out)))
+        i = 0
+        any_flipped = False
+        while i < len(R_out):
+            if not flip_flags[i]:
+                i += 1
+                continue
+            j = i
+            while j < len(R_out) and flip_flags[j]:
+                j += 1
+            if (j - i) >= min_run:
+                for ti in range(i, j):
                     R_out[ti] = (R_flip180 @ R_out[ti].astype(np.float64)).astype(np.float32)
+                any_flipped = True
+            i = j
+        if any_flipped and len(R_out) >= 3:
+            R_out = _smooth_R_geodesic(R_out, lam=2.0, iters=1)
     return R_out
 
 
@@ -453,8 +496,18 @@ def silhouette_pose_accept_gate(
     H: float,
     sil_loss_before: float | None = None,
     sil_loss_after: float | None = None,
+    *,
+    mesh=None,
+    q_before: np.ndarray | None = None,
+    R_before: np.ndarray | None = None,
+    pel_before: np.ndarray | None = None,
+    bone_before: np.ndarray | None = None,
+    girth_before: np.ndarray | None = None,
+    girth_after: np.ndarray | None = None,
+    sdf_tensors: list[torch.Tensor] | None = None,
+    on_progress=None,
 ) -> bool:
-    """Zero-regression accept gate po Kolu 2b: zamítne při zhoršení 2D `kp_err` > 45 % nebo kolizi > +30 mm bez zisku."""
+    """Zero-regression accept gate po Kolu 2a/2b: kontroluje reálné rasterizované IoU, 2D `kp_err` a kolize."""
     n = len(idx)
     if n == 0:
         return True
@@ -465,9 +518,78 @@ def silhouette_pose_accept_gate(
         pt = torch.as_tensor(pel_after[idx], dtype=torch.float32, device=dev)
         bt = torch.as_tensor(bone_after, dtype=torch.float32, device=dev)[None].expand(n, -1)
         Hh = torch.full((n,), float(H), dtype=torch.float32, device=dev)
-        off0 = kin.offset[0] * float(H)
+        off0 = torch.tensor([0.0, float(kin.offset[0, 1].item()), 0.0], dtype=torch.float32, device=dev) * float(H)
         Rw, Pw, sf = kin.fk(Rt, pt - (Rt @ off0), qt, Hh, bt)
         kp_after_np = kin.keypoints(Rw, Pw, sf, Hh).cpu().numpy()
+
+    def _reject() -> bool:
+        if on_progress is not None and q_before is not None and R_before is not None and pel_before is not None:
+            on_progress({
+                "phase": "Kolo 2b (kept pre-sil)",
+                "phase_id": "sil_pose",
+                "step": 1,
+                "total_steps": 1,
+                "loss": float(sil_loss_before) if sil_loss_before is not None else 0.0,
+                "q": np.asarray(q_before, dtype=np.float32),
+                "R": np.asarray(R_before, dtype=np.float32),
+                "pel": np.asarray(pel_before, dtype=np.float32),
+                "bone": np.asarray(bone_before, dtype=np.float32) if bone_before is not None else np.asarray(bone_after, dtype=np.float32),
+                "girth": np.asarray(girth_before, dtype=np.float32) if girth_before is not None else None,
+            })
+        return False
+
+    iou_b, iou_a = None, None
+    if (
+        mesh is not None
+        and sdf_tensors is not None
+        and len(sdf_tensors) == n
+        and q_before is not None
+        and R_before is not None
+        and pel_before is not None
+        and bone_before is not None
+    ):
+        faces_np = np.asarray(getattr(mesh, "T", None))
+        if faces_np is not None and faces_np.ndim == 2:
+            with torch.no_grad():
+                qb_t = torch.as_tensor(q_before[idx], dtype=torch.float32, device=dev)
+                Rb_t = torch.as_tensor(R_before[idx], dtype=torch.float32, device=dev)
+                pb_t = torch.as_tensor(pel_before[idx], dtype=torch.float32, device=dev)
+                bb_t = torch.as_tensor(bone_before, dtype=torch.float32, device=dev)[None].expand(n, -1)
+                gb_t = (
+                    torch.as_tensor(girth_before, dtype=torch.float32, device=dev)[None].expand(n, -1)
+                    if girth_before is not None else None
+                )
+                ga_t = (
+                    torch.as_tensor(girth_after, dtype=torch.float32, device=dev)[None].expand(n, -1)
+                    if girth_after is not None else None
+                )
+                Vb = mesh.vertices(Rb_t, pb_t - (Rb_t @ off0), qb_t, Hh, bone=bb_t, girth=gb_t).cpu().numpy()
+                Va = mesh.vertices(Rt, pt - (Rt @ off0), qt, Hh, bone=bt, girth=ga_t).cpu().numpy()
+            I3 = np.eye(3, dtype=np.float64)
+            Z3 = np.zeros(3, dtype=np.float64)
+            ib_list, ia_list = [], []
+            for j, ti in enumerate(idx):
+                gt_m = sdf_tensors[j][0, 0].detach().cpu().numpy() < 0.0
+                hm, wm = gt_m.shape[:2]
+                mb, _, _ = _rasterize_dqs_mesh(
+                    Vb[j], faces_np, I3, Z3, float(f_t[ti]), float(f_t[ti]),
+                    float(cx_t[ti]), float(cy_t[ti]), float(mask_scale), wm, hm,
+                )
+                ma, _, _ = _rasterize_dqs_mesh(
+                    Va[j], faces_np, I3, Z3, float(f_t[ti]), float(f_t[ti]),
+                    float(cx_t[ti]), float(cy_t[ti]), float(mask_scale), wm, hm,
+                )
+                mb_b, ma_b = mb > 0, ma > 0
+                ub = int((mb_b | gt_m).sum())
+                ua = int((ma_b | gt_m).sum())
+                if ub > 0 and ua > 0:
+                    ib_list.append(float((mb_b & gt_m).sum()) / float(ub))
+                    ia_list.append(float((ma_b & gt_m).sum()) / float(ua))
+            if ib_list and ia_list:
+                iou_b = float(np.mean(ib_list))
+                iou_a = float(np.mean(ia_list))
+                if iou_a < iou_b - 0.010:
+                    return _reject()
 
     err_b, err_a = None, None
     if uv_obs is not None and w_obs is not None:
@@ -486,19 +608,24 @@ def silhouette_pose_accept_gate(
 
         err_b = _kp_err(kp_before_np)
         err_a = _kp_err(kp_after_np)
-        if err_a > err_b * 1.45 and (err_a - err_b) > 0.005:
-            return False
+        iou_gain = (iou_a - iou_b) if (iou_a is not None and iou_b is not None) else 0.0
+        if err_a > err_b * 1.18 and (err_a - err_b) > 0.004 and iou_gain < 0.03:
+            return _reject()
 
     _, st_b = capsule_self_collision_np(kp_before_np, kin.kp_names, height=float(H))
     _, st_a = capsule_self_collision_np(kp_after_np, kin.kp_names, height=float(H))
     coll_inc_mm = float(st_a["max_pen_mm"]) - float(st_b["max_pen_mm"])
-    if coll_inc_mm > 30.0:
+    if coll_inc_mm > 25.0:
+        iou_gain = (iou_a - iou_b) if (iou_a is not None and iou_b is not None) else 0.0
         small_sil_gain = (
-            sil_loss_before is None
-            or sil_loss_after is None
-            or sil_loss_after > 0.85 * sil_loss_before
+            (iou_gain < 0.02)
+            and (
+                sil_loss_before is None
+                or sil_loss_after is None
+                or sil_loss_after > 0.85 * sil_loss_before
+            )
         )
         small_kp_gain = err_b is None or err_a is None or err_a >= 0.85 * err_b
         if small_sil_gain and small_kp_gain:
-            return False
+            return _reject()
     return True
