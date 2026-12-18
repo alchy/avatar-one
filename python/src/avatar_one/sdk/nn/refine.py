@@ -26,6 +26,7 @@ from avatar_one.sdk.fit.physics_losses import (
 )
 from avatar_one.sdk.nn.anchor_propagate import bidirectional_anchor_warmstart
 from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
+from avatar_one.sdk.nn.masks import complete_mask_missing_limbs
 from avatar_one.sdk.nn import model as FN
 
 
@@ -1051,8 +1052,11 @@ def refine_shape_silhouette(
     is_cropped_list: list[bool] = []
     rng = np.random.default_rng(42)
 
+    ix_sil = {nm: j for j, nm in enumerate(mesh.k.kp_names)}
     for i in idx:
         mb = np.asarray(masks[int(frames[i])]) > 0
+        if uv_obs is not None and w_obs is not None:
+            mb = complete_mask_missing_limbs(mb, uv_obs[i], w_obs[i], ix_sil, scale=sc_m)
         hm, wm = mb.shape[:2]
         ys_m, xs_m = np.nonzero(mb)
         h_mask = max(float(ys_m.max() - ys_m.min() + 1), 24.0) if len(ys_m) >= 10 else max(float(hm) * 0.5, 24.0)

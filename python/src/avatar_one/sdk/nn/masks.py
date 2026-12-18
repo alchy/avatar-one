@@ -430,3 +430,77 @@ def extract_foreground_masks(
             pass
 
     return ForegroundMasks(masks=masks, scale=scale, src_size=(W0, H0), source=src_used)
+
+
+_LIMB_CHAINS: tuple[tuple[str, str, float], ...] = (
+    ("shoulder_l", "elbow_l", 0.025),
+    ("elbow_l", "wrist_l", 0.021),
+    ("shoulder_r", "elbow_r", 0.025),
+    ("elbow_r", "wrist_r", 0.021),
+    ("hip_l", "knee_l", 0.038),
+    ("knee_l", "ankle_l", 0.030),
+    ("hip_r", "knee_r", 0.038),
+    ("knee_r", "ankle_r", 0.030),
+)
+
+
+def complete_mask_missing_limbs(
+    mask: np.ndarray,
+    kp2d: np.ndarray,
+    score: np.ndarray,
+    ix: dict[str, int],
+    *,
+    scale: float = 1.0,
+    conf_thr: float = 0.65,
+) -> np.ndarray:
+    """Doplní do binární masky končetinu vynechanou segmentací (např. holá paže proti béžové stěně),
+    pokud mají oba její 2D klouby vysokou jistotu (`>= conf_thr`), rodič navazuje na masku a dítě leží mimo masku.
+
+    Zero-regression: pokud jsou všechny spolehlivé klouby už uvnitř masky, vrací původní masku beze změny.
+    """
+    mb = np.asarray(mask) > 0
+    if not mb.any():
+        return mb
+    hm, wm = mb.shape[:2]
+    ys, xs = np.nonzero(mb)
+    if len(ys) < 10:
+        return mb
+    h_mask = max(float(ys.max() - ys.min() + 1), 24.0)
+
+    def _in_mask_near(x: float, y: float, pad: int = 4) -> bool:
+        xi, yi = int(round(x)), int(round(y))
+        if xi < 0 or xi >= wm or yi < 0 or yi >= hm:
+            return False
+        x0, x1 = max(0, xi - pad), min(wm, xi + pad + 1)
+        y0, y1 = max(0, yi - pad), min(hm, yi + pad + 1)
+        return bool(mb[y0:y1, x0:x1].any())
+
+    out_u8: np.ndarray | None = None
+    for parent_nm, child_nm, r_frac in _LIMB_CHAINS:
+        ip = ix.get(parent_nm)
+        ic = ix.get(child_nm)
+        if ip is None or ic is None:
+            continue
+        if float(score[ip]) < conf_thr or float(score[ic]) < conf_thr:
+            continue
+        p0 = np.asarray(kp2d[ip], dtype=np.float32) * float(scale)
+        p1 = np.asarray(kp2d[ic], dtype=np.float32) * float(scale)
+        if not (np.isfinite(p0).all() and np.isfinite(p1).all()):
+            continue
+        if not (0.0 <= p0[0] < wm and 0.0 <= p0[1] < hm and 0.0 <= p1[0] < wm and 0.0 <= p1[1] < hm):
+            continue
+        seg_len = float(np.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+        if seg_len < 0.05 * h_mask or seg_len > 0.35 * h_mask:
+            continue
+        # Rodič musí navazovat na masku (nebo už opravenou masku), dítě leží vně masky
+        cur_mb = (out_u8 > 0) if out_u8 is not None else mb
+        p0_ok = bool(cur_mb[max(0, int(round(p0[1])) - 4):min(hm, int(round(p0[1])) + 5),
+                            max(0, int(round(p0[0])) - 4):min(wm, int(round(p0[0])) + 5)].any())
+        p1_in = _in_mask_near(float(p1[0]), float(p1[1]), pad=1)
+        if p0_ok and not p1_in:
+            if out_u8 is None:
+                out_u8 = (mb.astype(np.uint8) * 255).copy()
+            thick = max(3, int(round(2.0 * r_frac * h_mask)))
+            cv2.line(out_u8, (int(round(p0[0])), int(round(p0[1]))), (int(round(p1[0])), int(round(p1[1]))), 255, thick)
+
+    return (out_u8 > 0) if out_u8 is not None else mb

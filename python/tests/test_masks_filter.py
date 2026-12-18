@@ -38,3 +38,29 @@ def test_filter_disconnected_by_pose_single_component_unchanged() -> None:
 
     cleaned = filter_disconnected_by_pose(mask, kp, scale=1.0, radius=6)
     assert np.array_equal(cleaned, mask)
+
+
+def test_complete_mask_missing_limbs_restores_missed_arm_and_zero_regression() -> None:
+    from avatar_one.sdk.nn.masks import complete_mask_missing_limbs
+
+    mask = np.zeros((200, 200), dtype=bool)
+    mask[40:170, 85:115] = True  # trup + nohy, ale levá rozpažená paže (vpravo v obraze) chybí!
+
+    ix = {"shoulder_l": 0, "elbow_l": 1, "wrist_l": 2, "shoulder_r": 3, "elbow_r": 4, "wrist_r": 5}
+    kp = np.array([
+        [110.0, 60.0],  # shoulder_l uvnitř masky
+        [135.0, 58.0],  # elbow_l mimo masku (90% jistota)
+        [158.0, 55.0],  # wrist_l mimo masku (90% jistota)
+        [90.0, 60.0],   # shoulder_r uvnitř masky
+        [95.0, 80.0],   # elbow_r uvnitř masky
+        [95.0, 100.0],  # wrist_r uvnitř masky
+    ], dtype=np.float32)
+    sc = np.array([0.90, 0.92, 0.90, 0.90, 0.90, 0.90], dtype=np.float32)
+
+    repaired = complete_mask_missing_limbs(mask, kp, sc, ix, scale=1.0)
+    assert repaired[58, 135] and repaired[55, 158]
+
+    # Zero-regression: nízká jistota detekcí masku nezmění
+    sc_low = np.array([0.90, 0.30, 0.30, 0.90, 0.90, 0.90], dtype=np.float32)
+    untouched = complete_mask_missing_limbs(mask, kp, sc_low, ix, scale=1.0)
+    assert np.array_equal(untouched, mask)
