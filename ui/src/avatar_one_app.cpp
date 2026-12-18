@@ -1131,12 +1131,21 @@ void AvatarOneApp::startAction(const std::string& tag, const std::vector<std::st
     last_failed_tag_.clear();
     if (tag == "infer-nn") {
         std::string out_arg;
+        std::string arrays_arg;
         for (size_t i = 0; i + 1 < args.size(); ++i) {
             if (args[i] == "--out") {
                 out_arg = args[i + 1];
-                break;
+            } else if (args[i] == "--arrays") {
+                arrays_arg = args[i + 1];
             }
         }
+        if (active_recompute_clip_idx_ >= 0 &&
+            active_recompute_clip_idx_ < static_cast<int>(catalog_.clips.size())) {
+            live_iter_clip_ = catalog_.clips[static_cast<size_t>(active_recompute_clip_idx_)].name;
+        } else if (!arrays_arg.empty()) {
+            live_iter_clip_ = std::filesystem::path(arrays_arg).stem().string();
+        }
+        live_iter_phase_ = "Initializing";
         const std::filesystem::path out_p = out_arg.empty()
             ? std::filesystem::path(preview_json_path_)
             : std::filesystem::path(out_arg);
@@ -1254,12 +1263,12 @@ void AvatarOneApp::pollLiveIterSnapshot() {
         if (seq <= 0 || seq == live_iter_seq_) return;
         const std::string img_path = j.value("image_path", (std::filesystem::path(live_iter_dir_) / "live_iter.png").string());
         if (!std::filesystem::exists(img_path, ec)) return;
-        if (live_iter_image_id_.valid()) {
-            services_.images().release(live_iter_image_id_);
-            live_iter_image_id_ = {};
-        }
+        // Double-buffered swap: load new texture first so a transient read error never flashes empty
         auto res = services_.images().load(img_path);
         if (!res.ok()) return;
+        if (live_iter_image_id_.valid()) {
+            services_.images().release(live_iter_image_id_);
+        }
         live_iter_image_id_ = res.value();
         live_iter_mtime_ = mt;
         has_live_iter_mtime_ = true;
@@ -2712,18 +2721,19 @@ void AvatarOneApp::draw(Ui& ui) {
     const bool has_video_panel = !force_head_2d_inspector && overlay_image_id_.valid();
 
     const bool is_live_infer = busy && active_action_tag_ == "infer-nn";
+    const bool live_queue_active =
+        is_live_infer || (!stale_recompute_queue_.empty() && follow_live_compute_);
     const bool selected_is_computing =
         is_live_infer &&
         (preview_clip_.empty() ||
          active_recompute_clip_idx_ < 0 ||
          active_recompute_clip_idx_ == catalog_.selected_index);
-    const bool show_live_iter =
+    const bool show_live_panel =
         !force_head_2d_inspector &&
-        is_live_infer &&
-        live_iter_image_id_.valid() &&
+        live_queue_active &&
         (selected_is_computing || follow_live_compute_);
 
-    if (show_live_iter) {
+    if (show_live_panel) {
         Canvas& lc = ui.canvas("live_iter_viewport", preview_box);
         lc.rect(preview_box, Ink::Panel, 6.f);
         lc.frame(preview_box, Ink::Apricot, 6.f, 1.5f);
@@ -2738,13 +2748,28 @@ void AvatarOneApp::draw(Ui& ui) {
         const float pulse = 0.55f + 0.45f * std::sin(static_cast<float>(last_time_) * 6.0f);
         lc.circle({hdr_box.x + 10.f, hdr_box.y + 13.f}, 5.f, Paint(Ink::Apricot, pulse));
         char live_hdr[220];
-        std::snprintf(live_hdr, sizeof(live_hdr), "LIVE: %s  |  %s [%d/%d]  |  IoU %.1f%% · kp %.1fpx",
-                      live_iter_clip_.empty() ? active_action_label_.c_str() : live_iter_clip_.c_str(),
-                      live_iter_phase_.c_str(), live_iter_step_, live_iter_total_,
-                      live_iter_iou_, live_iter_kp_err_);
+        if (live_iter_image_id_.valid() && live_iter_total_ > 0) {
+            std::snprintf(live_hdr, sizeof(live_hdr), "LIVE: %s  |  %s [%d/%d]  |  IoU %.1f%% · kp %.1fpx",
+                          live_iter_clip_.empty() ? active_action_label_.c_str() : live_iter_clip_.c_str(),
+                          live_iter_phase_.c_str(), live_iter_step_, live_iter_total_,
+                          live_iter_iou_, live_iter_kp_err_);
+        } else {
+            const double elapsed = std::max(0.0, last_time_ - job_start_time_);
+            std::snprintf(live_hdr, sizeof(live_hdr), "LIVE: %s  |  Preparing FitNet & masks... (%.1fs)",
+                          live_iter_clip_.empty() ? active_action_label_.c_str() : live_iter_clip_.c_str(),
+                          elapsed);
+        }
         lc.textFit({hdr_box.x + 22.f, hdr_box.y + 6.f}, live_hdr, hdr_box.w - 28.f, Ink::Text, Font::Label, Align::Left);
 
-        ui.image(live_iter_image_id_, img_box, ithaca::view::ImageFit::Contain);
+        if (live_iter_image_id_.valid()) {
+            ui.image(live_iter_image_id_, img_box, ithaca::view::ImageFit::Contain);
+        } else {
+            const float cx = img_box.x + img_box.w * 0.5f;
+            const float cy = img_box.y + img_box.h * 0.46f;
+            const float a0 = static_cast<float>(last_time_) * 4.8f;
+            lc.arc({cx, cy}, 20.f, a0, a0 + 4.4f, Ink::Apricot, 3.2f);
+            lc.text({cx, cy + 34.f}, "Starting next clip in live fit view...", Ink::Hint, Font::Label, Align::Center);
+        }
 
         lc.textFit({ftr_box.x + 4.f, ftr_box.y + 3.f},
                    "Blue = Video GT contour  |  Green = 3D Mesh fit  |  Yellow = Skeleton  |  Orange = 2D keypoints",
