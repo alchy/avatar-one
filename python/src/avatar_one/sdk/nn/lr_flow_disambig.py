@@ -353,8 +353,10 @@ def _score_pair_hypotheses(
             m_fg = cv2.resize(m_fg.astype(np.uint8) * 255, (W, H), interpolation=cv2.INTER_NEAREST) > 0
         ker = np.ones((3, 3), dtype=np.uint8)
         m_erode = cv2.erode(m_fg.astype(np.uint8) * 255, ker, iterations=1) > 0
-        if (valid & m_erode).sum() >= 40:
+        if int((valid & m_erode).sum()) >= 60:
             valid = valid & m_erode
+        elif int((valid & m_fg).sum()) >= 40:
+            valid = valid & m_fg
         sil_a = G_a > 0
         sil_b = G_b > 0
         ua = int(np.logical_or(sil_a, m_fg).sum())

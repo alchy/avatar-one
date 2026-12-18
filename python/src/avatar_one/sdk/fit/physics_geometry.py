@@ -75,8 +75,8 @@ COLLISION_PAIRS: tuple[tuple[str, str], ...] = (
 _PAIR_TOLERANCE_M: dict[tuple[str, str], float] = {
     ("upper_arm_l", "torso"): 0.035,
     ("upper_arm_r", "torso"): 0.035,
-    ("forearm_l", "torso"): 0.030,
-    ("forearm_r", "torso"): 0.030,
+    ("forearm_l", "torso"): 0.015,
+    ("forearm_r", "torso"): 0.015,
     ("forearm_l", "thigh_l"): 0.020,
     ("forearm_r", "thigh_r"): 0.020,
 }
@@ -294,17 +294,21 @@ def extract_footprints_and_loss_np(
     fl = kp[:, kix["ankle_l"], :]
     fr = kp[:, kix["ankle_r"], :]
 
+    cf_kin = np.zeros((T, 2), dtype=bool)
+    for s_i, fpos in enumerate((fl, fr)):
+        fy = fpos[:, up_axis]
+        y_low = fy < (float(np.percentile(fy, 25)) + 0.065)
+        vel = np.zeros(T, dtype=np.float64)
+        vel[:-1] = np.linalg.norm(np.diff(fpos[:, [hx, hz]], axis=0), axis=-1) / dt
+        vel[-1] = vel[-2]
+        cf_kin[:, s_i] = y_low & (vel < 0.45)
     if contact_feet is not None and len(contact_feet) == T:
-        cf = np.asarray(contact_feet, dtype=bool)
+        cf_in = np.asarray(contact_feet, dtype=bool)
+        cf = cf_in & cf_kin
+        if int(cf.sum()) < 2:
+            cf = cf_in
     else:
-        cf = np.zeros((T, 2), dtype=bool)
-        for s_i, fpos in enumerate((fl, fr)):
-            fy = fpos[:, up_axis]
-            y_low = fy < (float(np.percentile(fy, 25)) + 0.065)
-            vel = np.zeros(T, dtype=np.float64)
-            vel[:-1] = np.linalg.norm(np.diff(fpos[:, [hx, hz]], axis=0), axis=-1) / dt
-            vel[-1] = vel[-2]
-            cf[:, s_i] = y_low & (vel < 0.45)
+        cf = cf_kin
 
     # 1) Extrakce jednotlivých stop (souvislé intervaly kontaktu >= 2 snímky)
     footprints: list[dict] = []

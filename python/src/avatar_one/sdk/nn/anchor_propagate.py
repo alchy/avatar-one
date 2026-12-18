@@ -8,6 +8,7 @@ od `t* = argmin_t loss(t)` a opravujeme vadné snímky postupně vpřed (`t*+1 -
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import numpy as np
@@ -208,7 +209,7 @@ def bidirectional_anchor_warmstart(
             q_out, R_out, pel_out, bone, uv_obs, w_obs, f_t, cx_t, cy_t, hpx, kin, H,
         )
     best_loss = float(loss_init[anchor_idx])
-    good_thr = max(float(min_bad_loss), best_loss * float(bad_ratio))
+    good_thr = min(max(float(min_bad_loss), best_loss * float(bad_ratio)), 0.12)
     bad_mask = loss_init > good_thr
     if not bad_mask.any():
         return q_out, R_out, pel_out, {
@@ -278,3 +279,93 @@ def bidirectional_anchor_warmstart(
         "best_loss": round(best_loss, 5),
         "repaired_frames": repaired_frames,
     }
+
+
+def standing_floor_weights(
+    kp3_np: np.ndarray,
+    q_np: np.ndarray,
+    ix: dict[str, int],
+    dof_ix: dict[str, int],
+    up: np.ndarray,
+    kind: str = "",
+) -> tuple[float, np.ndarray]:
+    """Vrací `(floor_w, floor_w_t)` v `[0.05, 1.0]`: per-frame váha podlahy pro přechody sed↔stoj i akrobacii."""
+    T = len(kp3_np)
+    if T == 0:
+        return 1.0, np.zeros(0, dtype=np.float32)
+    k_low = (kind or "").lower()
+    if any(tok in k_low for tok in ("sit", "acro", "beam", "gym", "lie", "floor", "jump", "yoga", "kneel", "squat")):
+        return 0.05, np.full(T, 0.05, dtype=np.float32)
+    wt = np.ones(T, dtype=np.float32)
+    w = 1.0
+    if "hip_flexion_l" in dof_ix and "hip_flexion_r" in dof_ix:
+        hf = np.maximum(q_np[:, dof_ix["hip_flexion_l"]], q_np[:, dof_ix["hip_flexion_r"]])
+        wt = np.where(hf > math.radians(55.0), np.minimum(wt, 0.05), wt)
+        if float(np.median(hf)) > math.radians(55.0):
+            w = min(w, 0.10)
+    f_cols = [ix[n] for n in ("heel_l", "heel_r", "toe_l", "toe_r") if n in ix]
+    if f_cols and "hip_l" in ix and "hip_r" in ix:
+        pel = 0.5 * (kp3_np[:, ix["hip_l"]] + kp3_np[:, ix["hip_r"]])
+        feet_h = (kp3_np[:, f_cols] @ up).min(axis=-1)
+        pel_h = pel @ up
+        wt = np.where((pel_h - feet_h) < 0.62, np.minimum(wt, 0.05), wt)
+        if float(np.median(pel_h - feet_h)) < 0.62:
+            w = min(w, 0.10)
+        if float(np.std(feet_h)) > 0.18:
+            w = min(w, 0.15)
+            wt = np.minimum(wt, 0.15)
+        if "head_top" in ix:
+            hd_h = kp3_np[:, ix["head_top"]] @ up
+            wt = np.where((hd_h - pel_h) < 0.15, np.minimum(wt, 0.05), wt)
+            if float(np.percentile(hd_h - pel_h, 10)) < 0.15:
+                w = min(w, 0.05)
+    return float(min(w, float(np.mean(wt)))), wt.astype(np.float32)
+
+
+def align_upright_rotations(
+    R_sm_np: np.ndarray,
+    cropped_np: np.ndarray,
+    uv_obs: np.ndarray,
+    w_obs: np.ndarray,
+    ix: dict[str, int],
+    fn_np: np.ndarray,
+    kind: str = "",
+) -> np.ndarray:
+    """Předvyrovná počáteční rotaci pánve k `fn_np` na oříznutých snímcích a při silném roll/pitch (>12°) u stojící osoby."""
+    R_out = R_sm_np.copy()
+    up_w = fn_np.astype(np.float64)
+    cos_thr = math.cos(math.radians(12.0))
+    allow_full = not any(tok in (kind or "").lower() for tok in ("acro", "beam", "gym", "lie", "floor", "yoga"))
+    head_ks = [ix[k] for k in ("head_top", "nose", "neck") if k in ix]
+    foot_ks = [ix[k] for k in ("ankle_l", "ankle_r", "heel_l", "heel_r", "toe_l", "toe_r") if k in ix]
+    for ti in range(len(R_out)):
+        do_align = bool(cropped_np[ti])
+        if not do_align and allow_full and head_ks and foot_ks:
+            if float(np.dot(R_out[ti, :, 1].astype(np.float64), up_w)) < cos_thr:
+                hk = [k for k in head_ks if w_obs[ti, k] > 0.3]
+                fk = [k for k in foot_ks if w_obs[ti, k] > 0.3]
+                if hk and fk:
+                    hy, hx = float(np.mean(uv_obs[ti, hk, 1])), float(np.mean(uv_obs[ti, hk, 0]))
+                    fy, fx = float(np.mean(uv_obs[ti, fk, 1])), float(np.mean(uv_obs[ti, fk, 0]))
+                    if (fy - hy) > max(30.0, 1.2 * abs(fx - hx)):
+                        do_align = True
+        if do_align:
+            Ri = R_out[ti].astype(np.float64)
+            fwd = Ri[:, 2] - float(np.dot(Ri[:, 2], up_w)) * up_w
+            fnorm = float(np.linalg.norm(fwd))
+            if fnorm <= 1e-4:
+                right = Ri[:, 0] - float(np.dot(Ri[:, 0], up_w)) * up_w
+                rnorm = float(np.linalg.norm(right))
+                if rnorm > 1e-4:
+                    right /= rnorm
+                    fwd = np.cross(right, up_w)
+                    fnorm = float(np.linalg.norm(fwd))
+            if fnorm > 1e-4:
+                fwd /= fnorm
+                right = np.cross(up_w, fwd)
+                rnorm = float(np.linalg.norm(right))
+                if rnorm > 1e-4:
+                    right /= rnorm
+                    fwd = np.cross(right, up_w)
+                    R_out[ti] = np.column_stack([right, up_w, fwd]).astype(np.float32)
+    return R_out

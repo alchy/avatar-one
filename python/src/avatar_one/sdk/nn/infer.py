@@ -47,6 +47,7 @@ def predict_clip(
     video_path: str | os.PathLike | None = None,
     disambig_lr_flow: bool = True,
     balloon_init: bool = True,
+    kind: str = "",
 ) -> MotionClip:
     """Spustí FitNet + Viterbi (w_r) + volitelné `refine_segment` a vrátí kanonický `MotionClip/1`.
 
@@ -67,17 +68,20 @@ def predict_clip(
     flow = np.zeros_like(kp_c)
     if T > 1:
         flow[:-1] = kp_c[1:] - kp_c[:-1]
-    rays = np.stack([(kp_c[..., 0] - cx_t[:, None]) / np.maximum(f_t[:, None], 1.0),
-                     (kp_c[..., 1] - cy_t[:, None]) / np.maximum(f_t[:, None], 1.0)], -1) * (w_c > 0)[..., None]
-    fl = np.clip(flow / np.maximum(f_t[:, None, None], 1.0) * 100.0 * (w_c > 0)[..., None], -10.0, 10.0)
+    # Extrémní teleobjektiv (f / max(W, H) > 3.0): zastropovat vstupní ohnisko FitNetu a hloubku přeškálovat po predikci
+    max_dim = max(float(width), float(height), 1.0)
+    f_nn = np.where(f_t > 3.0 * max_dim, np.minimum(f_t, 2.5 * max_dim), f_t).astype(np.float32)
+    rays = np.stack([(kp_c[..., 0] - cx_t[:, None]) / np.maximum(f_nn[:, None], 1.0),
+                     (kp_c[..., 1] - cy_t[:, None]) / np.maximum(f_nn[:, None], 1.0)], -1) * (w_c > 0)[..., None]
+    fl = np.clip(flow / np.maximum(f_nn[:, None, None], 1.0) * 100.0 * (w_c > 0)[..., None], -10.0, 10.0)
     kp_in = torch.tensor(np.concatenate([rays, w_c[..., None], fl], -1).reshape(1, T, -1), dtype=torch.float32, device=dev)
 
     cam0 = np.array([
-        math.log(max(float(f_t[0]) / max(height, 1.0), 1e-3)), math.log(0.1), 1.0,
+        math.log(max(float(f_nn[0]) / max(height, 1.0), 1e-3)), math.log(0.1), 1.0,
         1.0 / 1.7, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, width / max(height, 1.0),
     ], dtype=np.float32)
     stab = np.zeros((T, 4), dtype=np.float32)
-    stab[:, 0] = np.log(np.maximum(f_t, 1.0) / max(float(f_t[0]), 1.0))
+    stab[:, 0] = np.log(np.maximum(f_nn, 1.0) / max(float(f_nn[0]), 1.0))
     stab[:, 1] = (cx_t - cx_t[0]) / max(height, 1.0)
     stab[:, 2] = (cy_t - cy_t[0]) / max(height, 1.0)
     cam_in = torch.tensor(np.concatenate([np.repeat(cam0[None], T, 0), stab], -1)[None], dtype=torch.float32, device=dev)
@@ -98,8 +102,10 @@ def predict_clip(
         ar = np.arange(T)
         q_sel = q_all[ar, path]
         R_sel = R_all[ar, path]
-        z_sel = np.exp(logz[0].cpu().numpy()[ar, path])
-        pel_sel = np.concatenate([ray[0].cpu().numpy()[ar, path] * z_sel[:, None], z_sel[:, None]], -1)
+        z_nn = np.exp(logz[0].cpu().numpy()[ar, path])
+        ray_nn = ray[0].cpu().numpy()[ar, path]
+        z_sel = z_nn * (f_t / np.maximum(f_nn, 1.0))
+        pel_sel = np.concatenate([ray_nn * z_nn[:, None], z_sel[:, None]], -1)
         bone = np.clip(np.exp(out["bones"][0, :len(FN.BONES)].cpu().numpy()), 0.88, 1.12).astype(np.float32)
         girth = (
             np.clip(np.exp(out["body"][0, :len(FN.BODY)].cpu().numpy()), 0.75, 1.30).astype(np.float32)
@@ -142,6 +148,7 @@ def predict_clip(
     q_sel, R_sel, pel_sel = refine_segment(
         q_sel, R_sel, pel_sel, bone, kp_c, w_c, f_t, cx_t, cy_t,
         kin, fps=fps, contact_prob=cp_model if "contact" in out else None, steps=max(0, int(refine_steps)), H=height_m,
+        kind=kind,
         img_w=width, img_h=height,
         on_progress=on_progress,
         progress_every=int(progress_every),
@@ -185,6 +192,7 @@ def predict_clip(
             q_sel, R_sel, pel_sel, bone, girth, fr, f_t, cx_t, cy_t,
             masks=masks, mask_scale=float(mask_scale), mesh=mesh, H=height_m,
             uv_obs=kp_c, w_obs=w_c,
+            kind=kind,
             steps_shape=int(silhouette_steps),
             steps_pose=int(silhouette_steps),
             lock_shape=bool(lock_shape),
@@ -219,7 +227,33 @@ def predict_clip(
         rv_sdk = Rotation.from_matrix(R_sdk).as_rotvec()
         mc.set_from_camera_frame(p_sdk, rv_sdk, q_sel)
     # Kanonické kontakty: [heel_l, toe_l, heel_r, toe_r] a [L, R]
-    cp_can = (cp_model[:, list(FN.CONTACT_TO_CANONICAL)] > 0.5).astype(np.uint8)
+    cp_prob = cp_model[:, list(FN.CONTACT_TO_CANONICAL)]
+    can_foot_names = ("heel_l", "toe_l", "heel_r", "toe_r")
+    if refine_steps > 0 and T >= 2 and all(n in ix for n in can_foot_names):
+        with torch.no_grad():
+            qt_f = torch.as_tensor(q_sel, dtype=torch.float32, device=dev)
+            Rt_f = torch.as_tensor(R_sel, dtype=torch.float32, device=dev)
+            pt_f = torch.as_tensor(pel_sel, dtype=torch.float32, device=dev)
+            bt_f = torch.as_tensor(bone, dtype=torch.float32, device=dev)[None].expand(T, -1)
+            Hh_f = torch.full((T,), float(height_m), dtype=torch.float32, device=dev)
+            off0_t = kin.offset[0] * float(height_m)
+            Rw_f, Pw_f, sf_f = kin.fk(Rt_f, pt_f - (Rt_f @ off0_t), qt_f, Hh_f, bt_f)
+            kp3_final = kin.keypoints(Rw_f, Pw_f, sf_f, Hh_f).cpu().numpy()
+        foot_xyz = kp3_final[:, [ix[n] for n in can_foot_names]]  # (T, 4, 3) v OpenCV kameře (+y dolů)
+        foot_h = -foot_xyz[:, :, 1]
+        h_floor = float(np.percentile(foot_h.min(axis=1), 5))
+        above_floor = foot_h - h_floor
+        foot_xz = foot_xyz[:, :, [0, 2]]
+        v_h = np.zeros((T, 4), dtype=np.float32)
+        v_h[1:] = np.linalg.norm(np.diff(foot_xz, axis=0), axis=-1) * float(fps)
+        v_h[0] = v_h[1]
+        if T >= 3:
+            for j in range(4):
+                v_h[:, j] = np.convolve(v_h[:, j], np.ones(3) / 3.0, mode="same")
+        kin_c = (above_floor < 0.08) & (v_h < 0.35)
+        cp_can = (kin_c & ((cp_prob > 0.25) | ((above_floor < 0.05) & (v_h < 0.25)))).astype(np.uint8)
+    else:
+        cp_can = (cp_prob > 0.5).astype(np.uint8)
     mc.contact_pts = cp_can
     mc.contact_feet = np.stack([cp_can[:, 0] | cp_can[:, 1], cp_can[:, 2] | cp_can[:, 3]], -1).astype(np.uint8)
     mc.meta["fitnet_shape"] = {
@@ -333,10 +367,53 @@ def infer_on_arrays(
     T = len(kp2d)
     sc = z["kp2d_det_score"] if "kp2d_det_score" in z.files else np.isfinite(kp2d).all(-1).astype(np.float32)
     fr = z["frame"] if "frame" in z.files else np.arange(T, dtype=np.int32)
-    fps = float(z["fps"]) if "fps" in z.files else 30.0
-    f_t = z["cam_fx"] if "cam_fx" in z.files else np.full(T, 1200.0, np.float32)
-    cx_t = z["cam_cx"] if "cam_cx" in z.files else np.full(T, 960.0, np.float32)
-    cy_t = z["cam_cy"] if "cam_cy" in z.files else np.full(T, 540.0, np.float32)
+    stem = video_stem or (
+        pathlib.Path(video_path).stem if video_path
+        else (p.parent.parent.name if p.parent.name == "segments" else p.parent.name)
+    )
+
+    # Skutečné rozlišení a fps z video_path (fallback z masks.npz nebo rozsahu kp2d)
+    W_vid, H_vid, fps_vid = 0.0, 0.0, 0.0
+    if video_path and pathlib.Path(video_path).is_file():
+        try:
+            import cv2
+            cap = cv2.VideoCapture(str(video_path))
+            if cap.isOpened():
+                W_vid = float(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0.0)
+                H_vid = float(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0.0)
+                fps_vid = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            cap.release()
+        except Exception:
+            pass
+    if W_vid <= 0.0 or H_vid <= 0.0:
+        try:
+            from avatar_one.sdk.nn.masks import find_mask_cache
+            mp_dim = find_mask_cache(stem, cache_dir=cache_dir)
+            if mp_dim is not None:
+                with np.load(mp_dim, allow_pickle=False) as mz:
+                    if "W" in mz.files and "H" in mz.files:
+                        W_vid = float(mz["W"])
+                        H_vid = float(mz["H"])
+                    elif "mask" in mz.files and len(mz["mask"]) > 0:
+                        sc_m = float(mz["scale"]) if "scale" in mz.files else 1.0
+                        H_vid = float(mz["mask"].shape[1]) / max(sc_m, 1e-3)
+                        W_vid = float(mz["mask"].shape[2]) / max(sc_m, 1e-3)
+        except Exception:
+            pass
+    W_cam, H_cam = W_vid, H_vid
+    if W_cam <= 0.0 or H_cam <= 0.0:
+        fin = np.isfinite(kp2d).all(-1) & (sc > 0.1)
+        if fin.any():
+            pts_fin = kp2d[fin]
+            W_cam = max(64.0, float(np.percentile(pts_fin[:, 0], 99)) * 1.15)
+            H_cam = max(64.0, float(np.percentile(pts_fin[:, 1], 99)) * 1.15)
+        else:
+            W_cam, H_cam = 1920.0, 1080.0
+
+    fps = float(z["fps"]) if "fps" in z.files else (fps_vid if fps_vid > 1.0 else 30.0)
+    cx_t = z["cam_cx"] if "cam_cx" in z.files else np.full(T, 0.5 * W_cam, np.float32)
+    cy_t = z["cam_cy"] if "cam_cy" in z.files else np.full(T, 0.5 * H_cam, np.float32)
+    f_t = z["cam_fx"] if "cam_fx" in z.files else np.full(T, 0.85 * max(W_cam, H_cam), np.float32)
 
     resolved = find_default_checkpoint(ckpt_path) if auto_ckpt else (
         pathlib.Path(ckpt_path) if ckpt_path and pathlib.Path(ckpt_path).is_file() else None
@@ -361,8 +438,11 @@ def infer_on_arrays(
         t_cw_seq = t_hc - np.einsum("tij,tj->ti", R_cw_seq, t_hw)
 
     kin = Kin(template=template, device=device)
-    est_w = max(64.0, float(np.median(cx_t)) * 2.0)
-    est_h = max(64.0, float(np.median(cy_t)) * 2.0)
+    if W_vid > 0.0 and H_vid > 0.0:
+        est_w, est_h = max(64.0, W_vid), max(64.0, H_vid)
+    else:
+        est_w = max(64.0, float(np.median(cx_t)) * 2.0)
+        est_h = max(64.0, float(np.median(cy_t)) * 2.0)
 
     # Volitelné siluetové dotažení (Kolo 2a/2b): priorita 1 = cache (`masks.npz`), priorita 2 = ONNX fallback pro vzorkované snímky
     sil_masks: dict[int, np.ndarray] | None = None
@@ -373,7 +453,6 @@ def infer_on_arrays(
             from avatar_one.sdk.nn.masks import extract_foreground_masks, filter_disconnected_by_pose, find_mask_cache
             from avatar_one.sdk.nn.mesh import Mesh
 
-            stem = video_stem or (pathlib.Path(video_path).stem if video_path else (p.parent.parent.name if p.parent.name == "segments" else p.parent.name))
             mp = find_mask_cache(stem, cache_dir=cache_dir)
             rig_p = _find_coarse_rig()
             if rig_p is not None:
@@ -467,6 +546,7 @@ def infer_on_arrays(
         on_progress=progress_cb,
         progress_every=int(progress_every),
         video_path=video_path,
+        kind=stem,
     )
     if resolved is not None:
         tag = "+sil" if mc.meta.get("silhouette_refined") else ""

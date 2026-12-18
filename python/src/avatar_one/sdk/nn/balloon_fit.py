@@ -594,7 +594,7 @@ def balloon_fit_frame(
         pel_m = torch.as_tensor(pel_best, dtype=torch.float32, device=dev)[None].clone().detach().requires_grad_(True)
         gt_m = torch.as_tensor(girth_in, dtype=torch.float32, device=dev)[None]
         opt_m = torch.optim.Adam([{"params": [q_m], "lr": 0.02}, {"params": [pel_m], "lr": 0.015}])
-        v_parts = vertex_part_indices(mesh.seg_names, mesh.dom.cpu().numpy())
+        v_parts = vertex_part_indices(mesh).to(dev)
         for _ in range(int(cfg.mesh_final_steps)):
             rp_m = pel_m - (R_m @ off0_full)
             Vt = mesh.vertices(R_m, rp_m, q_m, Hh_full, bone=bt, girth=gt_m)
@@ -602,10 +602,16 @@ def balloon_fit_frame(
             Rw, Pw, sf = kin.fk(R_m, rp_m, q_m, Hh_full, bt)
             kp3 = kin.keypoints(Rw, Pw, sf, Hh_full)
             l_coll, _, _ = _scaled_capsule_collision(kp3, kin.kp_names, H, 1.0, skip_legs=skip_legs)
-            l_sil = part_and_slice_contour_loss_torch(
-                Vt[0], Nr[0], f_m, cx_m, cy_m, sdf_t[0, 0], W_m, H_m, v_parts,
+            vz = Vt[0, :, 2].clamp(min=0.15)
+            u = f_m * Vt[0, :, 0] / vz + cx_m
+            v = f_m * Vt[0, :, 1] / vz + cy_m
+            sdf_v = _sample_sdf_at_uv(sdf_t, u[None], v[None], W_m, H_m)[0]
+            w_rim = torch.exp(-(Nr[0, :, 2] / 0.25) ** 2)
+            ps = part_and_slice_contour_loss_torch(
+                u, v, sdf_v, w_rim, part_idx=v_parts,
                 under_weight=0.10 if guards["is_cropped"] else 0.35,
             )
+            l_sil = ps["casti_exp"] + ps["rezy_exp"]
             l_rom = (torch.relu(kin.rom_lo - q_m) + torch.relu(q_m - kin.rom_hi)).pow(2).mean()
             loss_m = l_sil + 25.0 * l_coll + 10.0 * l_rom
             if not torch.isfinite(loss_m):
@@ -701,8 +707,8 @@ def balloon_warmstart_sequence(
     pen_all = np.zeros(T, dtype=np.float32)
     for ti in range(T):
         c_info = capsule_self_collision_np(kp3_all[ti:ti + 1], kin.kp_names, height=float(H))
-        pen_m = float(c_info[0]) if isinstance(c_info, tuple) else float(c_info.get("max_pen_mm", 0.0)) / 1000.0
-        pen_all[ti] = pen_m * 1000.0
+        stats = c_info[1] if isinstance(c_info, tuple) else c_info
+        pen_all[ti] = float(stats.get("max_pen_mm", 0.0))
 
     targets: list[int] = []
     if anchor_idx is not None and 0 <= anchor_idx < T:

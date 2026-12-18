@@ -92,7 +92,7 @@ def _clean_largest_component(mask_u8: np.ndarray, close_ksize: int = 3) -> np.nd
     return labels == best
 
 
-def segment_person_onnx(bgr: np.ndarray, session) -> np.ndarray:
+def segment_person_onnx(bgr: np.ndarray, session, keep_all_components: bool = False) -> np.ndarray:
     """Segmentace osoby z BGR snímku pomocí `u2net_human_seg.onnx` (`onnxruntime.InferenceSession`)."""
     H, W = bgr.shape[:2]
     rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
@@ -111,7 +111,11 @@ def segment_person_onnx(bgr: np.ndarray, session) -> np.ndarray:
     if pmax - pmin > 1e-6:
         pred = (pred - pmin) / (pmax - pmin)
     prob = cv2.resize(pred, (W, H), interpolation=cv2.INTER_LINEAR)
-    return _clean_largest_component((prob > 0.5).astype(np.uint8) * 255)
+    mask_u8 = (prob > 0.5).astype(np.uint8) * 255
+    if keep_all_components:
+        kc = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        return cv2.morphologyEx(mask_u8, cv2.MORPH_CLOSE, kc) > 0
+    return _clean_largest_component(mask_u8)
 
 
 def segment_person_opencv(
@@ -385,7 +389,7 @@ def extract_foreground_masks(
                 continue
             im = cv2.resize(bgr, (W, H), interpolation=cv2.INTER_AREA) if (bgr.shape[1] != W or bgr.shape[0] != H) else bgr
             if session is not None:
-                mf = segment_person_onnx(im, session)
+                mf = segment_person_onnx(im, session, keep_all_components=(kp2d_by_frame is not None))
                 src_used = "onnx"
             else:
                 hm = hint_masks.get(f_idx) if hint_masks else None
@@ -451,7 +455,7 @@ def complete_mask_missing_limbs(
     ix: dict[str, int],
     *,
     scale: float = 1.0,
-    conf_thr: float = 0.65,
+    conf_thr: float = 0.50,
 ) -> np.ndarray:
     """Doplní do binární masky končetinu vynechanou segmentací (např. holá paže proti béžové stěně),
     pokud mají oba její 2D klouby vysokou jistotu (`>= conf_thr`), rodič navazuje na masku a dítě leží mimo masku.
@@ -490,7 +494,7 @@ def complete_mask_missing_limbs(
         if not (0.0 <= p0[0] < wm and 0.0 <= p0[1] < hm and 0.0 <= p1[0] < wm and 0.0 <= p1[1] < hm):
             continue
         seg_len = float(np.hypot(p1[0] - p0[0], p1[1] - p0[1]))
-        if seg_len < 0.05 * h_mask or seg_len > 0.35 * h_mask:
+        if seg_len < 0.05 * h_mask or seg_len > 0.45 * h_mask:
             continue
         # Rodič musí navazovat na masku (nebo už opravenou masku), dítě leží vně masky
         cur_mb = (out_u8 > 0) if out_u8 is not None else mb
