@@ -270,7 +270,10 @@ def infer_on_arrays(
 
     files = set(z.files)
     R_cw_seq, t_cw_seq = None, None
-    if {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= files:
+    if {"R_cw", "t_cw"} <= files:
+        R_cw_seq = np.asarray(z["R_cw"], float)[:T]
+        t_cw_seq = np.asarray(z["t_cw"], float)[:T]
+    elif {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= files:
         R_hw = Rotation.from_rotvec(np.asarray(z["head_rot_world"], float)).as_matrix()
         R_hc = Rotation.from_rotvec(np.asarray(z["head_rot_cam"], float)).as_matrix()
         R_cw_seq = np.einsum("tij,tkj->tik", R_hc, R_hw)
