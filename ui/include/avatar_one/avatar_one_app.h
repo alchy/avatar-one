@@ -15,6 +15,7 @@
 #include <ithaca/view3d/viewport.h>
 
 #include <array>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -41,6 +42,9 @@ private:
     void clearActivePreview();
     std::string clipCachePreviewPath(const ClipEntry& entry) const;
     void selectClipEntry(int idx, bool busy, bool force_rebuild = false);
+    bool isClipCacheFresh(const ClipEntry& c) const;
+    void enqueueStaleClips();
+    void pumpStaleRecomputeQueue();
     void applySceneModeStyles();
     void checkDiskAutoReload();
     void applyTabViewDefaults(int tab);
@@ -146,6 +150,9 @@ private:
     std::string launch_dir_;
     std::string repo_name_;
     std::string git_branch_;
+    std::string pipeline_hash_;
+    std::deque<int> stale_recompute_queue_;
+    int active_recompute_clip_idx_ = -1;
     float prev_iou_pct_ = 0.0f;
     float prev_kp_err_px_ = 0.0f;
     bool has_prev_fit_metrics_ = false;

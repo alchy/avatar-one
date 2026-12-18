@@ -213,6 +213,39 @@ def _compute_dqs_mesh(
         return None, None
 
 
+_PIPELINE_HASH_FILES: tuple[str, ...] = (
+    "python/src/avatar_one/sdk/nn/refine.py",
+    "python/src/avatar_one/sdk/nn/infer.py",
+    "python/src/avatar_one/sdk/nn/masks.py",
+    "python/src/avatar_one/sdk/fit/contour_slices.py",
+    "python/src/avatar_one/sdk/runtime/preview.py",
+)
+
+
+def compute_pipeline_fingerprint(repo_root: str | os.PathLike | None = None) -> str:
+    """Deterministický 64bit FNV-1a otisk klíčových souborů fit/preview pipeline (shodný s C++ editorem)."""
+    root = pathlib.Path(repo_root) if repo_root else pathlib.Path(__file__).resolve().parents[5]
+    h = 14695981039346656037
+    prime = 1099511628211
+    mask64 = (1 << 64) - 1
+    for rel in _PIPELINE_HASH_FILES:
+        fp = root / rel
+        if fp.is_file():
+            data = fp.read_bytes()
+            for b in data:
+                h ^= b
+                h = (h * prime) & mask64
+        h ^= 0xFF
+        h = (h * prime) & mask64
+    ckpt = root / "data/derived/editor/fitnet_teacher.pt"
+    if ckpt.is_file():
+        sz_bytes = str(ckpt.stat().st_size).encode("ascii")
+        for b in sz_bytes:
+            h ^= b
+            h = (h * prime) & mask64
+    return f"{h:016x}"
+
+
 def _clip_poly_to_viewport(poly: np.ndarray, W: int, H: int) -> np.ndarray:
     """Sutherland-Hodgman oříznutí 2D konvexního polygonu na viditelný viewport `[0, W-1] × [0, H-1]`."""
     pts = [(float(p[0]), float(p[1])) for p in poly]
@@ -1113,6 +1146,7 @@ def export_clip_preview(
         "has_video_overlay": bool(any(overlay_paths)),
         "has_textured_preview": bool(any(textured_paths)),
         "mesh_meta_file": mesh_meta_file,
+        "pipeline_hash": compute_pipeline_fingerprint(),
         "video_path": str(vp_resolved.resolve()) if (vp_resolved and vp_resolved.is_file()) else "",
         "keypoint_names": kp_names,
         "edges": edges,

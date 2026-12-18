@@ -2,6 +2,8 @@
 // @purpose   Real 3D AvatarOne editor over ithaca::view::Ui (real clips, 3D skeleton+face player, timeline, cues).
 // @depends   avatar-one-ui-core, gui, view
 #include "avatar_one/avatar_one_app.h"
+
+#include <nlohmann/json.hpp>
 #include "avatar_one/preview_3d.h"
 
 #include <ithaca/view/format.h>
@@ -102,6 +104,46 @@ std::string activeStageDetail(const WorkflowState& snap) {
     return "Processing pipeline stage...";
 }
 
+std::string computePipelineFingerprint(const std::string& repo_root) {
+    static constexpr const char* kFiles[5] = {
+        "python/src/avatar_one/sdk/nn/refine.py",
+        "python/src/avatar_one/sdk/nn/infer.py",
+        "python/src/avatar_one/sdk/nn/masks.py",
+        "python/src/avatar_one/sdk/fit/contour_slices.py",
+        "python/src/avatar_one/sdk/runtime/preview.py",
+    };
+    const std::filesystem::path root = repo_root.empty() ? std::filesystem::current_path() : std::filesystem::path(repo_root);
+    uint64_t h = 14695981039346656037ULL;
+    constexpr uint64_t kPrime = 1099511628211ULL;
+    for (const char* rel : kFiles) {
+        std::ifstream ifs(root / rel, std::ios::binary);
+        if (ifs) {
+            char buf[8192];
+            while (ifs.read(buf, sizeof(buf)) || ifs.gcount() > 0) {
+                const std::streamsize n = ifs.gcount();
+                for (std::streamsize i = 0; i < n; ++i) {
+                    h ^= static_cast<unsigned char>(buf[i]);
+                    h *= kPrime;
+                }
+            }
+        }
+        h ^= 0xFFULL;
+        h *= kPrime;
+    }
+    std::error_code ec;
+    const auto ckpt = root / "data/derived/editor/fitnet_teacher.pt";
+    if (std::filesystem::is_regular_file(ckpt, ec)) {
+        const std::string sz = std::to_string(std::filesystem::file_size(ckpt, ec));
+        for (char ch : sz) {
+            h ^= static_cast<unsigned char>(ch);
+            h *= kPrime;
+        }
+    }
+    char out[24];
+    std::snprintf(out, sizeof(out), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(out);
+}
+
 }  // namespace
 
 AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig config, bool enable_head)
@@ -127,6 +169,7 @@ AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig co
         const auto rp = config_.repo_root.empty() ? cwd : std::filesystem::path(config_.repo_root);
         repo_name_ = rp.filename().empty() ? rp.string() : rp.filename().string();
         git_branch_ = "no-git";
+        pipeline_hash_ = computePipelineFingerprint(rp.string());
         std::ifstream hfs(rp / ".git" / "HEAD");
         if (hfs) {
             std::string line;
@@ -508,6 +551,86 @@ void AvatarOneApp::clearActivePreview() {
     style_dirty_ = true;
 }
 
+bool AvatarOneApp::isClipCacheFresh(const ClipEntry& c) const {
+    const std::string cache_json = clipCachePreviewPath(c);
+    const std::filesystem::path cache_dir = std::filesystem::path(cache_json).parent_path();
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(cache_json, ec) ||
+        !std::filesystem::is_regular_file(cache_dir / "preview_mesh.bin", ec)) {
+        return false;
+    }
+    try {
+        std::ifstream ifs(cache_json);
+        if (!ifs) return false;
+        const auto j = nlohmann::json::parse(ifs, nullptr, false);
+        if (j.is_discarded() || !j.is_object()) return false;
+        const std::string h = j.value("pipeline_hash", std::string{});
+        if (h.empty() || h != pipeline_hash_) return false;
+        if (!c.video_path.empty() && std::filesystem::is_regular_file(c.video_path, ec)) {
+            if (!j.value("has_video_overlay", false)) return false;
+            if (!std::filesystem::is_directory(cache_dir / "aligned_frames", ec)) return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void AvatarOneApp::enqueueStaleClips() {
+    stale_recompute_queue_.clear();
+    const int n = static_cast<int>(catalog_.clips.size());
+    if (n <= 0) return;
+    const int sel = std::clamp(catalog_.selected_index, 0, n - 1);
+    if (!catalog_.clips[static_cast<size_t>(sel)].arrays_path.empty() &&
+        !isClipCacheFresh(catalog_.clips[static_cast<size_t>(sel)])) {
+        stale_recompute_queue_.push_back(sel);
+        // Nikdy nezobrazovat zastaralý segment pro aktivní klip
+        loading_clip_label_ = catalog_.clips[static_cast<size_t>(sel)].name;
+        clearActivePreview();
+    }
+    for (int i = 0; i < n; ++i) {
+        if (i == sel) continue;
+        const auto& c = catalog_.clips[static_cast<size_t>(i)];
+        if (!c.arrays_path.empty() && !isClipCacheFresh(c)) {
+            stale_recompute_queue_.push_back(i);
+        }
+    }
+}
+
+void AvatarOneApp::pumpStaleRecomputeQueue() {
+    if (runner_.running() || stale_recompute_queue_.empty()) return;
+    while (!stale_recompute_queue_.empty()) {
+        const int idx = stale_recompute_queue_.front();
+        stale_recompute_queue_.pop_front();
+        if (idx < 0 || idx >= static_cast<int>(catalog_.clips.size())) continue;
+        const auto& c = catalog_.clips[static_cast<size_t>(idx)];
+        if (c.arrays_path.empty() || isClipCacheFresh(c)) continue;
+
+        const std::string cache_json = clipCachePreviewPath(c);
+        const std::filesystem::path cache_dir = std::filesystem::path(cache_json).parent_path();
+        active_recompute_clip_idx_ = idx;
+        if (idx == catalog_.selected_index) {
+            preview_json_path_ = cache_json;
+            preview_mesh_bin_path_ = (cache_dir / "preview_mesh.bin").string();
+            preview_mesh_json_path_ = (cache_dir / "preview_mesh.json").string();
+            loading_clip_label_ = c.name;
+            clearActivePreview();
+        }
+        std::vector<std::string> args = {
+            "infer-nn",
+            "--arrays", c.arrays_path,
+            "--refine", "50",
+            "--out", cache_json,
+        };
+        if (!c.video_path.empty()) {
+            args.push_back("--video");
+            args.push_back(c.video_path);
+        }
+        startAction("infer-nn", args);
+        return;
+    }
+}
+
 void AvatarOneApp::selectClipEntry(int idx, bool busy, bool force_rebuild) {
     if (idx < 0 || idx >= static_cast<int>(catalog_.clips.size())) return;
     catalog_.selected_index = idx;
@@ -520,13 +643,9 @@ void AvatarOneApp::selectClipEntry(int idx, bool busy, bool force_rebuild) {
     preview_mesh_bin_path_ = (cache_dir / "preview_mesh.bin").string();
     preview_mesh_json_path_ = (cache_dir / "preview_mesh.json").string();
 
-    std::error_code ec;
-    const bool cache_valid =
-        !force_rebuild &&
-        std::filesystem::exists(preview_json_path_, ec) &&
-        std::filesystem::exists(preview_mesh_bin_path_, ec);
+    const bool cache_valid = !force_rebuild && isClipCacheFresh(c);
     if (cache_valid) {
-        // Instant per-clip cache hit (<50ms, guaranteed 3D mesh, zero stale video)
+        // Instant per-clip cache hit (<50ms, verified pipeline_hash + 3D mesh + video/contour overlay)
         loading_clip_label_.clear();
         clearActivePreview();
         reloadOutputsFromDisk();
@@ -534,17 +653,27 @@ void AvatarOneApp::selectClipEntry(int idx, bool busy, bool force_rebuild) {
         return;
     }
 
-    if (!busy && !c.arrays_path.empty()) {
+    if (!c.arrays_path.empty()) {
         // Clear old preview immediately so stale video from previous clip is NEVER shown
         loading_clip_label_ = c.name;
         clearActivePreview();
-        startAction("export-preview", {
-            "export-preview",
-            "--arrays", c.arrays_path,
-            "--avatar", currentAvatarId(),
-            "--head-bank", head_mod_ ? head_mod_->activeBankDir() : "",
-            "--out", preview_json_path_,
-        });
+        if (!busy) {
+            active_recompute_clip_idx_ = idx;
+            std::vector<std::string> args = {
+                "infer-nn",
+                "--arrays", c.arrays_path,
+                "--refine", "50",
+                "--out", preview_json_path_,
+            };
+            if (!c.video_path.empty()) {
+                args.push_back("--video");
+                args.push_back(c.video_path);
+            }
+            startAction("infer-nn", args);
+        } else {
+            // Prioritně zařadit na začátek fronty přepočtů
+            stale_recompute_queue_.push_front(idx);
+        }
     }
 }
 
@@ -1133,6 +1262,10 @@ void AvatarOneApp::onJobFinished() {
         if (const ClipEntry* sel = catalog_.selected(); sel != nullptr) {
             controls_.clip_path = sel->arrays_path;
         }
+        enqueueStaleClips();
+        if (const ClipEntry* sel = catalog_.selected(); sel != nullptr && isClipCacheFresh(*sel)) {
+            selectClipEntry(catalog_.selected_index, /*busy=*/false);
+        }
     } else if (active_action_tag_ == "export-preview" ||
                active_action_tag_ == "fit-motion" ||
                active_action_tag_ == "fit-body" ||
@@ -1144,13 +1277,21 @@ void AvatarOneApp::onJobFinished() {
                active_action_tag_ == "import-video" ||
                active_action_tag_ == "fit-head" ||
                active_action_tag_ == "render-head") {
-        loaded_overlay_path_.clear();
-        loaded_aligned_path_.clear();
-        loaded_textured_path_.clear();
-        loaded_head_tex_path_.clear();
-        loaded_head_render_path_.clear();
-        reloadOutputsFromDisk();
-        reloadMesh3DFromDisk();
+        const bool is_bg_other_clip =
+            (active_action_tag_ == "infer-nn") &&
+            (active_recompute_clip_idx_ >= 0) &&
+            (active_recompute_clip_idx_ != catalog_.selected_index);
+        active_recompute_clip_idx_ = -1;
+        if (!is_bg_other_clip) {
+            loading_clip_label_.clear();
+            loaded_overlay_path_.clear();
+            loaded_aligned_path_.clear();
+            loaded_textured_path_.clear();
+            loaded_head_tex_path_.clear();
+            loaded_head_render_path_.clear();
+            reloadOutputsFromDisk();
+            reloadMesh3DFromDisk();
+        }
     }
     active_action_tag_.clear();
 }
@@ -1271,6 +1412,10 @@ void AvatarOneApp::onFrameBegin(const FrameInfo& frame) {
         writeControlState();
     }
     was_running_ = running_now;
+    if (!running_now && !stale_recompute_queue_.empty()) {
+        pumpStaleRecomputeQueue();
+        was_running_ = runner_.running();
+    }
 
     pollControlApi();
     if (import_dialog_id_ != 0) {
@@ -2608,6 +2753,46 @@ void AvatarOneApp::draw(Ui& ui) {
         ui.hint(sbuf);
     }
     (void)services_;
+}
+
+std::string computePipelineFingerprint(const std::string& repo_root) {
+    static constexpr const char* kFiles[5] = {
+        "python/src/avatar_one/sdk/nn/refine.py",
+        "python/src/avatar_one/sdk/nn/infer.py",
+        "python/src/avatar_one/sdk/nn/masks.py",
+        "python/src/avatar_one/sdk/fit/contour_slices.py",
+        "python/src/avatar_one/sdk/runtime/preview.py",
+    };
+    const std::filesystem::path root = repo_root.empty() ? std::filesystem::current_path() : std::filesystem::path(repo_root);
+    uint64_t h = 14695981039346656037ULL;
+    constexpr uint64_t kPrime = 1099511628211ULL;
+    for (const char* rel : kFiles) {
+        std::ifstream ifs(root / rel, std::ios::binary);
+        if (ifs) {
+            char buf[8192];
+            while (ifs.read(buf, sizeof(buf)) || ifs.gcount() > 0) {
+                const std::streamsize n = ifs.gcount();
+                for (std::streamsize i = 0; i < n; ++i) {
+                    h ^= static_cast<unsigned char>(buf[i]);
+                    h *= kPrime;
+                }
+            }
+        }
+        h ^= 0xFFULL;
+        h *= kPrime;
+    }
+    std::error_code ec;
+    const auto ckpt = root / "data/derived/editor/fitnet_teacher.pt";
+    if (std::filesystem::is_regular_file(ckpt, ec)) {
+        const std::string sz = std::to_string(std::filesystem::file_size(ckpt, ec));
+        for (char ch : sz) {
+            h ^= static_cast<unsigned char>(ch);
+            h *= kPrime;
+        }
+    }
+    char out[24];
+    std::snprintf(out, sizeof(out), "%016llx", static_cast<unsigned long long>(h));
+    return std::string(out);
 }
 
 }  // namespace avatar_one::ui
