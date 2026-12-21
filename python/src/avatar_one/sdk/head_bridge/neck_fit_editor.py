@@ -28,13 +28,12 @@ PRESET_PATH = REPO_ROOT / "data" / "derived" / "editor" / "neck_fit_params.json"
 
 
 def _find_base_rig() -> pathlib.Path:
-    for cand in (
-        REPO_ROOT / "data" / "derived" / "avatar" / "_base" / "base_rig.npz",
-        pathlib.Path("/Users/j/Projects/ithaca-avatar3/data/derived/avatar/_base/base_rig.npz"),
-    ):
-        if cand.is_file():
-            return cand
-    raise FileNotFoundError("Nenalezen base_rig.npz pro Neck Fit Editor.")
+    from avatar_one.sdk.core.body_assets import find_base_rig
+
+    p = find_base_rig()
+    if p is None:
+        raise FileNotFoundError("Nenalezen base_rig.npz pro Neck Fit Editor (data/derived/avatar/_base/).")
+    return p
 
 
 def _compute_normals_and_deviation(V: np.ndarray, T: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

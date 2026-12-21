@@ -329,8 +329,8 @@ def _cmd_fit_body(args) -> int:
 
     # Fit 3D tvaru DQS meshe (`bone` + `girth`) proti Přesnému obrysu z reálného videa
     bone_opt, girth_opt, shape_metrics = None, None, {}
-    from avatar_one.sdk.runtime.preview import _find_base_rig, _find_video_for_meta, export_clip_preview
-    rig_p = _find_base_rig()
+    from avatar_one.sdk.runtime.preview import _find_body_rig, _find_video_for_meta, export_clip_preview
+    rig_p = _find_body_rig()
     v_found = ""
     if npz_path is not None and npz_path.is_file():
         meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent

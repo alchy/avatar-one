@@ -23,13 +23,89 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[5]
 
 
 def _find_base_rig() -> pathlib.Path:
-    for cand in (
-        REPO_ROOT / "data" / "derived" / "avatar" / "_base" / "base_rig.npz",
-        pathlib.Path("/Users/j/Projects/ithaca-avatar3/data/derived/avatar/_base/base_rig.npz"),
-    ):
-        if cand.is_file():
-            return cand
-    raise FileNotFoundError("Nenalezen base_rig.npz.")
+    from avatar_one.sdk.core.body_assets import find_base_rig
+
+    p = find_base_rig()
+    if p is None:
+        raise FileNotFoundError("Nenalezen base_rig.npz (data/derived/avatar/_base/ nebo AVATAR_ONE_BASE_RIG).")
+    return p
+
+
+def _write_final_body(out_dir: pathlib.Path, t0: float) -> int:
+    """Zapíše do editoru finální anatomické tělo místo přešití hlavy na původní `base_rig`.
+
+    Finální tělo už hlavu obsahuje (přišitá + zkrácený krk + nové nohy a ruce), proto se nepřepisuje
+    starým tělem. Parametry krku se v tomto režimu neuplatňují (`--body-source base` pro původní chování).
+    """
+    import shutil
+
+    import torch
+    from avatar_one.sdk.core.body_assets import find_final_body_meshes, find_final_body_rig
+    from avatar_one.sdk.nn.mesh import Mesh
+
+    rig_p = find_final_body_rig()
+    meshes = find_final_body_meshes()
+    if rig_p is None or meshes is None:
+        raise FileNotFoundError("Finální tělo (default_body_rig.npz + default_body.bin) nenalezeno.")
+    body_src, head_src = meshes
+    body_bin = out_dir / "head_fit_body.bin"
+    head_bin = out_dir / "head_fit_head.bin"
+    shutil.copyfile(body_src, body_bin)
+    if head_src is not None:
+        shutil.copyfile(head_src, head_bin)
+
+    meta_src = body_src.with_suffix(".json")
+    meta = json.loads(meta_src.read_text(encoding="utf-8")) if meta_src.is_file() else {"format": "ithaca-mesh/1"}
+    tex = _find_body_texture(out_dir)
+    meta.update({
+        "mesh_bin": str(body_bin.resolve()),
+        "head_mesh_bin": str(head_bin.resolve()),
+        "body_source": "final",
+        "source_rig": str(rig_p.resolve()),
+    })
+    if tex is not None:
+        meta["texture_file"] = meta["texture_path"] = str(tex.resolve())
+        bump = tex.with_name(tex.stem + "_bump.png")
+        if bump.is_file():
+            meta["bump_texture_path"] = str(bump.resolve())
+    d = np.load(rig_p, allow_pickle=False)
+    n_body = int(d["n_body"]) if "n_body" in d.files else len(d["V"])
+    meta["n_verts"], meta["n_tris"] = n_body, int(np.sum(np.asarray(d["T"]).max(axis=1) < n_body))
+    (out_dir / "head_fit_body.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    if head_src is not None:
+        hmeta_src = head_src.with_suffix(".json")
+        hmeta = json.loads(hmeta_src.read_text(encoding="utf-8")) if hmeta_src.is_file() else {"format": "ithaca-mesh/1"}
+        hmeta["mesh_bin"] = str(head_bin.resolve())
+        for k in ("texture_file", "texture_path", "bump_texture_path"):
+            if k in hmeta and not pathlib.Path(str(hmeta[k])).is_file():
+                hmeta.pop(k)
+        (out_dir / "head_fit_head.json").write_text(json.dumps(hmeta, indent=2), encoding="utf-8")
+
+    mesh = Mesh.from_rig(rig_p, coarse=True, device="cpu")
+    eye1, z1 = torch.eye(3)[None], torch.zeros((1, 3))
+    H1 = torch.tensor([float(mesh.h0)])
+    with torch.no_grad():
+        _, P0, _ = mesh.k.fk(eye1, z1, mesh.q_rest[None], H1)
+    P_n = P0[0, mesh.seg_names.index("neck")].cpu().numpy()
+    P_h = P0[0, mesh.seg_names.index("head")].cpu().numpy()
+    axis = P_h - P_n
+    axis = axis / max(float(np.linalg.norm(axis)), 1e-8)
+    metrics = {
+        "body_source": "final",
+        "source_rig": str(rig_p.resolve()),
+        "bank_id": "default_head",
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "n_verts": int(len(d["V"])),
+        "n_tris": int(len(d["T"])),
+        "neck_y_m": round(float(P_n[1]), 4),
+        "neck_origin": [round(float(x), 5) for x in P_n],
+        "neck_axis": [round(float(x), 5) for x in axis],
+        "seam_open_edges": 0,
+        "note": "Finální anatomické tělo; parametry krku se neuplatňují (pro přešití hlavy --body-source base).",
+    }
+    (out_dir / "head_fit_metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    print(json.dumps(metrics), flush=True)
+    return 0
 
 
 def _find_body_texture(out_dir: pathlib.Path) -> pathlib.Path | None:
@@ -50,11 +126,23 @@ def main() -> int:
     ap.add_argument("--scale-override", type=float, default=1.0)
     ap.add_argument("--neck-y-offset-mm", type=float, default=0.0)
     ap.add_argument("--save-fitted", type=str, default="")
+    ap.add_argument(
+        "--body-source", choices=("auto", "final", "base"), default="auto",
+        help="auto/final = finální anatomické tělo (pokud existuje), base = přišití hlavy na původní base_rig",
+    )
     args = ap.parse_args()
 
     t0 = time.perf_counter()
     out_dir = pathlib.Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+
+    if args.body_source != "base" and not args.save_fitted:
+        from avatar_one.sdk.core.body_assets import find_final_body_meshes
+
+        if find_final_body_meshes() is not None:
+            return _write_final_body(out_dir, t0)
+        if args.body_source == "final":
+            raise FileNotFoundError("--body-source final: finální tělo nenalezeno.")
 
     params = NeckFitParams()
     if args.params_json and pathlib.Path(args.params_json).is_file():

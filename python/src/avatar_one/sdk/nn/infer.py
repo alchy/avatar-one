@@ -328,18 +328,10 @@ def find_default_checkpoint(ckpt_path: str | os.PathLike | None = None) -> pathl
 
 
 def _find_coarse_rig() -> pathlib.Path | None:
-    """Najde výchozí `base_rig.npz` pro diferencovatelný DQS `Mesh`."""
-    repo = pathlib.Path(__file__).resolve().parents[5]
-    cands = [
-        repo / "data" / "derived" / "avatar" / "_base" / "base_rig.npz",
-        repo.parent / "ithaca-avatar3" / "data" / "derived" / "avatar" / "_base" / "base_rig.npz",
-        repo.parent.parent / "ithaca-avatar3" / "data" / "derived" / "avatar" / "_base" / "base_rig.npz",
-        pathlib.Path.home() / "Projects" / "ithaca-avatar3" / "data" / "derived" / "avatar" / "_base" / "base_rig.npz",
-    ]
-    for p in cands:
-        if p.is_file():
-            return p
-    return None
+    """Výchozí rig pro diferencovatelný DQS `Mesh`: finální tělo, jinak `base_rig.npz` (`core.body_assets`)."""
+    from avatar_one.sdk.core.body_assets import find_body_rig
+
+    return find_body_rig()
 
 
 def infer_on_arrays(

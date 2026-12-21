@@ -85,6 +85,9 @@ class Mesh:
         dev = device or kin.rom_lo.device
         self.k = kin
         self.dev = dev
+        self.UV: np.ndarray | None = None
+        self.n_body: int | None = None
+        self.rig_path: pathlib.Path | None = None
         f = lambda a: torch.tensor(np.asarray(a, np.float32), device=dev)  # noqa: E731
         self.V0 = f(V0)
         W_arr = np.asarray(W, np.float32)
@@ -128,9 +131,23 @@ class Mesh:
 
     @classmethod
     def from_rig(cls, rig_path: str | pathlib.Path, coarse: bool = True, device="cpu") -> "Mesh":
-        """Načte rig z `base_rig.npz` (+ `base_mesh.npz` vedle pro `coarse=True`)."""
+        """Načte rig ve dvou formátech:
+
+        - `base_rig.npz` (quad `F` + per-corner `uv`; `coarse=True` bere `base_mesh.npz` vedle),
+        - `default_body_rig.npz` finálního těla (trojúhelníky `T`, `V/W/T_coarse`, `n_body`).
+
+        Kinematika se vždy staví ze šablony zapečené v rigu (kanonická kostra).
+        """
         rp = pathlib.Path(rig_path)
         d = np.load(rp, allow_pickle=False)
+        if "T" in d.files and "F" not in d.files:
+            kin = cls._kin_from_rig(d, device)
+            sfx = "_coarse" if (coarse and "V_coarse" in d.files) else ""
+            m = cls(d["V" + sfx], d["W" + sfx], d["T" + sfx], d["q_rest"], float(d["height"]), kin, device=device)
+            m.UV = np.asarray(d["UV" + sfx], np.float32) if ("UV" + sfx) in d.files else None
+            m.n_body = int(d["n_body"]) if (not sfx and "n_body" in d.files) else None
+            m.rig_path = rp
+            return m
         n = min(N_COARSE, len(d["V"])) if coarse else len(d["V"])
         if "template" in d.files:
             with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
@@ -144,7 +161,29 @@ class Mesh:
             kin = Kin(device=device)
         bm = rp.with_name("base_mesh.npz")
         F = np.load(bm)["F"] if (coarse and bm.exists()) else d["F"]
-        return cls(d["V"][:n], d["W"][:n], F, d["q_rest"], float(d["height"]), kin, device=device)
+        m = cls(d["V"][:n], d["W"][:n], F, d["q_rest"], float(d["height"]), kin, device=device)
+        m.rig_path = rp
+        return m
+
+    @staticmethod
+    def _kin_from_rig(d, device) -> Kin:
+        if "template" not in d.files:
+            return Kin(device=device)
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
+            tf.write(str(d["template"]))
+            tp = pathlib.Path(tf.name)
+        try:
+            return Kin(template=tp, device=device)
+        finally:
+            tp.unlink(missing_ok=True)
+
+    @classmethod
+    def default(cls, coarse: bool = True, device="cpu") -> "Mesh | None":
+        """Výchozí tělo: finální anatomické (`default_body_rig.npz`), jinak `base_rig.npz` (viz `core.body_assets`)."""
+        from avatar_one.sdk.core.body_assets import find_body_rig
+
+        rp = find_body_rig()
+        return cls.from_rig(rp, coarse=coarse, device=device) if rp is not None else None
 
     @classmethod
     def from_arrays(cls, V0, W, F, q_rest, height: float, kin: Kin, device=None) -> "Mesh":

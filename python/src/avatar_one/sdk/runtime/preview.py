@@ -170,17 +170,17 @@ def resolve_body_shape(
 
 
 def _find_base_rig() -> pathlib.Path | None:
-    """Najde sdílený 5061-vrcholový DQS rig (`base_rig.npz`) pro skutečný 3D mesh render."""
-    repo = pathlib.Path(__file__).resolve().parents[5]
-    cands = [
-        repo / "data" / "models" / "base_rig.npz",
-        repo.parent / "ithaca-avatar3" / "data" / "derived" / "avatar" / "_base" / "base_rig.npz",
-        repo.parent / "ithaca-avatar4" / "data" / "ext" / "avatar" / "_base" / "base_rig.npz",
-    ]
-    for p in cands:
-        if p.is_file():
-            return p
-    return None
+    """Původní quad DQS rig (`base_rig.npz`, per-corner UV) – pro texturovaný render, UV bake a export."""
+    from avatar_one.sdk.core.body_assets import find_base_rig
+
+    return find_base_rig()
+
+
+def _find_body_rig() -> pathlib.Path | None:
+    """Rig pro geometrii/pózu: finální anatomické tělo (`default_body_rig.npz`), jinak `base_rig.npz`."""
+    from avatar_one.sdk.core.body_assets import find_body_rig
+
+    return find_body_rig()
 
 
 def _compute_dqs_mesh(
@@ -189,7 +189,7 @@ def _compute_dqs_mesh(
     girth: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | tuple[None, None]:
     """Vypočte 3D vrcholy `(T, N_v, 3)` a trojúhelníky `(N_f, 3)` lidského DQS meshe pro celý klip."""
-    rig_p = _find_base_rig()
+    rig_p = _find_body_rig()
     if rig_p is None:
         return None, None
     try:
