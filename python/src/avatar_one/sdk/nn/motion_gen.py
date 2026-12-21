@@ -327,7 +327,7 @@ def train_motion_control_net(
         kp3 = kin.keypoints(Rw, Pw, sf, Ht)
 
         l_coll = capsule_self_collision_torch(kp3, kin.kp_names, height=sample["H"]) if w_collision > 0 else q_pred.new_zeros(())
-        l_foot = footprint_map_loss_torch(kp3, kin.kp_names, contact_feet=torch.sigmoid(c_log)) if w_footprint > 0 else q_pred.new_zeros(())
+        l_foot = footprint_map_loss_torch(kp3, kin.kp_names, contact_feet=torch.sigmoid(c_log).detach()) if w_footprint > 0 else q_pred.new_zeros(())
         l_ka = standing_knee_ankle_loss_torch(kp3, kin.kp_names, fps=sample.get("fps", 30.0)) if w_footprint > 0 else q_pred.new_zeros(())
         l_couple = head_feet_pelvis_shoulder_coupling_loss_torch(kp3, kin.kp_names, height=sample["H"]) if w_footprint > 0 else q_pred.new_zeros(())
 

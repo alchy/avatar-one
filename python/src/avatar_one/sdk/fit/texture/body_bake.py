@@ -24,7 +24,8 @@ from scipy.spatial.transform import Rotation
 
 from avatar_one.sdk.core.camera import Camera
 from avatar_one.sdk.core.motion import MotionClip
-from avatar_one.sdk.fit.body_shape import extract_clean_silhouette, sanitize_body_shape
+from avatar_one.sdk.fit.body_shape import sanitize_body_shape
+from avatar_one.sdk.fit.texture.bake_masks import bake_foreground_mask
 from avatar_one.sdk.nn.mesh import Mesh
 
 _LOG = logging.getLogger(__name__)
@@ -267,7 +268,7 @@ def bake_body_texture(
         V_cam = V_all[k_i] @ cam.R.T + cam.t
         zbuf = _render_zbuffer_camera(V_cam, T_v, fx, fy, cx, cy, W_im, H_im)
         mesh_hint = (zbuf < 1e5).astype(np.uint8) * 255
-        gt_mask, _ = extract_clean_silhouette(bgr, hint_mask=mesh_hint)
+        gt_mask, has_clean_fg_mask = bake_foreground_mask(bgr, mesh_hint)
         # Odstup od okraje masky popředí (chrání před napečením pozadí na hranách končetin!)
         fg_dist = cv2.distanceTransform((gt_mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
 
@@ -320,7 +321,6 @@ def bake_body_texture(
 
         # Clean foreground mask already separates foreground from background (fg_dist >= min_fg_dist).
         # Do not blindly discard white/light-gray clothing when a foreground mask is active.
-        has_clean_fg_mask = float((gt_mask == 0).mean()) > 0.05 and float((gt_mask > 0).mean()) > 0.01
         if not has_clean_fg_mask:
             c_min = col.min(axis=1)
             c_max = col.max(axis=1)

@@ -282,6 +282,20 @@ def reverse_clip_inputs(inputs: dict, kin: Kin) -> dict:
     return out
 
 
+def _physics_warmup_factor(optimizer, warmup_steps: int, step: int | None) -> float:
+    """Lineární warm-up faktor physics regularizérů podle počtu provedených kroků optimizéru."""
+    if int(warmup_steps) <= 0:
+        return 1.0
+    if step is None:
+        step = 0
+        for st in optimizer.state.values():
+            s = st.get("step") if isinstance(st, dict) else None
+            if s is not None:
+                step = int(float(s))
+                break
+    return float(min(1.0, max(0, int(step)) / float(warmup_steps)))
+
+
 def train_step_teacher(
     model,
     optimizer: torch.optim.Optimizer,
@@ -297,9 +311,18 @@ def train_step_teacher(
     w_posture: float = 0.3,
     grad_clip: float = 1.0,
     loss_weight: float = 1.0,
+    physics_warmup_steps: int = 100,
+    physics_step: int | None = None,
 ) -> dict[str, float]:
-    """Jeden trénovací krok destilace FitNet z `MotionClip/1` (`spacetime/1`) s 2D reprojekcí, physics a posturálními lossy."""
+    """Jeden trénovací krok destilace FitNet z `MotionClip/1` (`spacetime/1`) s 2D reprojekcí, physics a posturálními lossy.
+
+    Physics/posturální regularizéry (kolize, footprint, balance, postura) se lineárně zahřívají:
+    `factor = min(1, step / physics_warmup_steps)` (krok 0 -> 0), kde `step` je počet již provedených kroků
+    optimizéru (`physics_step`, jinak odvozeno ze stavu optimizéru). `physics_warmup_steps <= 0` = plná váha ihned.
+    Super-lineární physics lossy jinak z náhodné inicializace rozkmitají první Adam kroky.
+    """
     model.train()
+    phys_f = _physics_warmup_factor(optimizer, physics_warmup_steps, physics_step)
     dev = inputs["kp_in"].device
     out = model(inputs["kp_in"], inputs["im_in"], inputs["cam_in"], inputs["shape_in"])
     q_fit = torch.as_tensor(clip.q, dtype=torch.float32, device=dev)
@@ -366,13 +389,13 @@ def train_step_teacher(
         if w_collision > 0.0:
             l_coll = capsule_self_collision_torch(kp3, kin.kp_names, height=float(clip.height))
             loss_dict["collision"] = l_coll
-            tot = tot + float(w_collision) * l_coll
+            tot = tot + phys_f * float(w_collision) * l_coll
         if w_footprint > 0.0:
             l_foot = footprint_map_loss_torch(kp3, kin.kp_names, contact_feet=cf_t)
             l_ka = standing_knee_ankle_loss_torch(kp3, kin.kp_names, fps=float(clip.fps))
             loss_dict["footprint"] = l_foot
             loss_dict["standing_knee_ankle"] = l_ka
-            tot = tot + float(w_footprint) * (l_foot + 0.35 * l_ka)
+            tot = tot + phys_f * float(w_footprint) * (l_foot + 0.35 * l_ka)
         if w_balance > 0.0:
             ix = {n: i for i, n in enumerate(kin.kp_names)}
             up_ground = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float32, device=dev)
@@ -380,7 +403,7 @@ def train_step_teacher(
             dz = 0.04 if w_bal is not None else 0.06
             l_bal = _vertical_balance_loss(kp3, ix, up_ground, w_bal=w_bal, deadzone_m=dz)
             loss_dict["balance"] = l_bal
-            tot = tot + float(w_balance) * l_bal
+            tot = tot + phys_f * float(w_balance) * l_bal
         if w_posture > 0.0:
             l_hip, l_arm, l_tw = _posture_prior_losses(q_hat, kin)
             up_g = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float32, device=dev)
@@ -401,14 +424,15 @@ def train_step_teacher(
             loss_dict["otocka"] = l_otocka
             loss_dict["grav_floor_proj"] = l_grav_fp
             loss_dict["com_lat_center"] = l_com_lat
-            tot = tot + float(w_posture) * l_post
+            tot = tot + phys_f * float(w_posture) * l_post
         loss_dict["total"] = tot
     else:
         loss_dict["total"] = tot
 
     if float(loss_weight) != 1.0:
+        # Váha vzorku (např. 0.5 pro reverzní augmentaci) škáluje jen gradient; hlášený `total` zůstává
+        # nevážený, aby byl `loss_start`/`loss_end` srovnatelný mezi různými augmentovanými vzorky.
         tot = tot * float(loss_weight)
-        loss_dict["total"] = tot
 
     if torch.isfinite(tot):
         optimizer.zero_grad()
@@ -549,6 +573,7 @@ def train_on_clips(
     round_robin_on_rise: bool = True,
     max_streak_per_clip: int = 4,
     rise_tol: float = 0.02,
+    physics_warmup_steps: int = 100,
 ) -> dict:
     """Kumulativní učení/doučení FitNet nad seznamem klipů (`.arrays.npz`, dict nebo `(MotionClip, kp2d, score, cam)`).
 
@@ -631,7 +656,11 @@ def train_on_clips(
             pg["lr"] = float(lr) * scale
 
         inp, mc, lw_s = samples[cur_idx]
-        metrics = train_step_teacher(model, opt, inp, mc, kin, w_q=w_q, w_contact=w_contact, loss_weight=lw_s)
+        # Warm-up physics podle skutečně provedených kroků optimizéru (stav Adamu; nový Adam -> od 0)
+        metrics = train_step_teacher(
+            model, opt, inp, mc, kin, w_q=w_q, w_contact=w_contact, loss_weight=lw_s,
+            physics_warmup_steps=physics_warmup_steps,
+        )
         cur_loss = float(metrics.get("total", 0.0))
         metrics["step"] = float(step)
         metrics["sample_idx"] = float(cur_idx)
