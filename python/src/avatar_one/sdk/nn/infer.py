@@ -66,15 +66,21 @@ def predict_clip(
 
     kp_c, w_c = clean_detections(kp2d, score, ix, img_w=width, img_h=height)
     flow = np.zeros_like(kp_c)
+    fl_m = np.zeros_like(w_c, dtype=np.float32)
     if T > 1:
-        flow[:-1] = kp_c[1:] - kp_c[:-1]
+        fr_diff = np.diff(fr.astype(np.int64))
+        pos_d = fr_diff[fr_diff > 0]
+        frame_step = max(1, int(round(float(np.median(pos_d))))) if len(pos_d) else 1
+        no_gap = (fr_diff > 0) & (fr_diff <= frame_step)
+        fl_m[:-1] = ((w_c[:-1] > 0) & (w_c[1:] > 0) & no_gap[:, None]).astype(np.float32)
+        flow[:-1] = np.where(fl_m[:-1, :, None] > 0, kp_c[1:] - kp_c[:-1], 0.0)
     # Extrémní teleobjektiv: škálovat vstupní ohnisko FitNetu konstantním faktorem (zachová zoom poměr stab[:, 0])
     max_dim = max(float(width), float(height), 1.0)
     scale_f = min(1.0, (2.5 * max_dim) / max(float(np.median(f_t)), 1.0))
     f_nn = (f_t * scale_f).astype(np.float32)
     rays = np.stack([(kp_c[..., 0] - cx_t[:, None]) / np.maximum(f_nn[:, None], 1.0),
                      (kp_c[..., 1] - cy_t[:, None]) / np.maximum(f_nn[:, None], 1.0)], -1) * (w_c > 0)[..., None]
-    fl = np.clip(flow / np.maximum(f_nn[:, None, None], 1.0) * 100.0 * (w_c > 0)[..., None], -10.0, 10.0)
+    fl = np.clip(flow / np.maximum(f_nn[:, None, None], 1.0) * 100.0 * fl_m[..., None], -10.0, 10.0)
     kp_in = torch.tensor(np.concatenate([rays, w_c[..., None], fl], -1).reshape(1, T, -1), dtype=torch.float32, device=dev)
 
     cam0 = np.array([
@@ -403,7 +409,14 @@ def infer_on_arrays(
         else:
             W_cam, H_cam = 1920.0, 1080.0
 
-    fps = float(z["fps"]) if "fps" in z.files else (fps_vid if fps_vid > 1.0 else 30.0)
+    if "fps" in z.files:
+        fps = float(z["fps"])
+    else:
+        raw_fps = fps_vid if fps_vid > 1.0 else 30.0
+        pos_d = np.diff(np.asarray(fr, dtype=np.int64))
+        pos_d = pos_d[pos_d > 0]
+        f_step = max(1, int(round(float(np.median(pos_d))))) if len(pos_d) else 1
+        fps = raw_fps / float(f_step)
     cx_t = z["cam_cx"] if "cam_cx" in z.files else np.full(T, 0.5 * W_cam, np.float32)
     cy_t = z["cam_cy"] if "cam_cy" in z.files else np.full(T, 0.5 * H_cam, np.float32)
     f_t = z["cam_fx"] if "cam_fx" in z.files else np.full(T, 0.85 * max(W_cam, H_cam), np.float32)
@@ -472,14 +485,14 @@ def infer_on_arrays(
                         for ti, fi in enumerate(fr):
                             if int(fi) in ix_m:
                                 mf = np.asarray(m_arr[ix_m[int(fi)]]) > 0
-                                mf = filter_disconnected_by_pose(mf, kp2d[ti], scale=sil_scale)
+                                mf = filter_disconnected_by_pose(mf, kp2d[ti], scale=sil_scale, score=sc[ti])
                                 sil_masks[int(fi)] = mf
                 # Pokud cache nepokrývá segment (např. 001-walk/0-89) a máme video, dopočítáme ONNX masky pro ~18 klíčových snímků
                 if (sil_masks is None or len(sil_masks) < max(2, min(8, T // 2))) and video_path and pathlib.Path(video_path).is_file():
                     n_samp = min(T, 18)
                     samp_idx = sorted({int(x) for x in np.linspace(0, T - 1, n_samp)})
                     samp_fr = [int(fr[i]) for i in samp_idx]
-                    kp_map = {int(fr[i]): kp2d[i] for i in samp_idx}
+                    kp_map = {int(fr[i]): np.concatenate([kp2d[i], sc[i, :, None]], axis=-1) for i in samp_idx}
                     fg = extract_foreground_masks(
                         video_path, samp_fr, max_width=480, prefer_outline=True,
                         cache_dir=cache_dir, kp2d_by_frame=kp_map, threads=max(1, int(threads)), video_stem=stem,

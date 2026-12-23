@@ -1,0 +1,164 @@
+"""Objektivní metriky kvality pohybu a siluety pro `MotionClip` (`avatar_one.sdk.fit.metrics`).
+
+Vrstva `sdk/fit` používá výhradně `sdk/core` (`MotionClip`, `Pose`, `Template`, `kinematics`, `Camera`, `dqs_raster`).
+"""
+
+from __future__ import annotations
+
+import math
+import pathlib
+from typing import Sequence
+
+import numpy as np
+
+from avatar_one.sdk.core.camera import Camera
+from avatar_one.sdk.core.kinematics import keypoints_batch
+from avatar_one.sdk.core.motion import MotionClip
+from avatar_one.sdk.core.species import Template, load_template
+
+from .motion_quality import (
+    KEYS,
+    MOT_J,
+    RYV_MOCAP_REF_MS3,
+    RYV_OVERSMOOTH_MS3,
+    agg,
+    ankle_lift_ratio,
+    effective_step_fps,
+    kinematics_and_contact_metrics,
+    quality,
+    ryv_ok_band,
+)
+from .silhouette_metrics import (
+    bbox_metrics,
+    compute_frame_silhouette_metrics,
+    evaluate_silhouette_sequence,
+    rasterize_clip_silhouettes,
+    rasterize_pose_capsules,
+    slice_metrics,
+)
+
+_REPO_ROOT = pathlib.Path(__file__).resolve().parents[6]
+
+
+def _default_template() -> Template:
+    return load_template(_REPO_ROOT / "templates" / "species" / "human-ragdoll.json")
+
+
+def _clean_num(val, default: float = 0.0) -> float:
+    if val is None:
+        return float(default)
+    f = float(val)
+    return round(f, 4) if math.isfinite(f) else float(default)
+
+
+def evaluate_motion_clip(
+    clip: MotionClip,
+    template: Template | None = None,
+    floor_n: np.ndarray | Sequence[float] | None = None,
+    masks=None,
+    proj_masks=None,
+    *,
+    cameras: Sequence[Camera] | Camera | None = None,
+    mask_scale: float = 1.0,
+    vertices: np.ndarray | None = None,
+    faces: np.ndarray | None = None,
+    kp2d_det: np.ndarray | None = None,
+    kp2d_score: np.ndarray | None = None,
+    ref_kp3d: np.ndarray | None = None,
+) -> dict[str, float | int]:
+    """Kompletní objektivní vyhodnocení `MotionClip` -> JSON-safe `dict[str, float | int]`.
+
+    Zahrnuje:
+      - metriky otáčení a kroků (`spin_stoj_100`, `otoc_bez_kroku_100`, `otocky_100`, `predozad_100`,
+        `zamena_lp_100`, `stani_mih_100`, `stani_noha_ms`, `sire_postoje_ptp_cm`, `kroky_n`, `stupne_na_krok`),
+      - dynamiku a kontakt se zemí (`ryv_ms3`, `ryv_cm`, `skoky_100`, `opora_pct`, `skluz_ms`,
+        `odlepeni_100`, `zdvih_pomer`),
+      - siluetové metriky (`iou`, `precniva_pct`, `nedoplni_pct`, atd.), pokud jsou předány `masks`
+        (s předpočítanými `proj_masks`, DQS `vertices`/`faces`, nebo automatickou rasterizací kapslí).
+    """
+    tpl = template if template is not None else _default_template()
+    kp_names = [k.name for k in tpl.keypoints]
+    X = np.concatenate([clip.root_pos, clip.root_rot, clip.q], axis=1)
+    kp3d = keypoints_batch(tpl, X, clip.height)
+
+    kp2d_proj: np.ndarray | None = None
+    if kp2d_det is not None and cameras is not None:
+        kp2d_proj = np.empty((clip.T, len(kp_names), 2), dtype=np.float64)
+        for t in range(clip.T):
+            cam = cameras if isinstance(cameras, Camera) else cameras[min(t, len(cameras) - 1)]
+            kp2d_proj[t], _ = cam.project(kp3d[t])
+
+    mq = quality(kp3d, clip.frames, kp_names, fps=clip.fps, ref=ref_kp3d, floor_n=floor_n)
+    kc = kinematics_and_contact_metrics(
+        kp3d,
+        clip.frames,
+        kp_names,
+        fps=clip.fps,
+        floor_n=floor_n,
+        height=clip.height,
+        kp2d_proj=kp2d_proj,
+        kp2d_det=kp2d_det,
+        kp2d_score=kp2d_score,
+    )
+
+    out: dict[str, float | int] = {
+        "n_frames": int(clip.T),
+        "kroky_n": int(mq.get("kroky_n", 0) or 0),
+        "spin_stoj_100": _clean_num(mq.get("spin_stoj_100")),
+        "otoc_bez_kroku_100": _clean_num(mq.get("otoc_bez_kroku_100")),
+        "otocky_100": _clean_num(mq.get("otocky_100")),
+        "predozad_100": _clean_num(mq.get("predozad_100")),
+        "zamena_lp_100": _clean_num(mq.get("zamena_lp_100")),
+        "stani_mih_100": _clean_num(mq.get("stani_mih_100")),
+        "stani_noha_ms": _clean_num(mq.get("stani_noha_ms")),
+        "sire_postoje_ptp_cm": _clean_num(mq.get("sire_postoje_ptp_cm")),
+        "stupne_na_krok": _clean_num(mq.get("stupne_na_krok")),
+        "ryv_ms3": _clean_num(kc.get("ryv_ms3")),
+        "ryv_cm": _clean_num(kc.get("ryv_cm")),
+        "skoky_100": _clean_num(kc.get("skoky_100")),
+        "opora_pct": _clean_num(kc.get("opora_pct")),
+        "skluz_ms": _clean_num(kc.get("skluz_ms")),
+        "odlepeni_100": _clean_num(kc.get("odlepeni_100")),
+        "zdvih_pomer": _clean_num(kc.get("zdvih_pomer")),
+    }
+    if ref_kp3d is not None and np.isfinite(mq.get("smer_chyba_pct", np.nan)):
+        out["smer_chyba_pct"] = _clean_num(mq["smer_chyba_pct"])
+
+    if masks is not None:
+        p_masks = proj_masks
+        if p_masks is None:
+            p_masks = rasterize_clip_silhouettes(
+                clip,
+                tpl,
+                masks,
+                cameras=cameras,
+                mask_scale=mask_scale,
+                vertices=vertices,
+                faces=faces,
+            )
+        sil = evaluate_silhouette_sequence(p_masks, masks, frames=clip.frames)
+        for k, v in sil.items():
+            out[k] = int(v) if isinstance(v, int) else _clean_num(v)
+
+    return out
+
+
+__all__ = [
+    "KEYS",
+    "MOT_J",
+    "RYV_MOCAP_REF_MS3",
+    "RYV_OVERSMOOTH_MS3",
+    "agg",
+    "ankle_lift_ratio",
+    "bbox_metrics",
+    "compute_frame_silhouette_metrics",
+    "effective_step_fps",
+    "evaluate_motion_clip",
+    "evaluate_silhouette_sequence",
+    "kinematics_and_contact_metrics",
+    "quality",
+    "rasterize_clip_silhouettes",
+    "rasterize_pose_capsules",
+    "ryv_ok_band",
+    "slice_metrics",
+]

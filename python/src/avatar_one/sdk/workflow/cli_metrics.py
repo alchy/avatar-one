@@ -1,0 +1,196 @@
+"""CLI handler `motion-metrics` pro objektivní vyhodnocení kvality pohybu a siluety (`sdk.workflow`)."""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sys
+
+from avatar_one.sdk.workflow import emit_event
+from avatar_one.sdk.workflow.cli_helpers import (
+    _build_cameras_and_kp2d,
+    _default_template,
+    _load_clip_from_arrays_npz,
+    _make_demo_clip,
+)
+
+_DEFAULT_REPO = pathlib.Path(__file__).resolve().parents[5]
+REPO = _DEFAULT_REPO
+
+
+def _get_repo() -> pathlib.Path:
+    if REPO != _DEFAULT_REPO:
+        return REPO
+    main_mod = sys.modules.get("avatar_one.sdk.workflow.__main__")
+    if main_mod is not None:
+        main_repo = getattr(main_mod, "REPO", None)
+        if main_repo is not None and main_repo != _DEFAULT_REPO:
+            return main_repo
+    return REPO
+
+
+def _load_cached_gt_masks_for_clip(
+    video_stem: str,
+    frames,
+    kp2d_det,
+    kp2d_score,
+) -> tuple[dict[int, "object"] | None, float]:
+    """Načte předpočítané masky ze stávající keše pouze pro čtení (bez zápisu do `data/`)."""
+    import numpy as np
+    from avatar_one.sdk.nn.masks import filter_disconnected_by_pose, find_mask_cache
+
+    mp = find_mask_cache(video_stem)
+    if mp is None or not mp.is_file():
+        return None, 1.0
+    try:
+        with np.load(mp, allow_pickle=False) as mz:
+            fr_m = mz["frame"].astype(int) if "frame" in mz.files else np.arange(len(mz["mask"]), dtype=int)
+            m_arr = mz["mask"]
+            sc = float(mz["scale"]) if "scale" in mz.files else 1.0
+            op = mp.with_name("outline.npz")
+            if op.is_file():
+                with np.load(op, allow_pickle=True) as oz:
+                    om = oz["mask"]
+                    if len(om) >= len(m_arr):
+                        om_sub = om[: len(m_arr)]
+                        rm_cov = float(m_arr.mean())
+                        om_cov = float(om_sub.mean())
+                        mode = str(oz["mode"].item()) if "mode" in oz.files else ""
+                        lo_r = 0.20 if mode in ("temporal", "stabilized", "repair") else 0.50
+                        hi_r = 1.65 if mode == "repair" else 1.50
+                        if 0.008 <= om_cov < 0.45 and (rm_cov <= 1e-6 or lo_r * rm_cov <= om_cov <= hi_r * rm_cov):
+                            m_arr = om_sub
+            ix_m = {int(f): i for i, f in enumerate(fr_m)}
+            out: dict[int, np.ndarray] = {}
+            for ti, fi in enumerate(frames):
+                fi_i = int(fi)
+                if fi_i not in ix_m:
+                    continue
+                mf = np.asarray(m_arr[ix_m[fi_i]]) > 0
+                if kp2d_det is not None and ti < len(kp2d_det):
+                    sc_t = kp2d_score[ti] if (kp2d_score is not None and ti < len(kp2d_score)) else None
+                    mf = filter_disconnected_by_pose(mf, kp2d_det[ti], scale=sc, score=sc_t)
+                out[fi_i] = mf
+            return (out, sc) if out else (None, 1.0)
+    except Exception:
+        return None, 1.0
+
+
+def _compute_dqs_vertices_for_clip(clip) -> tuple["object | None", "object | None"]:
+    """Spočítá 3D vrcholy `(T, V, 3)` a trojúhelníky `(F, 3)` DQS meshe pro siluetové vyhodnocení."""
+    import numpy as np
+    import torch
+    from scipy.spatial.transform import Rotation
+    from avatar_one.sdk.nn.mesh import Mesh
+
+    mesh = Mesh.default(coarse=True, device="cpu")
+    if mesh is None:
+        return None, None
+    dev = mesh.V0.device
+    T = clip.T
+    qt = torch.as_tensor(np.asarray(clip.q, dtype=np.float32), device=dev)
+    rpt = torch.as_tensor(np.asarray(clip.root_pos, dtype=np.float32), device=dev)
+    rr_mat = Rotation.from_rotvec(np.asarray(clip.root_rot, dtype=np.float64)).as_matrix().astype(np.float32)
+    rrt = torch.as_tensor(rr_mat, device=dev)
+    Ht = torch.full((T,), float(clip.height), dtype=torch.float32, device=dev)
+
+    bone_t = None
+    girth_t = None
+    fs = (clip.meta or {}).get("fitnet_shape") if isinstance(clip.meta, dict) else None
+    if isinstance(fs, dict) and "bone_vec" in fs and "girth_vec" in fs:
+        bone_t = torch.as_tensor(np.asarray(fs["bone_vec"], dtype=np.float32), device=dev)[None].expand(T, -1)
+        girth_t = torch.as_tensor(np.asarray(fs["girth_vec"], dtype=np.float32), device=dev)[None].expand(T, -1)
+
+    with torch.no_grad():
+        verts = mesh.vertices(rrt, rpt, qt, Ht, bone=bone_t, girth=girth_t).cpu().numpy()
+        faces = mesh.T.cpu().numpy()
+    return verts, faces
+
+
+def _cmd_motion_metrics(args) -> int:
+    from avatar_one.sdk.fit.metrics import evaluate_motion_clip
+    from avatar_one.sdk.nn import find_default_checkpoint, infer_on_arrays
+    from avatar_one.sdk.runtime.preview import _find_video_for_meta
+
+    tpl = _default_template()
+    npz_arg = getattr(args, "arrays", "") or ""
+    npz_path = pathlib.Path(npz_arg) if npz_arg else None
+    if npz_path is not None and not npz_path.is_file():
+        emit_event("metrics.error", "error", 1.0, f"Soubor .arrays.npz neexistuje: {npz_path}")
+        return 1
+
+    use_existing = bool(getattr(args, "existing", False)) or getattr(args, "mode", "infer") == "existing"
+    refine_steps = int(getattr(args, "refine_steps", 35))
+    silhouette_steps = int(getattr(args, "silhouette_steps", 0))
+
+    video_stem = ""
+    video_path = getattr(args, "video", "") or ""
+    if npz_path is not None:
+        meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
+        video_stem = meta_dir.name
+        if not video_path:
+            video_path = _find_video_for_meta(meta_dir, video_stem)
+
+    clip_label = f"{video_stem}/{npz_path.stem}" if (video_stem and npz_path) else (npz_path.stem if npz_path else "demo")
+    mode_tag = "existing" if use_existing else f"infer(refine={refine_steps},sil={silhouette_steps})"
+    emit_event("metrics.init", "running", 0.15, f"Vyhodnocuji metriky pohybu ({clip_label}, {mode_tag})")
+
+    if npz_path is None:
+        clip = _make_demo_clip(tpl, n_frames=30)
+    elif use_existing:
+        clip = _load_clip_from_arrays_npz(npz_path)
+    else:
+        ckpt_p = find_default_checkpoint(getattr(args, "ckpt", "") or None)
+        clip = infer_on_arrays(
+            npz_path,
+            ckpt_path=ckpt_p,
+            refine_steps=refine_steps,
+            silhouette_steps=silhouette_steps,
+            threads=2,
+            template=tpl,
+            video_path=video_path or None,
+        )
+
+    cams, _, kp2d_det, kp2d_score = _build_cameras_and_kp2d(tpl, clip, npz_path)
+
+    gt_masks = None
+    mask_scale = 1.0
+    verts, faces = None, None
+    if video_stem and not bool(getattr(args, "no_masks", False)):
+        gt_masks, mask_scale = _load_cached_gt_masks_for_clip(video_stem, clip.frames, kp2d_det, kp2d_score)
+        if gt_masks:
+            verts, faces = _compute_dqs_vertices_for_clip(clip)
+
+    metrics = evaluate_motion_clip(
+        clip,
+        template=tpl,
+        masks=gt_masks,
+        cameras=cams,
+        mask_scale=mask_scale,
+        vertices=verts,
+        faces=faces,
+        kp2d_det=kp2d_det if npz_path is not None else None,
+        kp2d_score=kp2d_score if npz_path is not None else None,
+    )
+
+    payload = {
+        "format": "ithaca-motion-metrics/1",
+        "clip": clip_label,
+        "arrays": str(npz_path) if npz_path is not None else "",
+        "solver": clip.solver,
+        "metrics": metrics,
+    }
+    if getattr(args, "out", ""):
+        out_p = pathlib.Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    print(json.dumps(payload, ensure_ascii=False), file=sys.stdout, flush=True)
+    sil_part = f", IoU={metrics['iou']:.3f}, precniva={metrics['precniva_pct']:.1f}%" if "iou" in metrics else ""
+    detail = (
+        f"{clip_label} ({clip.solver}): kroky={metrics['kroky_n']}, "
+        f"spin_stoj={metrics['spin_stoj_100']:.1f}, otoc_bez_kroku={metrics['otoc_bez_kroku_100']:.1f}, "
+        f"skluz={metrics['skluz_ms']:.3f}m/s, ryv={metrics['ryv_ms3']:.1f}m/s³{sil_part}"
+    )
+    emit_event("metrics.done", "ok", 1.0, detail, metrics)
+    return 0

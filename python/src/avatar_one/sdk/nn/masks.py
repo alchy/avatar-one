@@ -21,6 +21,42 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+MASK_CACHE_VER = 2  # B6/4d3c999: verze keše masks.npz (starší soubory bez ver mají ver=0 a přepočítají se)
+
+
+def mask_cache_version(cache_path: str | os.PathLike | None) -> int:
+    """Vrátí uloženou verzi `ver` z `masks.npz` (0 = neexistuje nebo starý formát bez `ver`)."""
+    if not cache_path:
+        return 0
+    p = pathlib.Path(cache_path)
+    if p.is_dir():
+        p = p / "masks.npz"
+    if not p.is_file():
+        return 0
+    try:
+        with np.load(p, allow_pickle=False) as z:
+            return int(np.asarray(z["ver"]).reshape(-1)[0]) if "ver" in z.files else 0
+    except Exception:
+        return 0
+
+
+def mask_cache_is_fresh(cache_path: str | os.PathLike | None) -> bool:
+    """True pokud `masks.npz` existuje, obsahuje pole `mask` a má `ver >= MASK_CACHE_VER`."""
+    if not cache_path:
+        return False
+    p = pathlib.Path(cache_path)
+    if p.is_dir():
+        p = p / "masks.npz"
+    if not p.is_file():
+        return False
+    try:
+        with np.load(p, allow_pickle=False) as z:
+            if "ver" not in z.files or "mask" not in z.files:
+                return False
+            return int(np.asarray(z["ver"]).reshape(-1)[0]) >= MASK_CACHE_VER
+    except Exception:
+        return False
+
 
 @dataclass
 class ForegroundMasks:
@@ -35,8 +71,9 @@ class ForegroundMasks:
 def find_mask_cache(
     video_stem: str,
     cache_dir: str | os.PathLike | None = None,
+    require_fresh: bool = False,
 ) -> pathlib.Path | None:
-    """Najde předpočítaný `masks.npz` pro `video_stem`."""
+    """Najde předpočítaný `masks.npz` pro `video_stem` (upřednostní aktuální `ver >= MASK_CACHE_VER`)."""
     repo = pathlib.Path(__file__).resolve().parents[5]
     cands: list[pathlib.Path] = []
     if cache_dir:
@@ -49,10 +86,13 @@ def find_mask_cache(
         repo.parent.parent / "ithaca-avatar4" / "data" / "nn" / "real" / video_stem / "masks.npz",
         pathlib.Path.home() / "Projects" / "ithaca-avatar4" / "data" / "nn" / "real" / video_stem / "masks.npz",
     ])
-    for p in cands:
-        if p.is_file():
+    existing = [p for p in cands if p.is_file()]
+    for p in existing:
+        if mask_cache_is_fresh(p):
             return p
-    return None
+    if require_fresh:
+        return None
+    return existing[0] if existing else None
 
 
 def find_u2net_onnx(onnx_path: str | os.PathLike | None = None) -> pathlib.Path | None:
@@ -238,11 +278,13 @@ def filter_disconnected_by_pose(
     kp2d: np.ndarray | None,
     scale: float = 1.0,
     radius: int = 6,
+    score: np.ndarray | None = None,
+    min_score: float = 0.30,
 ) -> np.ndarray:
     """Odstraní nespojité komponenty masky mimo ragdoll kostru (svítidla, stativy, vodoznaky, 2. osoba).
 
-    Ponechá pouze souvislé 8-komponenty obsahující alespoň 1 validní 2D kloub v toleranci `radius` px.
-    Portováno z `ithaca-avatar4` (07901e9 + 1fbafdf).
+    Ponechá pouze souvislé 8-komponenty obsahující alespoň 1 validní 2D kloub (`score >= min_score`)
+    v toleranci `radius` px. Portováno z `ithaca-avatar4` (07901e9 + 1fbafdf + 4366f7e).
     """
     m = np.asarray(mask) > 0
     if kp2d is None or not m.any():
@@ -251,7 +293,13 @@ def filter_disconnected_by_pose(
     n_cc, labels, _, _ = cv2.connectedComponentsWithStats(m.astype(np.uint8), 8)
     if n_cc <= 2:
         return m  # max 1 komponenta popředí → nic neodstraňujeme
-    kp = np.asarray(kp2d, dtype=np.float32)[..., :2] * float(scale)
+    raw_kp = np.asarray(kp2d, dtype=np.float32)
+    kp = raw_kp[..., :2].copy() * float(scale)
+    if score is not None:
+        sc = np.asarray(score, dtype=np.float32).reshape(-1)
+        kp[sc[: len(kp)] < float(min_score)] = np.nan
+    elif raw_kp.ndim == 2 and raw_kp.shape[-1] >= 3:
+        kp[raw_kp[:, 2] < float(min_score)] = np.nan
     finite = (
         np.isfinite(kp[:, 0]) & np.isfinite(kp[:, 1])
         & (kp[:, 0] > 0) & (kp[:, 0] < w)
@@ -288,6 +336,7 @@ def extract_foreground_masks(
     threads: int = 2,
     video_stem: str | None = None,
     kp2d_by_frame: dict[int, np.ndarray] | None = None,
+    auto_rebuild: bool = True,
 ) -> ForegroundMasks:
     """Extrahuje čisté masky popředí pro zadané snímky videa (`cache -> ONNX u2net_human_seg -> OpenCV`).
 
@@ -307,12 +356,16 @@ def extract_foreground_masks(
     if not want:
         return ForegroundMasks({}, 1.0, (0, 0), "cache")
 
-    # 1) Rychlá cache z předpočítaných masek (včetně částečného zásahu — chybějící snímky dopočítá ONNX a uloží do data/masks)
+    # 1) Rychlá cache z předpočítaných masek; pokud je masks.npz zastaralé (ver < MASK_CACHE_VER)
+    #    a zdrojové video existuje na disku, přepočítá se automaticky (4d3c999).
     cached_masks: dict[int, np.ndarray] = {}
     cached_scale: float | None = None
     cached_src: tuple[int, int] | None = None
     cache_p = find_mask_cache(stem, cache_dir=cache_dir)
-    if cache_p is not None:
+    cache_usable = cache_p is not None and (
+        mask_cache_is_fresh(cache_p) or not auto_rebuild or not vp.is_file()
+    )
+    if cache_usable and cache_p is not None:
         try:
             with np.load(cache_p, allow_pickle=False) as mz:
                 fr_arr = mz["frame"].astype(int) if "frame" in mz.files else np.arange(len(mz["mask"]), dtype=int)
@@ -403,14 +456,18 @@ def extract_foreground_masks(
     finally:
         cap.release()
 
-    # Uložíme/sloučíme nově spočítané ONNX masky do lokální cache `data/masks/<stem>/masks.npz`
-    if session is not None and newly_computed:
+    # Uložíme/sloučíme nově spočítané masky s aktuální MASK_CACHE_VER (zastaralé ver < MASK_CACHE_VER se neslučují)
+    if newly_computed and (session is not None or cache_dir is not None):
         try:
             repo = pathlib.Path(__file__).resolve().parents[5]
-            local_cache = (pathlib.Path(cache_dir) / "masks.npz") if cache_dir else (repo / "data" / "masks" / stem / "masks.npz")
+            cd_p = pathlib.Path(cache_dir) if cache_dir else None
+            if cd_p is not None:
+                local_cache = (cd_p / stem / "masks.npz") if (cd_p / stem / "masks.npz").is_file() else (cd_p / "masks.npz")
+            else:
+                local_cache = repo / "data" / "masks" / stem / "masks.npz"
             local_cache.parent.mkdir(parents=True, exist_ok=True)
             merged: dict[int, np.ndarray] = {}
-            if local_cache.is_file():
+            if local_cache.is_file() and mask_cache_is_fresh(local_cache):
                 try:
                     with np.load(local_cache, allow_pickle=False) as old:
                         old_fr = old["frame"].astype(int)
@@ -427,8 +484,15 @@ def extract_foreground_masks(
                 s_fr = sorted(merged.keys())
                 m_stack = np.stack([merged[k] for k in s_fr], axis=0).astype(bool)
                 tmp_p = local_cache.with_name("masks.tmp.npz")
-                np.savez_compressed(tmp_p, frame=np.asarray(s_fr, dtype=np.int32), mask=m_stack,
-                                    scale=np.float32(scale), W=np.int32(W0), H=np.int32(H0))
+                np.savez_compressed(
+                    tmp_p,
+                    frame=np.asarray(s_fr, dtype=np.int32),
+                    mask=m_stack,
+                    scale=np.float32(scale),
+                    W=np.int32(W0),
+                    H=np.int32(H0),
+                    ver=np.int32(MASK_CACHE_VER),
+                )
                 tmp_p.replace(local_cache)
         except Exception:
             pass

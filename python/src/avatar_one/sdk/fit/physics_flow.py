@@ -443,9 +443,12 @@ def compute_dis_flow_at_joints(
     uv_joints: np.ndarray,
     *,
     src_size: tuple[int, int] | None = None,
+    frames: Sequence[int] | np.ndarray | None = None,
+    kp_score: np.ndarray | None = None,
+    min_score: float = 0.25,
 ) -> np.ndarray:
     """Pravidlo 12 (`tok_klouby`): navzorkuje hustý 2D DIS optický tok `(T-1, K, 2)` v px zdrojového videa
-    v polohách kloubů `uv_joints`."""
+    v polohách kloubů `uv_joints`. Nuluje tok přes časové mezery ve `frames` a detekční díry (`kp_score < min_score`)."""
     import cv2
 
     T = len(grays)
@@ -453,6 +456,19 @@ def compute_dis_flow_at_joints(
     K = int(uv.shape[1]) if uv.ndim == 3 else 0
     if T < 2 or K == 0:
         return np.zeros((max(T - 1, 0), K, 2), dtype=np.float32)
+
+    no_gap = np.ones(T - 1, dtype=bool)
+    if frames is not None and len(frames) >= T:
+        fr_diff = np.diff(np.asarray(frames[:T], dtype=np.int64))
+        pos_d = fr_diff[fr_diff > 0]
+        f_step = max(1, int(round(float(np.median(pos_d))))) if len(pos_d) else 1
+        no_gap = (fr_diff > 0) & (fr_diff <= f_step)
+
+    sc_ok = None
+    if kp_score is not None:
+        sc_arr = np.asarray(kp_score, dtype=np.float32)
+        if sc_arr.shape[:2] == (T, K):
+            sc_ok = sc_arr >= float(min_score)
 
     g0 = np.asarray(grays[0])
     H0, W0 = g0.shape[:2]
@@ -474,11 +490,15 @@ def compute_dis_flow_at_joints(
     dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
     flow_uv = np.zeros((T - 1, K, 2), dtype=np.float32)
     for t in range(T - 1):
+        if not no_gap[t]:
+            continue
         fl = dis.calc(g_seq[t], g_seq[t + 1], None)  # (Hf, Wf, 2)
         for k in range(K):
+            if sc_ok is not None and not (sc_ok[t, k] and sc_ok[t + 1, k]):
+                continue
             uk = float(uv[t, k, 0]) * sx
             vk = float(uv[t, k, 1]) * sy
-            if not (np.isfinite(uk) and np.isfinite(vk)):
+            if not (np.isfinite(uk) and np.isfinite(vk) and np.isfinite(uv[t + 1, k]).all()):
                 continue
             xi = int(np.clip(round(uk), 0, Wf - 1))
             yi = int(np.clip(round(vk), 0, Hf - 1))

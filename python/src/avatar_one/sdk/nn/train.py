@@ -41,8 +41,9 @@ def prepare_clip_inputs(
     height: float = 1080.0,
     is_cnn: bool = False,
     device="cpu",
+    frames: np.ndarray | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Převede 2D detekce a kameru na vstupní tenzory pro FitNet."""
+    """Převede 2D detekce a kameru na vstupní tenzory pro FitNet (s nulováním toku přes díry a mezery snímků)."""
     ix = {n: i for i, n in enumerate(kin.kp_names)}
     T = len(kp2d)
     f_t = np.broadcast_to(np.asarray(f_t, np.float32), (T,))
@@ -50,13 +51,22 @@ def prepare_clip_inputs(
     cy_t = np.broadcast_to(np.asarray(cy_t, np.float32), (T,))
     kp_c, w_c = clean_detections(kp2d, score, ix)
     flow = np.zeros_like(kp_c)
+    fl_m = np.zeros_like(w_c, dtype=np.float32)
     if T > 1:
-        flow[:-1] = kp_c[1:] - kp_c[:-1]
+        if frames is not None:
+            fr_diff = np.diff(np.asarray(frames, dtype=np.int64))
+            pos_d = fr_diff[fr_diff > 0]
+            f_step = max(1, int(round(float(np.median(pos_d))))) if len(pos_d) else 1
+            no_gap = (fr_diff > 0) & (fr_diff <= f_step)
+        else:
+            no_gap = np.ones(T - 1, dtype=bool)
+        fl_m[:-1] = ((w_c[:-1] > 0) & (w_c[1:] > 0) & no_gap[:, None]).astype(np.float32)
+        flow[:-1] = np.where(fl_m[:-1, :, None] > 0, kp_c[1:] - kp_c[:-1], 0.0)
     rays = np.stack([
         (kp_c[..., 0] - cx_t[:, None]) / np.maximum(f_t[:, None], 1.0),
         (kp_c[..., 1] - cy_t[:, None]) / np.maximum(f_t[:, None], 1.0),
     ], -1) * (w_c > 0)[..., None]
-    fl = np.clip(flow / np.maximum(f_t[:, None, None], 1.0) * 100.0 * (w_c > 0)[..., None], -10.0, 10.0)
+    fl = np.clip(flow / np.maximum(f_t[:, None, None], 1.0) * 100.0 * fl_m[..., None], -10.0, 10.0)
     kp_in = torch.tensor(np.concatenate([rays, w_c[..., None], fl], -1).reshape(1, T, -1), dtype=torch.float32, device=device)
 
     cam0 = np.array([
@@ -467,7 +477,9 @@ def _load_clip_sample(item, kin: Kin, is_cnn: bool, device="cpu") -> tuple[dict[
         cy_t = z["cam_cy"] if "cam_cy" in z.files else np.full(T, 540.0, np.float32)
         est_w = max(64.0, float(np.median(cx_t)) * 2.0)
         est_h = max(64.0, float(np.median(cy_t)) * 2.0)
-        inp = prepare_clip_inputs(kp2d, sc, f_t, cx_t, cy_t, kin, width=est_w, height=est_h, is_cnn=is_cnn, device=device)
+        inp = prepare_clip_inputs(
+            kp2d, sc, f_t, cx_t, cy_t, kin, width=est_w, height=est_h, is_cnn=is_cnn, device=device, frames=fr
+        )
         if {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= set(z.files):
             from scipy.spatial.transform import Rotation as _Rot
             R_hw = _Rot.from_rotvec(np.asarray(z["head_rot_world"], float)).as_matrix()

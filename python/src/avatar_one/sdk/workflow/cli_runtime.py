@@ -73,6 +73,13 @@ EDITOR_ACTIONS: list[dict] = [
         "args": ["--arrays", "--ckpt", "--refine", "--out"],
     },
     {
+        "id": "motion-metrics",
+        "label": "Metriky kvality pohybu a siluety",
+        "tab": "motion",
+        "description": "Spočítá objektivní metriky pohybu (spin, kroky, skluz, ryv, zdvih) a siluety (IoU, přečnívání, nedoplnění).",
+        "args": ["--arrays", "--refine-steps", "--silhouette-steps", "--existing", "--out"],
+    },
+    {
         "id": "fit-head",
         "label": "Fit 3D hlavy a 4K textury",
         "tab": "head",

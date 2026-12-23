@@ -30,6 +30,7 @@ from avatar_one.sdk.workflow.cli_helpers import (  # noqa: F401
     _load_clip_from_arrays_npz,
     _make_demo_clip,
 )
+from avatar_one.sdk.workflow.cli_metrics import _cmd_motion_metrics
 from avatar_one.sdk.workflow.cli_nn import (
     _cmd_gen_motion,
     _cmd_infer_nn,
@@ -204,6 +205,21 @@ def main() -> None:
     p_mr.add_argument("--lr", type=float, default=8e-3)
     p_mr.add_argument("--out", type=str, default="", help="Výstupní preview_frames.json")
 
+    p_mm = sub.add_parser("motion-metrics", help="Objektivní metriky kvality pohybu a siluety pro .arrays.npz")
+    p_mm.add_argument("--arrays", type=str, default="", help="Cesta k .arrays.npz segmentu")
+    p_mm.add_argument("--ckpt", type=str, default="", help="Volitelná cesta k .pt checkpointu FitNet")
+    p_mm.add_argument("--refine-steps", "--refine", dest="refine_steps", type=int, default=35,
+                      help="Kroky refine_segment při FitNet inferenci (výchozí 35)")
+    p_mm.add_argument("--silhouette-steps", type=int, default=0,
+                      help="Kroky siluetového dotažení tvaru/pózy (výchozí 0)")
+    p_mm.add_argument("--existing", action="store_true",
+                      help="Vyhodnotit uložený pohyb z .arrays.npz místo spuštění infer_on_arrays")
+    p_mm.add_argument("--mode", type=str, default="infer", choices=["infer", "existing"],
+                      help="Režim zdroje pohybu: infer (FitNet) nebo existing (uložený klip)")
+    p_mm.add_argument("--video", type=str, default="", help="Volitelná cesta ke zdrojovému videu")
+    p_mm.add_argument("--no-masks", action="store_true", help="Přeskočit siluetové metriky proti keši masek")
+    p_mm.add_argument("--out", type=str, default="", help="Volitelná cesta k výstupnímu JSON souboru")
+
     args = ap.parse_args()
     if args.version:
         print(f"avatar-one sdk {VERSION}")
@@ -227,6 +243,7 @@ def main() -> None:
         "export-video": _cmd_export_video,
         "gen-motion": _cmd_gen_motion,
         "train-muscle-rl": _cmd_train_muscle_rl,
+        "motion-metrics": _cmd_motion_metrics,
         "demo-tour": _cmd_demo_tour,
     }
     if args.cmd in dispatch:

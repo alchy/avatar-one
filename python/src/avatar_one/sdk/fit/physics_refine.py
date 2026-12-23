@@ -573,7 +573,13 @@ def refine_clip_physics(
                 src_size=(int(iw_e), int(ih_e)),
             )
             w_still_t = torch.tensor(ws_fl, dtype=torch.float32)
-            flow_uv_np = compute_dis_flow_at_joints(grays[:T], uv_init, src_size=(int(iw_e), int(ih_e)))
+            flow_uv_np = compute_dis_flow_at_joints(
+                grays[:T],
+                uv_init,
+                src_size=(int(iw_e), int(ih_e)),
+                frames=clip.frames[:T],
+                kp_score=w_obs[:T] if w_obs is not None else None,
+            )
             flow_uv_t = torch.tensor(flow_uv_np, dtype=torch.float32)
     else:
         sdf_t = None
