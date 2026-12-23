@@ -280,7 +280,7 @@ def map_face68_to_template_vertices(
     Uses cranial geometry (nose tip, crown, eye centers, chin) so neck/shoulder bust
     geometry never biases facial landmark placement.
     """
-    from avatar_one.sdk.fit.head.head_render import _estimate_eye_centers
+    from avatar_one.sdk.head.expression import estimate_eye_centers as _estimate_eye_centers
 
     pos = np.asarray(positions, dtype=np.float64)
     if pos.ndim != 2 or pos.shape[1] != 3 or len(pos) < len(CANONICAL_FACE68_INDICES):

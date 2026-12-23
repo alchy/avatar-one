@@ -22,14 +22,15 @@ from PIL import Image, ImageDraw
 
 from avatar_one.sdk.core.paths import DERIVED_DIR, REPO_ROOT
 
-from .graft import NeckFitParams, stitch_head_pack_to_body
-from .loader import default_head_bank_dir, discover_head_banks, load_head_pack
+from avatar_one.sdk.head.loader import default_head_bank_dir, discover_head_banks, load_head_pack
+from avatar_one.sdk.head.meridian_fairing import NeckFitParams
+from avatar_one.sdk.head.pack_graft import stitch_head_pack_to_body
 
 PRESET_PATH = DERIVED_DIR / "editor" / "neck_fit_params.json"
 
 
 def _find_base_rig() -> pathlib.Path:
-    from avatar_one.sdk.core.body_assets import find_base_rig
+    from avatar_one.sdk.body.assets import find_base_rig
 
     p = find_base_rig()
     if p is None:
@@ -61,7 +62,7 @@ def _compute_normals_and_deviation(V: np.ndarray, T: np.ndarray) -> tuple[np.nda
 class _EditorState:
     def __init__(self) -> None:
         import torch
-        from avatar_one.sdk.fit.texture.body_bake import _load_full_rig_and_uv
+        from avatar_one.sdk.head.rig_uv import _load_full_rig_and_uv
 
         self.lock = threading.Lock()
         rig_p = _find_base_rig()

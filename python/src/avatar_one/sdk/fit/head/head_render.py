@@ -12,6 +12,9 @@ import pathlib
 import cv2
 import numpy as np
 
+from avatar_one.sdk.head.direct_bake import _pull_push_fill_rgb
+from avatar_one.sdk.head.expression import estimate_eye_centers as _estimate_eye_centers
+
 
 def _compute_vertex_normals(positions: np.ndarray, triangles: np.ndarray) -> np.ndarray:
     """Area-weighted smooth outward unit vertex normals (N, 3)."""
@@ -42,8 +45,6 @@ def _aces_tonemap(x: np.ndarray) -> np.ndarray:
 
 def _inpaint_uv_atlas(texture_rgb: np.ndarray) -> np.ndarray:
     """Fill unbaked black holes in a UV atlas smoothly via multi-scale pull-push pyramid."""
-    from avatar_one.sdk.fit.texture.direct_bake import _pull_push_fill_rgb
-
     tex = np.asarray(texture_rgb, dtype=np.float32)
     if tex.max() > 1.5:
         tex = tex / 255.0
@@ -52,26 +53,6 @@ def _inpaint_uv_atlas(texture_rgb: np.ndarray) -> np.ndarray:
     if valid.all() or not valid.any():
         return tex
     return _pull_push_fill_rgb(tex, valid)
-
-
-def _estimate_eye_centers(positions: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
-    """Dynamically estimate left/right eyeball centers and radius from normalized head geometry."""
-    p = positions
-    rx = float(p[:, 0].max() - p[:, 0].min())
-    ry = float(p[:, 1].max() - p[:, 1].min())
-    nose_idx = int(np.argmax(p[:, 2] - 1.5 * np.abs(p[:, 0])))
-    nose = p[nose_idx]
-    eye_dx = 0.140 * rx
-    eye_y = float(nose[1]) + 0.105 * ry
-    r_eye = 0.056 * rx
-    centers = []
-    for sign in (1.0, -1.0):
-        tx = sign * eye_dx
-        d2 = (p[:, 0] - tx) ** 2 + (p[:, 1] - eye_y) ** 2
-        near = p[d2 < (0.045 * rx) ** 2]
-        socket_z = float(np.percentile(near[:, 2], 45)) if len(near) > 0 else float(nose[2]) - 0.12 * rx
-        centers.append(np.array([tx, eye_y, socket_z - 0.84 * r_eye], dtype=np.float64))
-    return centers[0], centers[1], r_eye
 
 
 def _build_eye_sphere(

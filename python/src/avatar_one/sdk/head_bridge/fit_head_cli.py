@@ -18,12 +18,13 @@ import numpy as np
 
 from avatar_one.sdk.core.paths import REPO_ROOT
 
-from .graft import NeckFitParams, stitch_head_pack_to_body
-from .loader import default_head_bank_dir, load_head_pack
+from avatar_one.sdk.head.loader import default_head_bank_dir, load_head_pack
+from avatar_one.sdk.head.meridian_fairing import NeckFitParams
+from avatar_one.sdk.head.pack_graft import stitch_head_pack_to_body
 
 
 def _find_base_rig() -> pathlib.Path:
-    from avatar_one.sdk.core.body_assets import find_base_rig
+    from avatar_one.sdk.body.assets import find_base_rig
 
     p = find_base_rig()
     if p is None:
@@ -40,8 +41,8 @@ def _write_final_body(out_dir: pathlib.Path, t0: float) -> int:
     import shutil
 
     import torch
-    from avatar_one.sdk.core.body_assets import find_final_body_meshes, find_final_body_rig
-    from avatar_one.sdk.nn.mesh import Mesh
+    from avatar_one.sdk.body.assets import find_final_body_meshes, find_final_body_rig
+    from avatar_one.sdk.body.mesh import Mesh
 
     rig_p = find_final_body_rig()
     meshes = find_final_body_meshes()
@@ -137,7 +138,7 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if args.body_source != "base" and not args.save_fitted:
-        from avatar_one.sdk.core.body_assets import find_final_body_meshes
+        from avatar_one.sdk.body.assets import find_final_body_meshes
 
         if find_final_body_meshes() is not None:
             return _write_final_body(out_dir, t0)
@@ -160,8 +161,8 @@ def main() -> int:
             bank_dir = pathlib.Path(fh["bank_dir"])
 
     import torch
-    from avatar_one.sdk.fit.texture.body_bake import _load_full_rig_and_uv
-    from avatar_one.sdk.fit.texture.preview_layers import match_head_skin_to_body, write_ithm_v1
+    from avatar_one.sdk.head.ithm import match_head_skin_to_body, write_ithm_v1
+    from avatar_one.sdk.head.rig_uv import _load_full_rig_and_uv
 
     rig_p = _find_base_rig()
     mesh, T_v, T_uv = _load_full_rig_and_uv(rig_p)

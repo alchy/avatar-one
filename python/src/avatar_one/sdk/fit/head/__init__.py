@@ -1,19 +1,7 @@
 """Clean multi-view 3D head shape fitting over shared HeadPoseTrack and C2 basis."""
 
-from avatar_one.sdk.fit.head.basis import (
-    AnchorSpec,
-    HeadDeformBasis,
-    count_flipped_triangles,
-    wendland_c2,
-)
-from avatar_one.sdk.fit.head.expression import (
-    HeadExpressionParams,
-    apply_head_expression,
-)
-from avatar_one.sdk.fit.head.graft import (
-    GraftResult,
-    graft_head_to_body,
-)
+from __future__ import annotations
+
 from avatar_one.sdk.fit.head.multiview_lm import (
     HeadFitResult,
     HeadViewObservation,
@@ -27,6 +15,20 @@ from avatar_one.sdk.fit.head.turnaround_fit import (
     render_head_preview_sheet,
     resolve_default_head_template,
     run_turnaround_head_fit_and_bake,
+)
+from avatar_one.sdk.head.basis import (
+    AnchorSpec,
+    HeadDeformBasis,
+    count_flipped_triangles,
+    wendland_c2,
+)
+from avatar_one.sdk.head.expression import (
+    HeadExpressionParams,
+    apply_head_expression,
+)
+from avatar_one.sdk.head.fourier_graft import (
+    GraftResult,
+    graft_head_to_body,
 )
 
 __all__ = [

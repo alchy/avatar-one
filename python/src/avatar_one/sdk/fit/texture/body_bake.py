@@ -12,7 +12,6 @@ Využívá plnou 20 191-vrcholovou DQS síť (`base_rig.npz`) s její nativní p
 from __future__ import annotations
 
 from dataclasses import dataclass
-import inspect
 import logging
 import pathlib
 import warnings
@@ -22,11 +21,13 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 
+from avatar_one.sdk.body.mesh import Mesh
 from avatar_one.sdk.core.camera import Camera
 from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.fit.body_shape import sanitize_body_shape
 from avatar_one.sdk.fit.texture.bake_masks import bake_foreground_mask
-from avatar_one.sdk.body.mesh import Mesh
+from avatar_one.sdk.head.ithm import match_head_skin_to_body, write_ithm_v1
+from avatar_one.sdk.head.rig_uv import load_full_rig_and_uv as _load_full_rig_and_uv
 
 _LOG = logging.getLogger(__name__)
 
@@ -125,29 +126,6 @@ class BodyBakeResult:
     coverage: np.ndarray        # (H, W) bool
     coverage_pct: float
     views_used: int
-
-
-def _load_full_rig_and_uv(rig_path: pathlib.Path | str) -> tuple[Mesh, np.ndarray, np.ndarray]:
-    """Načte plný 20 191-vrcholový DQS `Mesh` a rozloží quady na trojúhelníky `(T_v, T_uv)`."""
-    rp = pathlib.Path(rig_path)
-    d = np.load(rp, allow_pickle=False)
-    F_quad = np.asarray(d["F"], dtype=np.int32)                # (Q, 4)
-    uv_quad = np.asarray(d["uv"], dtype=np.float32).reshape(-1, 4, 2)  # (Q, 4, 2)
-
-    # Rozklad každého quadu [0,1,2,3] na 2 trojúhelníky [0,1,2] a [0,2,3] se shodným UV mapováním
-    t1_v = F_quad[:, [0, 1, 2]]
-    t2_v = F_quad[:, [0, 2, 3]]
-    t1_uv = uv_quad[:, [0, 1, 2], :]
-    t2_uv = uv_quad[:, [0, 2, 3], :]
-
-    T_v = np.concatenate([t1_v, t2_v], axis=0)      # (M, 3)
-    T_uv = np.concatenate([t1_uv, t2_uv], axis=0)   # (M, 3, 2)
-    valid = T_v[:, 1] != T_v[:, 2]
-    T_v = T_v[valid]
-    T_uv = T_uv[valid]
-
-    mesh = Mesh.from_rig(rp, coarse=False, device="cpu")
-    return mesh, T_v, T_uv
 
 
 def _rasterize_uv_atlas(T_uv: np.ndarray, res: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -723,15 +701,11 @@ def export_preview_mesh_bin(
     T_uv_body = T_uv
     if "head" in mesh.seg_names:
         try:
-            from avatar_one.sdk.head_bridge import (
+            from avatar_one.sdk.head import (
                 NeckFitParams,
                 estimate_head_scale_from_video,
                 load_head_pack,
                 stitch_head_pack_to_body,
-            )
-            from avatar_one.sdk.fit.texture.preview_layers import (
-                match_head_skin_to_body,
-                write_ithm_v1,
             )
 
             # Pokud `head_bank_dir` ukazuje na připravenou fitovanou hlavu (`fitted_head.json` z run-gui-head.sh),
@@ -921,8 +895,7 @@ def export_preview_mesh_bin(
         if bp.is_file():
             bump_resolved = str(bp.resolve())
 
-    from avatar_one.sdk.fit.texture.preview_layers import write_ithm_v1 as _write_body
-    return _write_body(
+    return write_ithm_v1(
         V_body_export, T_v_body, T_uv_body, bin_p,
         fps=float(clip.fps),
         texture_path=tex_resolved,

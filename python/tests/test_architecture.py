@@ -13,11 +13,8 @@ MAX_NEW_FILE_LINES = 800
 # Explicitní allowlist existujících větších souborů (nesmí dál růst nad aktuální strop).
 MONOLITH_LINE_ALLOWLIST: dict[str, int] = {
     "sdk/fit/spacetime.py": 1311,
-    "sdk/nn/refine.py": 1253,
-    "sdk/runtime/preview.py": 1179,
-    "sdk/head_bridge/spline_stitch.py": 1044,
-    "sdk/fit/texture/body_bake.py": 932,
-    "sdk/head_bridge/graft.py": 915,
+    "sdk/runtime/preview.py": 1167,
+    "sdk/fit/texture/body_bake.py": 905,
 }
 
 
@@ -61,6 +58,8 @@ def test_no_backward_layer_imports() -> None:
             PKG_ROOT / "sdk" / "core",
             (
                 "avatar_one.sdk.body",
+                "avatar_one.sdk.head",
+                "avatar_one.sdk.perception",
                 "avatar_one.sdk.physics",
                 "avatar_one.sdk.fit",
                 "avatar_one.sdk.nn",
@@ -72,6 +71,33 @@ def test_no_backward_layer_imports() -> None:
         ),
         (
             PKG_ROOT / "sdk" / "body",
+            (
+                "avatar_one.sdk.head",
+                "avatar_one.sdk.perception",
+                "avatar_one.sdk.physics",
+                "avatar_one.sdk.fit",
+                "avatar_one.sdk.nn",
+                "avatar_one.sdk.head_bridge",
+                "avatar_one.sdk.runtime",
+                "avatar_one.sdk.workflow",
+                "avatar_one.web",
+            ),
+        ),
+        (
+            PKG_ROOT / "sdk" / "head",
+            (
+                "avatar_one.sdk.perception",
+                "avatar_one.sdk.physics",
+                "avatar_one.sdk.fit",
+                "avatar_one.sdk.nn",
+                "avatar_one.sdk.head_bridge",
+                "avatar_one.sdk.runtime",
+                "avatar_one.sdk.workflow",
+                "avatar_one.web",
+            ),
+        ),
+        (
+            PKG_ROOT / "sdk" / "perception",
             (
                 "avatar_one.sdk.physics",
                 "avatar_one.sdk.fit",
@@ -107,14 +133,30 @@ def test_no_backward_layer_imports() -> None:
             PKG_ROOT / "sdk" / "fit",
             (
                 "avatar_one.sdk.nn",
+                "avatar_one.sdk.head_bridge",
                 "avatar_one.sdk.runtime",
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",
             ),
         ),
         (
+            PKG_ROOT / "sdk" / "fit" / "head",
+            (
+                "avatar_one.sdk.fit.texture",
+            ),
+        ),
+        (
+            PKG_ROOT / "sdk" / "fit" / "texture",
+            (
+                "avatar_one.sdk.fit.head",
+                "avatar_one.sdk.head_bridge",
+            ),
+        ),
+        (
             PKG_ROOT / "sdk" / "head_bridge",
             (
+                "avatar_one.sdk.fit",
+                "avatar_one.sdk.nn",
                 "avatar_one.sdk.runtime",
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",

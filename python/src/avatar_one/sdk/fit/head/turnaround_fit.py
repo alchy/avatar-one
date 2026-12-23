@@ -15,8 +15,6 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from avatar_one.sdk.core.head_bank import HeadPoseTrack
-from avatar_one.sdk.fit.head.basis import AnchorSpec, HeadDeformBasis
 from avatar_one.sdk.fit.head.face_landmarks import (
     detect_face_landmarks_68,
     map_face68_to_template_vertices,
@@ -28,11 +26,14 @@ from avatar_one.sdk.fit.head.multiview_lm import (
     _project_head_points,
     fit_head_multiview,
 )
-from avatar_one.sdk.fit.texture.direct_bake import (
+from avatar_one.sdk.head.bank import HeadPoseTrack
+from avatar_one.sdk.head.basis import AnchorSpec, HeadDeformBasis
+from avatar_one.sdk.head.direct_bake import (
     DirectBakeResult,
     TextureViewFrame,
     bake_head_texture_direct,
 )
+from avatar_one.sdk.head.expression import estimate_eye_centers as _estimate_eye_centers
 
 # Canonical keypoint indices in human-rig.json / human-ragdoll.json (25 keypoints)
 RAGDOLL_HEAD_KP_INDICES: dict[str, int] = {
@@ -294,8 +295,6 @@ def run_turnaround_head_fit_and_bake(
     sel_indices = select_multiview_indices(clip, max_views=max_views)
 
     # Map ragdoll 2D head keypoints to canonical 3D points on template head mesh
-    from avatar_one.sdk.fit.head.head_render import _estimate_eye_centers
-
     pos = np.asarray(template_positions, dtype=np.float64)
     eye_l_3d, eye_r_3d, _ = _estimate_eye_centers(pos)
     v_nose = int(template_landmarks.get("pronasale", int(np.argmax(pos[:, 2] - 1.2 * np.abs(pos[:, 0])))))
