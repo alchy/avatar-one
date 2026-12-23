@@ -35,6 +35,7 @@ from avatar_one.sdk.nn.anchor_propagate import (
 from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
 from avatar_one.sdk.nn.masks import complete_mask_missing_limbs
 from avatar_one.sdk.nn import model as FN
+from avatar_one.sdk.nn.yaw_explore import YawExploreConfig, YawSplit, hpx_from_obs, segment_stats, twist_settings, yaw_sweep_apply
 
 
 def clean_detections(
@@ -548,6 +549,11 @@ def _torso_twist_loss(
     return ex.pow(2).mean()
 
 
+def _clamp_dpel(d: torch.Tensor) -> torch.Tensor:
+    """Clamp dpel XZ ±3 cm, Y ±6 cm (d0bc98c: brání horizontálnímu ujíždění pánve při boční chůzi!)."""
+    return torch.stack([d[:, 0].clamp(-0.03, 0.03), d[:, 1].clamp(-0.06, 0.06), d[:, 2].clamp(-0.03, 0.03)], dim=-1)
+
+
 def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone: np.ndarray,
                    uv_obs: np.ndarray, w_obs: np.ndarray,
                    f_t: np.ndarray, cx_t: np.ndarray, cy_t: np.ndarray,
@@ -560,8 +566,10 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                    img_h: float | None = None,
                    on_progress=None,
                    progress_every: int = 10,
-                   anchor_init_fn=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Dvoufázové IK doladění výstupu fit-net nad segmentem → `(q_ref, R_ref, pel_ref)` v OpenCV kameře."""
+                   anchor_init_fn=None, stats: dict | None = None,
+                   yaw_cfg: YawExploreConfig | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Dvoufázové IK doladění výstupu fit-net nad segmentem → `(q_ref, R_ref, pel_ref)` v OpenCV kameře.
+    `yaw_cfg` (výchozí z env `AVATAR_YAW_*`) řídí průzkum yaw kolem páteře; `stats` (out) dostane 2D chyby a yaw metriky."""
     T = len(q_nn)
     if T < 2:
         return np.asarray(q_nn, np.float32), np.asarray(R_nn, np.float32), np.asarray(pel_nn, np.float32)
@@ -571,6 +579,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
     dev = kin.offset.device
     fn_np = _normalize_floor_n(floor_n)
     fn_t = torch.as_tensor(fn_np, dtype=torch.float32, device=dev)
+    ycfg = yaw_cfg if yaw_cfg is not None else YawExploreConfig.from_env()
 
     vis_lower_np = _lower_body_visibility(w_obs, ix, uv_obs=uv_obs, img_w=img_w, img_h=img_h)
     cropped_np = vis_lower_np < 0.5
@@ -614,6 +623,9 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
             with torch.no_grad():
                 Rw0, Pw0, sf0 = kin.fk(Rt0, torch.zeros(T, 3, device=dev), qt0, Hh, bt)
                 kp_loc0 = (kin.keypoints(Rw0, Pw0, sf0, Hh) - Pw0[:, :1]).cpu().numpy()
+    if steps > 0 and ycfg.sweep:  # A) yaw sweep kolem osy páteře (fn) před Fází 1
+        Rt0, kp_loc0, pel_ls = yaw_sweep_apply(Rt0, kp_loc0, pel_ls, uv_obs, w_obs, f_t, cx_t, cy_t, hpx_est_np, fn_np, fps, ycfg,
+                                               solve_root_ls, pel_nn, stats, kin=kin, qt0=qt0, bt=bt, Hh=Hh)
     X0 = kp_loc0 + pel_ls[:, None, :]
     floor_w, floor_w_t_np = standing_floor_weights(X0, q_init_np, ix, dof_ix, fn_np, kind=kind, fps=fps)
     if any_cropped:
@@ -638,6 +650,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
     q_up_ctrl = _fit_ctrl(B_lo, qt0[:, up_idx]).detach().requires_grad_(True)
     q_leg_ctrl = _fit_ctrl(B_hi, qt0[:, leg_idx]).detach().requires_grad_(True)
     drot_ctrl = torch.zeros((B_lo.shape[1], 3), dtype=torch.float32, device=dev, requires_grad=True)
+    ysp = YawSplit(Rt0, fn_t, B_lo.shape[1], ycfg, 0.025)  # B) yaw/tilt rozklad kotvy rotace
     z_med = float(np.median(pel_ls[:, 2])) if len(pel_ls) > 0 else 3.0
     pel_sc = torch.tensor([1.0, 1.0, max(1.0, min(10.0, z_med / 3.0))], dtype=torch.float32, device=dev)
     pel_ls_t = torch.as_tensor(pel_ls, dtype=torch.float32, device=dev)
@@ -649,16 +662,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
     ca = torch.as_tensor(cx_t, dtype=torch.float32, device=dev)[:, None]
     da = torch.as_tensor(cy_t, dtype=torch.float32, device=dev)[:, None]
 
-    if hpx_est_np is not None:
-        hpx_arr = hpx_est_np.astype(np.float64)
-    else:
-        ys = np.where(w_obs > 0, uv_obs[..., 1], np.nan)
-        has_y = np.isfinite(ys).any(axis=1)
-        hpx_arr = np.full(T, np.nan, dtype=np.float64)
-        if has_y.any():
-            hpx_arr[has_y] = np.nanmax(ys[has_y], axis=1) - np.nanmin(ys[has_y], axis=1)
-        hpx_med = float(np.nanmedian(hpx_arr)) if np.isfinite(hpx_arr).any() else 200.0
-        hpx_arr = np.where(np.isfinite(hpx_arr) & (hpx_arr > 20.0), hpx_arr, max(hpx_med, 50.0))
+    hpx_arr = hpx_from_obs(uv_obs, w_obs, hpx_est_np)
     hpx_t = torch.as_tensor(hpx_arr, dtype=torch.float32, device=dev)[:, None]
     z0_c = np.maximum(X0[..., 2], 0.1)
     uv0 = np.stack([f_t[:, None] * X0[..., 0] / z0_c + cx_t[:, None], f_t[:, None] * X0[..., 1] / z0_c + cy_t[:, None]], axis=-1)
@@ -729,17 +733,18 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         {"params": [q_up_ctrl, q_leg_ctrl], "lr": 0.045},
         {"params": [drot_ctrl], "lr": 0.025},
         {"params": [pel_ctrl], "lr": 0.025},
-    ])
+    ] + ysp.param_groups())
+    tw_dz, tw_qw = twist_settings(ycfg, kind, q_init_np, dof_ix, stats)  # C) volnější torze trupu při chůzi
 
     for st in range(steps):
         scale = 0.03 + 0.97 * 0.5 * (1.0 + math.cos(math.pi * st / max(1, steps - 1)))
-        for pg, base_lr in zip(opt.param_groups, (0.045, 0.025, 0.025)):
+        for pg, base_lr in zip(opt.param_groups, (0.045, 0.025, 0.025, 0.025 * ycfg.yaw_lr_mult)):
             pg["lr"] = base_lr * scale
 
         q = torch.empty((T, qt0.shape[1]), dtype=torch.float32, device=dev)
         q[:, up_idx] = B_lo @ q_up_ctrl
         q[:, leg_idx] = B_hi @ q_leg_ctrl
-        d_rot = B_lo @ drot_ctrl
+        d_rot = ysp.d_rot(B_lo, drot_ctrl)
         pel = (B_lo @ pel_ctrl) * pel_sc
 
         R = Rt0 @ rotvec_to_R(d_rot)
@@ -752,7 +757,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         h2 = torch.where(d2 < 0.015, 0.5 * d2 * d2 / 0.015, d2 - 0.0075)
         L_2d_frame = (w_t_eff * h2).sum(dim=-1) / w_t_eff.sum(dim=-1).clamp(min=1.0)
         L_2d = exp_frame_aggregate(L_2d_frame)
-        L_anc = 0.05 * (q - qt0).pow(2).mean() + (0.35 * anc_s) * d_rot.pow(2).mean() + (0.60 * anc_s) * (pel - pel_ls_t).pow(2).mean()
+        L_anc = 0.05 * (q - qt0).pow(2).mean() + (0.35 * anc_s) * ysp.anchor(d_rot) + (0.60 * anc_s) * (pel - pel_ls_t).pow(2).mean()
 
         F_cur = kp3[:, f_idx]
         ehoriz, eup = _foot_err_decomp(F_cur - f_tgt)
@@ -791,7 +796,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
 
         L_bal = _vertical_balance_loss(kp3, ix, fn_t, w_bal=w_bal, deadzone_m=0.04)
         L_hip_hyp, L_arm, L_twist_q = _posture_prior_losses(q, kin, standing_t=standing_t, kp3=kp3, ix=ix, fn_t=fn_t)
-        L_twist_plan = _torso_twist_loss(kp3, ix, fn_t, deadzone_deg=10.0)
+        L_twist_plan = _torso_twist_loss(kp3, ix, fn_t, deadzone_deg=tw_dz)
         L_instab = weighted_wrist_instability_loss_torch(kp3, kin.kp_names, floor_n=fn_t, height=float(H), fps=fps, obs_w=w_t)
         # Omezovač rychlosti náklonu trupu (<= max_tilt_rate_deg_s °/s) — na 3D ose trupu i přímo na páteři
         L_tilt_rate = torch.tensor(0.0, device=dev)
@@ -807,7 +812,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                 sp_rate = (q[1:, spine_idx] - q[:-1, spine_idx]).abs() * float(fps)
                 L_tilt_rate = L_tilt_rate + 35.0 * torch.relu(sp_rate - lim_rad_s).pow(2).mean()
         w_inst = float(w_bal.mean().item())
-        L_posture = floor_w * (8.0 * L_bal + 6.0 * L_hip_hyp + 0.35 * L_arm + 4.5 * w_inst * L_instab + 3.0 * L_twist_q + 2.5 * L_twist_plan + L_tilt_rate)
+        L_posture = floor_w * (8.0 * L_bal + 6.0 * L_hip_hyp + 0.35 * L_arm + 4.5 * w_inst * L_instab + 3.0 * tw_qw * L_twist_q + 2.5 * L_twist_plan + L_tilt_rate)
 
         L_coll = capsule_self_collision_torch(kp3, kin.kp_names, height=float(H))
         L_rom = (torch.relu(kin.rom_lo - q) + torch.relu(q - kin.rom_hi)).pow(2).mean()
@@ -823,14 +828,14 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         opt.zero_grad()
         loss.backward()
         torch.nn.utils.clip_grad_norm_([q_leg_ctrl], 1.0)
-        torch.nn.utils.clip_grad_norm_([q_up_ctrl, drot_ctrl, pel_ctrl], 1.0)
+        torch.nn.utils.clip_grad_norm_([q_up_ctrl, drot_ctrl, pel_ctrl] + ysp.params(), 1.0)
         opt.step()
         if on_progress is not None and (st == 0 or (st + 1) % max(1, int(progress_every)) == 0 or st == steps - 1):
             with torch.no_grad():
                 q_snap = torch.empty((T, qt0.shape[1]), dtype=torch.float32, device=dev)
                 q_snap[:, up_idx] = B_lo @ q_up_ctrl
                 q_snap[:, leg_idx] = B_hi @ q_leg_ctrl
-                R_snap = Rt0 @ rotvec_to_R(B_lo @ drot_ctrl)
+                R_snap = Rt0 @ rotvec_to_R(ysp.d_rot(B_lo, drot_ctrl))
                 pel_snap = (B_lo @ pel_ctrl) * pel_sc
                 on_progress({
                     "phase": "Refine Phase 1",
@@ -848,8 +853,12 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         q = torch.empty((T, qt0.shape[1]), dtype=torch.float32, device=dev)
         q[:, up_idx] = B_lo @ q_up_ctrl
         q[:, leg_idx] = B_hi @ q_leg_ctrl
-        d_rot = B_lo @ drot_ctrl
+        d_rot = ysp.d_rot(B_lo, drot_ctrl)
         pel = (B_lo @ pel_ctrl) * pel_sc
+    _sargs = (uv_obs, w_obs, f_t, cx_t, cy_t, hpx_arr, fn_np, fps)
+    if stats is not None:
+        stats.update(init_err_2d=stats.get("sweep_err0", init_err_2d), init_err_2d_used=init_err_2d, **segment_stats(kin, q, Rt0 @ rotvec_to_R(d_rot), pel, bt, Hh, *_sargs, "p1_"))
+        stats.update({k.replace("p1_", "final_"): v for k, v in list(stats.items()) if k.startswith("p1_")})
 
     # Fáze 2: foot-lock polish jen na dolních končetinách (only_leg_idx: hip/knee/ankle) + omezený B-spline posun pánve (d0bc98c)
     if only_leg_idx and steps >= 20 and (not any_cropped or float(vis_lower_np.mean()) >= 0.25):
@@ -889,13 +898,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                 opt2.param_groups[0]["lr"] = 0.01 * sc_
                 opt2.param_groups[1]["lr"] = 0.005 * sc_
                 q_leg = B_hi @ q_leg_ctrl2
-                dpel_raw = B_lo @ dpel_ctrl2
-                # Clamp dpel XZ ±3 cm, Y ±6 cm (d0bc98c: brání horizontálnímu ujíždění pánve při boční chůzi!)
-                dpel = torch.stack([
-                    dpel_raw[:, 0].clamp(-0.03, 0.03),
-                    dpel_raw[:, 1].clamp(-0.06, 0.06),
-                    dpel_raw[:, 2].clamp(-0.03, 0.03),
-                ], dim=-1)
+                dpel = _clamp_dpel(B_lo @ dpel_ctrl2)
                 q_cur = q_fix.clone()
                 q_cur[:, only_leg_idx] = q_leg
                 pel_cur = pel_fix + dpel
@@ -938,12 +941,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                 if on_progress is not None and (sp_ == 0 or (sp_ + 1) % max(1, int(progress_every)) == 0 or sp_ == n_pol - 1):
                     with torch.no_grad():
                         q_leg_s = (B_hi @ q_leg_ctrl2).clamp(kin.rom_lo[only_leg_idx], kin.rom_hi[only_leg_idx])
-                        dpel_s = B_lo @ dpel_ctrl2
-                        dpel_s = torch.stack([
-                            dpel_s[:, 0].clamp(-0.03, 0.03),
-                            dpel_s[:, 1].clamp(-0.06, 0.06),
-                            dpel_s[:, 2].clamp(-0.03, 0.03),
-                        ], dim=-1)
+                        dpel_s = _clamp_dpel(B_lo @ dpel_ctrl2)
                         q_snap2 = q_fix.clone()
                         q_snap2[:, only_leg_idx] = q_leg_s
                         on_progress({
@@ -959,14 +957,11 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                         })
             with torch.no_grad():
                 q_leg_f = B_hi @ q_leg_ctrl2
-                dpel_f = B_lo @ dpel_ctrl2
-                dpel_f = torch.stack([
-                    dpel_f[:, 0].clamp(-0.03, 0.03),
-                    dpel_f[:, 1].clamp(-0.06, 0.06),
-                    dpel_f[:, 2].clamp(-0.03, 0.03),
-                ], dim=-1)
+                dpel_f = _clamp_dpel(B_lo @ dpel_ctrl2)
                 q_out = q_fix.clone()
                 q_out[:, only_leg_idx] = q_leg_f.clamp(kin.rom_lo[only_leg_idx], kin.rom_hi[only_leg_idx])
+                if stats is not None:
+                    stats.update(segment_stats(kin, q_out, R_fix, pel_fix + dpel_f, bt, Hh, *_sargs, "final_"))
                 return q_out.cpu().numpy().astype(np.float32), R_fix.cpu().numpy().astype(np.float32), (pel_fix + dpel_f).cpu().numpy().astype(np.float32)
 
     with torch.no_grad():
