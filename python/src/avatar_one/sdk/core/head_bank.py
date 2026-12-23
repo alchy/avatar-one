@@ -1,6 +1,6 @@
 """Kanonický kontrakt hlavy (`HeadBank/1`, sladěno s `avatar-head` v `/state/sdk_head_v1`).
 
-Lokální souřadný rám hlavy je 1:1 shodný s `human-ragdoll.json`:
+Lokální souřadný rám hlavy je 1:1 shodný s `human-rig.json` (`human-ragdoll.json`):
   +X anatomicky vlevo, +Y nahoru, +Z dopředu, jednotky m/rad/s.
 Počátek (0, 0, 0): střed lebky zhruba v ose uší / úrovni špičky nosu.
 """

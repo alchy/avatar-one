@@ -212,27 +212,39 @@ def weighted_wrist_instability_loss_torch(
             com_den += float(w)
     com_body = com_num / max(com_den, 1e-6)
 
-    # Oporná základna chodidel
-    foot_keys = [kix[n] for n in ("heel_l", "heel_r", "toe_l", "toe_r") if n in kix]
-    if not foot_keys:
-        foot_keys = [kix[n] for n in ("ankle_l", "ankle_r") if n in kix]
-    if foot_keys:
-        p_sup = kp3d[..., foot_keys, :].mean(dim=-2)
+    # Oporná základna chodidel (anatomické těžiště opory 70 % paty / 30 % špičky, ~1 cm před kotníkem)
+    if all(n in kix for n in ("heel_l", "heel_r", "toe_l", "toe_r")):
+        p_sup = 0.35 * (kp3d[..., kix["heel_l"], :] + kp3d[..., kix["heel_r"], :]) + 0.15 * (
+            kp3d[..., kix["toe_l"], :] + kp3d[..., kix["toe_r"], :]
+        )
     else:
-        p_sup = 0.5 * (kp3d[..., kix["hip_l"], :] + kp3d[..., kix["hip_r"], :])
+        foot_keys = [kix[n] for n in ("ankle_l", "ankle_r") if n in kix]
+        if foot_keys:
+            p_sup = kp3d[..., foot_keys, :].mean(dim=-2)
+        else:
+            p_sup = 0.5 * (kp3d[..., kix["hip_l"], :] + kp3d[..., kix["hip_r"], :])
 
     scale_h = max(float(height) / 1.70, 0.5)
-    dz = 0.045 * scale_h
+    dz = 0.050 * scale_h
     ref_len = 0.08 * scale_h
 
     # Dynamické zesilování váhy závaží na zápěstích při každém vychýlení z rovnováhy (kladná zpětná vazba)
     sh_l = kp3d[..., kix["shoulder_l"], :]
     sh_r = kp3d[..., kix["shoulder_r"], :]
     sh_mid = 0.5 * (sh_l + sh_r)
-    hip_mid = 0.5 * (kp3d[..., kix["hip_l"], :] + kp3d[..., kix["hip_r"], :])
+    hip_l_p = kp3d[..., kix["hip_l"], :]
+    hip_r_p = kp3d[..., kix["hip_r"], :]
+    hip_mid = 0.5 * (hip_l_p + hip_r_p)
     base_dev = _horiz(com_body - p_sup).norm(dim=-1)
-    spine_h = _horiz(sh_mid - hip_mid).norm(dim=-1)
-    lean_sig = torch.relu(base_dev - dz) + torch.relu(spine_h - 0.035 * scale_h)
+    spine_vec_h = _horiz(sh_mid - hip_mid)
+    lat_axis = _horiz(hip_l_p - hip_r_p)
+    lat_axis = lat_axis / lat_axis.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+    fwd_axis = torch.cross(lat_axis, up.expand_as(lat_axis), dim=-1)
+    spine_lat = (spine_vec_h * lat_axis).sum(dim=-1).abs()
+    spine_sag = (spine_vec_h * fwd_axis).sum(dim=-1).abs()
+    spine_h = spine_vec_h.norm(dim=-1)
+    sp_ex = torch.relu(spine_lat - 0.025 * scale_h) + torch.relu(spine_sag - 0.085 * scale_h)
+    lean_sig = torch.relu(base_dev - dz) + sp_ex
     # Čím víc se avatar naklání, tím těžší jsou závaží na zápěstích (až 8× základní hmotnost; IRLS detach pro stabilní gradient)
     weight_amp = (1.0 + float(lateral_accel_gain) * (lean_sig.detach() / ref_len).pow(2)).clamp(1.0, 8.0)
 
@@ -276,8 +288,7 @@ def weighted_wrist_instability_loss_torch(
         + (unobs_r * weight_amp * ex_wr * ex_wr * (1.0 + 2.0 * (ex_wr / w_ref).pow(2))).mean()
     )
 
-    # 4) Vzpřímená osa trupu (shoulder_mid nad hip_mid podél gravitace)
-    sp_ex = torch.relu(spine_h - 0.035 * scale_h)
+    # 4) Vzpřímená osa trupu (boční náklon > 3.5 cm nebo předozadní vyklonění mimo přirozenou S-křivku > 8.5 cm)
     l_spine = (sp_ex * sp_ex * (1.0 + float(lateral_accel_gain) * (sp_ex / ref_len).pow(2))).mean()
 
     return l_pendulum + l_collapse + 0.35 * l_sway_acc + (0.65 * (mw0 / 0.12)) * l_wrist + 0.90 * l_spine

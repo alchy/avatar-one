@@ -34,7 +34,7 @@ from avatar_one.sdk.fit.texture.direct_bake import (
     bake_head_texture_direct,
 )
 
-# Canonical keypoint indices in human-ragdoll.json (25 keypoints)
+# Canonical keypoint indices in human-rig.json / human-ragdoll.json (25 keypoints)
 RAGDOLL_HEAD_KP_INDICES: dict[str, int] = {
     "nose": 0,
     "eye_l": 1,

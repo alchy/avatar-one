@@ -5,7 +5,7 @@ Navrženo společně s `avatar-head` (`/state/sdk_head_helper_v1`):
     ze `spacetime/1` a intrinsika `(B, N, 4)` `[fx, fy, cx, cy]`.
   - Výstup: `theta (B, P)` + `log_sigma (B, P)` v kanonickém pořadí `basis.param_names` (v metrech /
     relativní škále) a per-view jemná oprava pózy `delta_pose (B, N, 6)` pro 4K pečení textury.
-  - Empirická vazba `head` segment (`human-ragdoll.json`, H=1,70 m) → počátek lebky `avatar-head`:
+  - Empirická vazba `head` segment (`human-rig.json` / `human-ragdoll.json`, H=1,70 m) → počátek lebky `avatar-head`:
     `HEAD_TO_NECK_OFFSET_M = (0.0, 0.0772, -0.0047)` (ověřeno na 525 čelních snímcích 100/101/102/011).
 """
 

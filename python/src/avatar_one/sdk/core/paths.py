@@ -1,7 +1,7 @@
 """Jednotný zdroj pravdy pro cesty repozitáře, lokálních dat a čtecích fallbacků (`avatar_one.sdk.core.paths`).
 
 Kanonické konstanty: `REPO_ROOT`, `DATA_DIR`, `DERIVED_DIR`, `MODELS_DIR`, `TEMPLATES_DIR`, `ASSETS_DIR`, `BASE_DIR`.
-Proměnné prostředí: `AVATAR_ONE_DATA_DIR`, `AVATAR_ONE_FITNET_CKPT`, `AVATAR_ONE_MOTION_GEN_CKPT`,
+Proměnné prostředí: `AVATAR_ONE_SKELETON`, `AVATAR_ONE_DATA_DIR`, `AVATAR_ONE_FITNET_CKPT`, `AVATAR_ONE_MOTION_GEN_CKPT`,
 `AVATAR_ONE_U2NET_ONNX`, `AVATAR_ONE_HEAD_TEMPLATE`, `AVATAR_ONE_HEAD_BANKS_DIR` / `AVATAR_BANKS_DIR`,
 `AVATAR_ONE_EXTERNAL_META_DIRS`, `AVATAR_ONE_EXTERNAL_MASK_DIRS`, `AVATAR_ONE_EXTERNAL_VIDEO_DIRS`,
 `AVATAR_ONE_WARM_START_DIRS`, `AVATAR_ONE_DISABLE_SIBLING_FALLBACK=1`.
@@ -19,7 +19,28 @@ MODELS_DIR: pathlib.Path = DATA_DIR / "models"
 TEMPLATES_DIR: pathlib.Path = REPO_ROOT / "templates"
 ASSETS_DIR: pathlib.Path = REPO_ROOT / "assets"
 BASE_DIR: pathlib.Path = DERIVED_DIR / "avatar" / "_base"
-DEFAULT_SPECIES_TEMPLATE: pathlib.Path = TEMPLATES_DIR / "species" / "human-ragdoll.json"
+RIG_SPECIES_TEMPLATE: pathlib.Path = TEMPLATES_DIR / "species" / "human-rig.json"
+RAGDOLL_SPECIES_TEMPLATE: pathlib.Path = TEMPLATES_DIR / "species" / "human-ragdoll.json"
+DEFAULT_SPECIES_TEMPLATE: pathlib.Path = RIG_SPECIES_TEMPLATE
+
+
+def default_species_template(repo_root: str | os.PathLike | None = None) -> pathlib.Path:
+    """Vrátí aktivní výchozí šablonu kostry (`AVATAR_ONE_SKELETON=rig|ragdoll`, výchozí `rig` -> `human-rig.json`)."""
+    base = (
+        (pathlib.Path(repo_root) / "templates" / "species")
+        if (repo_root is not None and pathlib.Path(repo_root) != REPO_ROOT)
+        else (TEMPLATES_DIR / "species")
+    )
+    raw = os.environ.get("AVATAR_ONE_SKELETON", "").strip()
+    mode = raw.lower()
+    if mode in ("", "rig", "human-rig", "human-ragdoll-avatar"):
+        return base / "human-rig.json"
+    if mode in ("ragdoll", "human-ragdoll"):
+        return base / "human-ragdoll.json"
+    cand = pathlib.Path(raw).expanduser()
+    if cand.is_file():
+        return cand
+    raise ValueError(f"Neznámá hodnota AVATAR_ONE_SKELETON={raw!r}; očekáváno 'rig' nebo 'ragdoll'.")
 
 _VIDEO_EXTENSIONS: tuple[str, ...] = (".mp4", ".mov", ".MP4", ".MOV", ".mkv")
 _PREFERRED_HEAD_BANKS: tuple[str, ...] = ("011-model-intro_hlava", "112-video-test_hlava", "199-china")

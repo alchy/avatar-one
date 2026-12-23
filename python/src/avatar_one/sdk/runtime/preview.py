@@ -212,38 +212,37 @@ _PIPELINE_HASH_FILES: tuple[str, ...] = (
 
 
 def compute_pipeline_fingerprint(repo_root: str | os.PathLike | None = None) -> str:
-    """Deterministický 64bit FNV-1a otisk klíčových souborů fit/preview pipeline (shodný s C++ editorem)."""
+    """Deterministický 64bit FNV-1a otisk klíčových souborů, kostry a rigu (shodný s C++ editorem)."""
+    from avatar_one.sdk.core.body_assets import resolve_pipeline_skeleton_and_rig
+
     root = pathlib.Path(repo_root) if repo_root else REPO_ROOT
-    h = 14695981039346656037
-    prime = 1099511628211
-    mask64 = (1 << 64) - 1
-    for rel in _PIPELINE_HASH_FILES:
-        fp = root / rel
-        if fp.is_file():
-            data = fp.read_bytes()
-            for b in data:
-                h ^= b
-                h = (h * prime) & mask64
-        h ^= 0xFF
-        h = (h * prime) & mask64
-    ckpt = root / "data/derived/editor/fitnet_teacher.pt"
-    if ckpt.is_file():
-        st_size = ckpt.stat().st_size
-        for b in str(st_size).encode("ascii"):
-            h ^= b
-            h = (h * prime) & mask64
-        chunk_sz = 65536
-        with ckpt.open("rb") as f:
-            head = f.read(chunk_sz)
-            for b in head:
-                h ^= b
-                h = (h * prime) & mask64
+    h, prime, mask64, chunk_sz = 14695981039346656037, 1099511628211, (1 << 64) - 1, 65536
+
+    def _feed(data: bytes) -> None:
+        nonlocal h
+        for b in data:
+            h = ((h ^ b) * prime) & mask64
+
+    def _feed_chunked(fp: pathlib.Path, prefix: str = "") -> None:
+        st_size = fp.stat().st_size
+        _feed(f"{prefix}{st_size}".encode("utf-8"))
+        with fp.open("rb") as f:
+            _feed(f.read(chunk_sz))
             if st_size > chunk_sz:
                 f.seek(st_size - chunk_sz)
-                tail = f.read(chunk_sz)
-                for b in tail:
-                    h ^= b
-                    h = (h * prime) & mask64
+                _feed(f.read(chunk_sz))
+
+    skel_fp, rig_fp = resolve_pipeline_skeleton_and_rig(root)
+    for fp in [*(root / rel for rel in _PIPELINE_HASH_FILES), skel_fp]:
+        if fp.is_file():
+            _feed(fp.read_bytes())
+        _feed(b"\xff")
+    if rig_fp is not None and rig_fp.is_file():
+        _feed_chunked(rig_fp, prefix=f"{rig_fp.name}:")
+    _feed(b"\xff")
+    ckpt = root / "data/derived/editor/fitnet_teacher.pt"
+    if ckpt.is_file():
+        _feed_chunked(ckpt)
     return f"{h:016x}"
 
 

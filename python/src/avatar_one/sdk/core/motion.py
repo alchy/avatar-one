@@ -2,7 +2,7 @@
 
 Jednotky: m, rad, s.
 Souřadný rámec: rám podlahy (y nahoru, x vlevo, z dopředu při pohledu kamery, podlaha y = 0),
-rotace jako rotační vektor (rad), 40 DOF v pořadí šablony `human-ragdoll.json`.
+rotace jako rotační vektor (rad), 40 DOF v pořadí kanonické šablony `human-rig.json` (1:1 s `human-ragdoll.json`).
 Pořadí 4 kontaktních bodů chodidel (`contact_pts`): [heel_l, toe_l, heel_r, toe_r].
 Pořadí 2 chodidel (`contact_feet`): [L, R] (0/1).
 """

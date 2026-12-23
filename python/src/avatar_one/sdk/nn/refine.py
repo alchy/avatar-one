@@ -235,9 +235,8 @@ def _vertical_balance_loss(
     if any(k not in ix for k in req_com):
         return kp3.new_zeros(())
     if all(k in ix for k in ("heel_l", "heel_r", "toe_l", "toe_r")):
-        foot_mid = 0.25 * (
-            kp3[:, ix["heel_l"]] + kp3[:, ix["heel_r"]]
-            + kp3[:, ix["toe_l"]] + kp3[:, ix["toe_r"]]
+        foot_mid = 0.35 * (kp3[:, ix["heel_l"]] + kp3[:, ix["heel_r"]]) + 0.15 * (
+            kp3[:, ix["toe_l"]] + kp3[:, ix["toe_r"]]
         )
     elif "ankle_l" in ix and "ankle_r" in ix:
         foot_mid = 0.5 * (kp3[:, ix["ankle_l"]] + kp3[:, ix["ankle_r"]])
@@ -416,7 +415,6 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
     Rt0 = torch.as_tensor(R_sm_np, dtype=torch.float32, device=dev)
     bt = torch.as_tensor(bone, dtype=torch.float32, device=dev)[None].expand(T, -1)
     Hh = torch.full((T,), H, dtype=torch.float32, device=dev)
-    off0 = kin.offset[0] * H
 
     with torch.no_grad():
         Rw0, Pw0, sf0 = kin.fk(Rt0, torch.zeros(T, 3, device=dev), qt0, Hh, bt)
@@ -578,7 +576,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         pel = (B_lo @ pel_ctrl) * pel_sc
 
         R = Rt0 @ rotvec_to_R(d_rot)
-        Rw, Pw, sf = kin.fk(R, pel - (R @ off0), q, Hh, bt)
+        Rw, Pw, sf = kin.fk(R, kin.pelvis_to_root(R, pel, Hh), q, Hh, bt)
         kp3 = kin.keypoints(Rw, Pw, sf, Hh)
 
         z_c = kp3[..., 2].clamp(min=0.1)
@@ -695,7 +693,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
             R_fix = (Rt0 @ rotvec_to_R(d_rot)).detach()
             q_fix = q.clamp(kin.rom_lo, kin.rom_hi).detach()
             pel_fix = pel.detach()
-            Rw1, Pw1, sf1 = kin.fk(R_fix, pel_fix - (R_fix @ off0), q_fix, Hh, bt)
+            Rw1, Pw1, sf1 = kin.fk(R_fix, kin.pelvis_to_root(R_fix, pel_fix, Hh), q_fix, Hh, bt)
             X1 = kin.keypoints(Rw1, Pw1, sf1, Hh).cpu().numpy()
         f_tgt2_np, w_xz2_np, w_y2_np, w_vel2_np, stand2_np = _detect_foot_anchors(
             X1, ix, fps, contact_prob=contact_prob, floor_n=fn_np, lock_standing_horiz=True,
@@ -733,7 +731,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                 q_cur = q_fix.clone()
                 q_cur[:, only_leg_idx] = q_leg
                 pel_cur = pel_fix + dpel
-                Rw2, Pw2, sf2 = kin.fk(R_fix, pel_cur - (R_fix @ off0), q_cur, Hh, bt)
+                Rw2, Pw2, sf2 = kin.fk(R_fix, kin.pelvis_to_root(R_fix, pel_cur, Hh), q_cur, Hh, bt)
                 kp3_2 = kin.keypoints(Rw2, Pw2, sf2, Hh)
                 Fc = kp3_2[:, f_idx]
                 z2 = kp3_2[..., 2].clamp(min=0.1)
@@ -937,7 +935,6 @@ def refine_shape_silhouette(
     Rt = torch.as_tensor(R_out[idx], dtype=torch.float32, device=dev)
     pel_s0 = torch.as_tensor(pel_out[idx], dtype=torch.float32, device=dev)
     Hh = torch.full((n,), float(H), dtype=torch.float32, device=dev)
-    off0 = torch.tensor([0.0, float(mesh.k.offset[0, 1].item()), 0.0], dtype=torch.float32, device=dev) * float(H)
 
     fa = torch.as_tensor(f_t[idx] * sc_m, dtype=torch.float32, device=dev)[:, None]
     ca = torch.as_tensor(cx_t[idx] * sc_m, dtype=torch.float32, device=dev)[:, None]
@@ -1029,7 +1026,7 @@ def refine_shape_silhouette(
     log_b = torch.zeros(len(bone_out), dtype=torch.float32, device=dev, requires_grad=not eff_lock_shape)
     bone_base = torch.as_tensor(bone_out, dtype=torch.float32, device=dev)
     with torch.no_grad():
-        kp_in_np = mesh.k.keypoints(*mesh.k.fk(Rt, pel_s0 - (Rt @ off0), qt, Hh, bone_base[None].expand(n, -1)), Hh).cpu().numpy()
+        kp_in_np = mesh.k.keypoints(*mesh.k.fk(Rt, mesh.k.pelvis_to_root(Rt, pel_s0, Hh), qt, Hh, bone_base[None].expand(n, -1)), Hh).cpu().numpy()
 
     uv_sub_a, w_sub_a, hpx_sub_a = None, None, None
     if uv_obs is not None and w_obs is not None:
@@ -1049,7 +1046,7 @@ def refine_shape_silhouette(
             b_cur = (bone_base * torch.exp(log_b.clamp(lo_b, hi_b)))[None].expand(n, -1)
             sz_cur = torch.exp(log_sz.clamp(lo_z, hi_z))
             pel_s = pel_s0 * sz_cur
-            rp_s = pel_s - (Rt @ off0)
+            rp_s = mesh.k.pelvis_to_root(Rt, pel_s, Hh)
             Vt = mesh.vertices(Rt, rp_s, qt, Hh, bone=b_cur, girth=g_cur)
             Nr = mesh.normals(Vt)
             Rw_s, Pw_s, sf_s = mesh.k.fk(Rt, rp_s, qt, Hh, b_cur)
@@ -1115,7 +1112,7 @@ def refine_shape_silhouette(
         pel_sub0 = torch.as_tensor(pel_out[idx], dtype=torch.float32, device=dev)
 
         with torch.no_grad():
-            Rw0, Pw0, sf0 = mesh.k.fk(Rt, pel_sub0 - (Rt @ off0), qt, Hh, b_fix)
+            Rw0, Pw0, sf0 = mesh.k.fk(Rt, mesh.k.pelvis_to_root(Rt, pel_sub0, Hh), qt, Hh, b_fix)
             kp0_np = mesh.k.keypoints(Rw0, Pw0, sf0, Hh).cpu().numpy()
         floor_w_s = _standing_floor_weight(kp0_np, q_out[idx], ix, dof_ix, floor_n=fn_np, kind=kind)
         if any(is_cropped_list):
@@ -1157,7 +1154,7 @@ def refine_shape_silhouette(
             q_cur = (qt + dq_s).clamp(mesh.k.rom_lo, mesh.k.rom_hi)
             R_cur = Rt @ rotvec_to_R(dr_s)
             pel_cur = pel_sub0 + dp_s
-            rp_cur = pel_cur - (R_cur @ off0)
+            rp_cur = mesh.k.pelvis_to_root(R_cur, pel_cur, Hh)
 
             Vt = mesh.vertices(R_cur, rp_cur, q_cur, Hh, bone=b_fix, girth=g_fix)
             Nr = mesh.normals(Vt)

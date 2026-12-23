@@ -64,8 +64,8 @@ _PAIR_TOLERANCE_M: dict[tuple[str, str], float] = {
     ("upper_arm_r", "torso"): 0.035,
     ("forearm_l", "torso"): 0.015,
     ("forearm_r", "torso"): 0.015,
-    ("forearm_l", "thigh_l"): 0.020,
-    ("forearm_r", "thigh_r"): 0.020,
+    ("forearm_l", "thigh_l"): 0.023,
+    ("forearm_r", "thigh_r"): 0.023,
     ("thigh_l", "thigh_r"): 0.018,
 }
 

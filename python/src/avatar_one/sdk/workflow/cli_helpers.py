@@ -12,7 +12,10 @@ REPO = REPO_ROOT
 
 def _default_template():
     from avatar_one.sdk.core import load_template
-    return load_template(REPO / "templates" / "species" / "human-ragdoll.json")
+    from avatar_one.sdk.core.paths import default_species_template
+
+    cand = default_species_template(REPO if REPO != REPO_ROOT else None)
+    return load_template(cand if cand.is_file() else default_species_template())
 
 
 def _make_demo_clip(tpl, n_frames: int = 16, fps: float = 30.0):

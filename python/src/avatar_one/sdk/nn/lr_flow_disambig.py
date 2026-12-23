@@ -1,7 +1,7 @@
 """L/R symetrická disambiguace končetin pomocí Z-bufferovaného 2D toku DQS meshe a video DIS toku.
 
 Řeší záměny levé/pravé nohy a levé/pravé ruky při bočním pohledu a křížení končetin:
-- V `human-ragdoll.json` jsou osy `_l` / `_r` zrcadleny, takže L↔R prohození je čistá permutace DOF.
+- V `human-rig.json` (i `human-ragdoll.json`) jsou osy `_l` / `_r` zrcadleny, takže L↔R prohození je čistá permutace DOF.
 - Vektorizovaný NumPy Z-buffer rasterizuje přesný analytický 2D posun `F_mesh = proj(V_{t+dt}) - proj(V_t)`
   všech předních trojúhelníků (včetně korektní okluze přední končetinou i trupem).
 - Porovnává hypotézy `keep` vs `swap` nezávisle pro nohy a ruce proti video DIS optickému toku
@@ -491,14 +491,13 @@ def disambiguate_lr_by_flow(
 
     dev = kin.offset.device
     ix = {nm: i for i, nm in enumerate(kin.kp_names)}
-    off0 = kin.offset[0] * float(H)
     with torch.no_grad():
         qt = torch.as_tensor(q_cur, dtype=torch.float32, device=dev)
         Rt = torch.as_tensor(R_in, dtype=torch.float32, device=dev)
         pt = torch.as_tensor(pel_in, dtype=torch.float32, device=dev)
         bt = torch.as_tensor(bone, dtype=torch.float32, device=dev)[None].expand(T, -1)
         Hh = torch.full((T,), float(H), dtype=torch.float32, device=dev)
-        Rw, Pw, sf = kin.fk(Rt, pt - (Rt @ off0), qt, Hh, bt)
+        Rw, Pw, sf = kin.fk(Rt, kin.pelvis_to_root(Rt, pt, Hh), qt, Hh, bt)
         kp3d = kin.keypoints(Rw, Pw, sf, Hh).cpu().numpy()
 
     ys = np.where(w_cur > 0.3, uv_cur[..., 1], np.nan)
@@ -569,7 +568,7 @@ def disambiguate_lr_by_flow(
             bv = torch.as_tensor(bone, dtype=torch.float32, device=dev)[None].expand(n_v, -1)
             gv = torch.as_tensor(girth, dtype=torch.float32, device=dev)[None].expand(n_v, -1)
             Hv = torch.full((n_v,), float(H), dtype=torch.float32, device=dev)
-            return mesh.vertices(Rv, pv - (Rv @ off0), qv, Hv, bone=bv, girth=gv).cpu().numpy()
+            return mesh.vertices(Rv, mesh.k.pelvis_to_root(Rv, pv, Hv), qv, Hv, bone=bv, girth=gv).cpu().numpy()
 
     idx_needed = sorted({t for t in sel_t} | {t + dt for t in sel_t})
     idx_pos = {t: i for i, t in enumerate(idx_needed)}
@@ -635,9 +634,9 @@ def disambiguate_lr_by_flow(
             ps_t = torch.as_tensor(pel_in[sel_t], dtype=torch.float32, device=dev)
             bs_t = torch.as_tensor(bone, dtype=torch.float32, device=dev)[None].expand(len(sel_t), -1)
             Hs_t = torch.full((len(sel_t),), float(H), dtype=torch.float32, device=dev)
-            off0_s = kin.offset[0] * float(H)
-            kp3_a = kin.keypoints(*kin.fk(Rs_t, ps_t - (Rs_t @ off0_s), qa_t, Hs_t, bs_t), Hs_t).cpu().numpy()
-            kp3_b = kin.keypoints(*kin.fk(Rs_t, ps_t - (Rs_t @ off0_s), qb_t, Hs_t, bs_t), Hs_t).cpu().numpy()
+            rp_s = kin.pelvis_to_root(Rs_t, ps_t, Hs_t)
+            kp3_a = kin.keypoints(*kin.fk(Rs_t, rp_s, qa_t, Hs_t, bs_t), Hs_t).cpu().numpy()
+            kp3_b = kin.keypoints(*kin.fk(Rs_t, rp_s, qb_t, Hs_t, bs_t), Hs_t).cpu().numpy()
             fs = np.asarray(f_t[sel_t], dtype=np.float64)[:, None]
             cxs = np.asarray(cx_t[sel_t], dtype=np.float64)[:, None]
             cys = np.asarray(cy_t[sel_t], dtype=np.float64)[:, None]

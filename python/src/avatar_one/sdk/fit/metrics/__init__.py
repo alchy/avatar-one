@@ -11,11 +11,12 @@ from typing import Sequence
 
 import numpy as np
 
+from avatar_one.sdk.core.body_assets import find_body_rig
 from avatar_one.sdk.core.camera import Camera
 from avatar_one.sdk.core.kinematics import keypoints_batch
 from avatar_one.sdk.core.motion import MotionClip
-from avatar_one.sdk.core.paths import DEFAULT_SPECIES_TEMPLATE, REPO_ROOT as _REPO_ROOT
-from avatar_one.sdk.core.species import Template, load_template
+from avatar_one.sdk.core.paths import DEFAULT_SPECIES_TEMPLATE, REPO_ROOT as _REPO_ROOT, default_species_template
+from avatar_one.sdk.core.species import Template, load_template, template_sha8
 
 from .motion_quality import (
     KEYS,
@@ -40,7 +41,22 @@ from .silhouette_metrics import (
 
 
 def _default_template() -> Template:
-    return load_template(DEFAULT_SPECIES_TEMPLATE)
+    return load_template(default_species_template())
+
+
+def motion_metrics_provenance(
+    template: Template | None = None,
+    *,
+    body_rig_path: str | pathlib.Path | None = None,
+) -> dict[str, str]:
+    """Vrátí identitu aktivní kostry (`skeleton_id`, `skeleton_sha8`) a rigu těla (`body_rig`)."""
+    tpl = template if template is not None else _default_template()
+    rp = pathlib.Path(body_rig_path) if body_rig_path else find_body_rig()
+    return {
+        "skeleton_id": str(tpl.id),
+        "skeleton_sha8": template_sha8(tpl),
+        "body_rig": rp.name if rp is not None else "",
+    }
 
 
 def _clean_num(val, default: float = 0.0) -> float:
@@ -64,7 +80,8 @@ def evaluate_motion_clip(
     kp2d_det: np.ndarray | None = None,
     kp2d_score: np.ndarray | None = None,
     ref_kp3d: np.ndarray | None = None,
-) -> dict[str, float | int]:
+    include_provenance: bool = False,
+) -> dict[str, float | int | str]:
     """Kompletní objektivní vyhodnocení `MotionClip` -> JSON-safe `dict[str, float | int]`.
 
     Zahrnuje:
@@ -139,6 +156,9 @@ def evaluate_motion_clip(
         for k, v in sil.items():
             out[k] = int(v) if isinstance(v, int) else _clean_num(v)
 
+    if include_provenance:
+        out.update(motion_metrics_provenance(tpl))
+
     return out
 
 
@@ -155,6 +175,7 @@ __all__ = [
     "evaluate_motion_clip",
     "evaluate_silhouette_sequence",
     "kinematics_and_contact_metrics",
+    "motion_metrics_provenance",
     "quality",
     "rasterize_clip_silhouettes",
     "rasterize_pose_capsules",

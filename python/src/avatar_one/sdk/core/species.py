@@ -25,6 +25,7 @@ Kořen (segment bez rodiče) má šest volných DOF (poloha + orientace); řeš�
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from dataclasses import dataclass, field
@@ -93,6 +94,7 @@ class Template:
     keypoints: list[Keypoint]
     detector_maps: dict[str, dict[str, str]] = field(default_factory=dict)
     regions: list[Region] = field(default_factory=list)
+    sha8: str = ""
 
     # -- vyhledávání --
     def segment_index(self, name: str) -> int:
@@ -266,6 +268,9 @@ def load_template(src: str | os.PathLike | dict) -> Template:
             if ours not in kp_names:
                 raise TemplateError(f"mapa detektoru '{det}': '{ext}' -> neznámý bod '{ours}'")
 
+    canon_json = json.dumps(d, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    sha8 = hashlib.sha256(canon_json.encode("utf-8")).hexdigest()[:8]
+
     return Template(
         id=d["id"],
         version=int(d.get("version", 1)),
@@ -277,7 +282,47 @@ def load_template(src: str | os.PathLike | dict) -> Template:
         keypoints=keypoints,
         detector_maps=maps,
         regions=regions,
+        sha8=sha8,
     )
+
+
+def template_sha8(t: Template) -> str:
+    """Vrátí deterministický 8-hex SHA-256 otisk kanonického JSONu šablony kostry."""
+    if getattr(t, "sha8", ""):
+        return str(t.sha8)
+    canon_obj = {
+        "id": t.id,
+        "version": int(t.version),
+        "default_height": round(float(t.default_height), 8),
+        "segments": [
+            {
+                "name": s.name,
+                "parent": int(s.parent),
+                "offset": [round(float(x), 8) for x in s.offset],
+                "dofs": list(s.dofs),
+            }
+            for s in t.segments
+        ],
+        "dofs": [
+            {
+                "name": df.name,
+                "axis": [round(float(x), 8) for x in df.axis],
+                "lo": round(float(df.lo), 8),
+                "hi": round(float(df.hi), 8),
+            }
+            for df in t.dofs
+        ],
+        "keypoints": [
+            {
+                "name": k.name,
+                "segment": int(k.segment),
+                "offset": [round(float(x), 8) for x in k.offset],
+            }
+            for k in t.keypoints
+        ],
+    }
+    raw = json.dumps(canon_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:8]
 
 
 def with_proportions(t: Template, scales: dict[str, float]) -> Template:
@@ -302,4 +347,4 @@ def with_proportions(t: Template, scales: dict[str, float]) -> Template:
         ext = tuple((a * sf[i], b * sf[i], r) for a, b, r in s.extra)
         segs.append(replace(s, offset=off, capsule=cap, extra=ext))
     kps = [replace(k, offset=k.offset * sf[k.segment]) for k in t.keypoints]
-    return replace(t, segments=segs, keypoints=kps)
+    return replace(t, segments=segs, keypoints=kps, sha8="")

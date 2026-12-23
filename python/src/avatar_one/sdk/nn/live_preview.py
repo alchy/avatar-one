@@ -354,8 +354,7 @@ class LiveIterVisualizer:
             pt = torch.as_tensor(pel_sub, dtype=torch.float32, device=dev)
             bt = torch.as_tensor(bone_arr, dtype=torch.float32, device=dev)[None].expand(n_t, -1)
             Hh = torch.full((n_t,), self.height_m, dtype=torch.float32, device=dev)
-            off0 = self.kin.offset[0] * self.height_m
-            rp = pt - (Rt @ off0)
+            rp = self.kin.pelvis_to_root(Rt, pt, Hh)
             Rw, Pw, sf = self.kin.fk(Rt, rp, qt, Hh, bt)
             kp3_all = self.kin.keypoints(Rw, Pw, sf, Hh).cpu().numpy()
 

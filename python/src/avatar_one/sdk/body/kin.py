@@ -6,7 +6,7 @@ import numpy as np
 import torch
 
 from avatar_one.sdk.body.constants import BODY_SEG, BONE_SEG
-from avatar_one.sdk.core.paths import DEFAULT_SPECIES_TEMPLATE
+from avatar_one.sdk.core.paths import DEFAULT_SPECIES_TEMPLATE, default_species_template
 from avatar_one.sdk.core.species import load_template
 
 DEFAULT_TEMPLATE = DEFAULT_SPECIES_TEMPLATE
@@ -20,7 +20,8 @@ class Kin:
     """Dávková derivovatelná FK v torch shodná s `avatar_one.sdk.core.kinematics` (odchylka < 1e-6 m)."""
 
     def __init__(self, template=None, device="cpu"):
-        t = load_template(str(template or DEFAULT_TEMPLATE)) if not hasattr(template, "segments") else template
+        src = default_species_template() if template is None else template
+        t = load_template(src) if not hasattr(src, "segments") else src
         self.t = t
         self.device = device
         self.nseg, self.ndof, self.nkp = len(t.segments), len(t.dofs), len(t.keypoints)
@@ -77,6 +78,61 @@ class Kin:
                 Pw[i] = Pw[p] + (Rw[p] @ off[..., None])[..., 0]
                 Rw[i] = Rw[p] if R is None else Rw[p] @ R
         return torch.stack(Rw, 1), torch.stack(Pw, 1), sf
+
+    def pelvis_offset(self, H):
+        """Posun pánve `offset[0] * H`: skalár `H` -> `(3,)`, pole `(T,)` -> `(T, 3)` (torch i numpy)."""
+        if isinstance(H, np.ndarray):
+            dt = H.dtype if np.issubdtype(H.dtype, np.floating) else np.float64
+            off = self.offset[0].detach().cpu().numpy().astype(dt, copy=False)
+            return off * H if H.ndim == 0 else H[..., None].astype(dt, copy=False) * off
+        if torch.is_tensor(H):
+            off = self.offset[0].to(device=H.device, dtype=H.dtype)
+            return off * H if H.ndim == 0 else H[..., None] * off
+        return self.offset[0] * float(H)
+
+    def _rot_pelvis_offset(self, R, pt, H):
+        if torch.is_tensor(R) or torch.is_tensor(pt) or torch.is_tensor(H):
+            ref = R if torch.is_tensor(R) else (pt if torch.is_tensor(pt) else H)
+            dev = ref.device
+            dt = ref.dtype if torch.is_floating_point(ref) else self.offset.dtype
+            R_t = R.to(device=dev, dtype=dt) if torch.is_tensor(R) else torch.as_tensor(R, dtype=dt, device=dev)
+            pt_t = pt.to(device=dev, dtype=dt) if torch.is_tensor(pt) else torch.as_tensor(pt, dtype=dt, device=dev)
+            off_h = self.pelvis_offset(
+                H.to(device=dev, dtype=dt)
+                if torch.is_tensor(H)
+                else (
+                    torch.as_tensor(H, dtype=dt, device=dev)
+                    if isinstance(H, np.ndarray) and H.ndim > 0
+                    else float(H)
+                )
+            ).to(device=dev, dtype=dt)
+            shift = torch.matmul(R_t, off_h) if off_h.ndim == 1 else torch.matmul(R_t, off_h[..., None])[..., 0]
+            return pt_t, shift
+        r_arr, p_arr = np.asarray(R), np.asarray(pt)
+        dt = np.result_type(
+            r_arr.dtype if np.issubdtype(r_arr.dtype, np.floating) else np.float32,
+            p_arr.dtype if np.issubdtype(p_arr.dtype, np.floating) else np.float32,
+        )
+        R_np = r_arr.astype(dt, copy=False)
+        pt_np = p_arr.astype(dt, copy=False)
+        H_np = np.asarray(H, dtype=dt)
+        off_h = self.pelvis_offset(H_np)
+        shift = (
+            np.einsum("...ij,j->...i", R_np, off_h)
+            if off_h.ndim == 1
+            else np.einsum("...ij,...j->...i", R_np, off_h)
+        )
+        return pt_np, shift
+
+    def pelvis_to_root(self, R, pel, H):
+        """Převede počátek pánve `pel` na kořen `root = pel - R @ (offset[0] * H)` (torch i numpy)."""
+        pel_v, shift = self._rot_pelvis_offset(R, pel, H)
+        return pel_v - shift
+
+    def root_to_pelvis(self, R, root, H):
+        """Převede kořen `root` na počátek pánve `pel = root + R @ (offset[0] * H)` (torch i numpy)."""
+        root_v, shift = self._rot_pelvis_offset(R, root, H)
+        return root_v + shift
 
     def keypoints(self, Rw, Pw, sf, H):
         """→ (N,K,3)."""

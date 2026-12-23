@@ -328,13 +328,12 @@ def balloon_fit_frame(
 
     bt = torch.as_tensor(bone_in, dtype=torch.float32, device=dev)[None]
     Hh_full = torch.full((1,), float(H), dtype=torch.float32, device=dev)
-    off0_full = kin.offset[0] * float(H)
 
     with torch.no_grad():
         qt_in = torch.as_tensor(q_in, dtype=torch.float32, device=dev)[None]
         Rt_in = torch.as_tensor(R_in, dtype=torch.float32, device=dev)[None]
         pt_in = torch.as_tensor(pel_in, dtype=torch.float32, device=dev)[None]
-        Rw0, Pw0, sf0 = kin.fk(Rt_in, pt_in - (Rt_in @ off0_full), qt_in, Hh_full, bt)
+        Rw0, Pw0, sf0 = kin.fk(Rt_in, kin.pelvis_to_root(Rt_in, pt_in, Hh_full), qt_in, Hh_full, bt)
         kp3_0 = kin.keypoints(Rw0, Pw0, sf0, Hh_full)
         kp3_0_np = kp3_0[0].cpu().numpy()
 
@@ -436,7 +435,6 @@ def balloon_fit_frame(
             alpha_H, alpha_g = _schedule_alphas(float(s_val))
             H_s = float(H) * alpha_H
             Hh_s = torch.full((1,), H_s, dtype=torch.float32, device=dev)
-            off0_s = kin.offset[0] * H_s
 
             q_var = q_cur.clone().detach().requires_grad_(True)
             drot_var = drot_cur.clone().detach().requires_grad_(True)
@@ -454,7 +452,7 @@ def balloon_fit_frame(
             for _ in range(int(n_steps)):
                 q_eff = q_var if dof_mask is None else (q_cur.detach() * (1.0 - dof_mask) + q_var * dof_mask)
                 R_cur = R_base @ rotvec_to_R(drot_var)
-                Rw, Pw, sf = kin.fk(R_cur, pel_var - (R_cur @ off0_s), q_eff, Hh_s, bt)
+                Rw, Pw, sf = kin.fk(R_cur, kin.pelvis_to_root(R_cur, pel_var, Hh_s), q_eff, Hh_s, bt)
                 kp3 = kin.keypoints(Rw, Pw, sf, Hh_s)
 
                 z_c = kp3[..., 2].clamp(min=0.15)
@@ -524,7 +522,7 @@ def balloon_fit_frame(
             qt = torch.as_tensor(qc, dtype=torch.float32, device=dev)[None]
             Rt = torch.as_tensor(Rc, dtype=torch.float32, device=dev)[None]
             pt = torch.as_tensor(pc, dtype=torch.float32, device=dev)[None]
-            Rw, Pw, sf = kin.fk(Rt, pt - (Rt @ off0_full), qt, Hh_full, bt)
+            Rw, Pw, sf = kin.fk(Rt, kin.pelvis_to_root(Rt, pt, Hh_full), qt, Hh_full, bt)
             kp3 = kin.keypoints(Rw, Pw, sf, Hh_full)
             _, pm, wp = _scaled_capsule_collision(kp3, kin.kp_names, H, 1.0, skip_legs=skip_legs)
             out_v, cent_v = 0.0, 0.0
@@ -602,7 +600,7 @@ def balloon_fit_frame(
         opt_m = torch.optim.Adam([{"params": [q_m], "lr": 0.02}, {"params": [pel_m], "lr": 0.015}])
         v_parts = vertex_part_indices(mesh).to(dev)
         for _ in range(int(cfg.mesh_final_steps)):
-            rp_m = pel_m - (R_m @ off0_full)
+            rp_m = kin.pelvis_to_root(R_m, pel_m, Hh_full)
             Vt = mesh.vertices(R_m, rp_m, q_m, Hh_full, bone=bt, girth=gt_m)
             Nr = mesh.normals(Vt)
             Rw, Pw, sf = kin.fk(R_m, rp_m, q_m, Hh_full, bt)
@@ -699,14 +697,13 @@ def balloon_warmstart_sequence(
         return q_out, R_out, pel_out, {"triggered": 0, "accepted": 0}
 
     dev = kin.offset.device
-    off0 = kin.offset[0] * float(H)
     with torch.no_grad():
         qt = torch.as_tensor(q_out, dtype=torch.float32, device=dev)
         Rt = torch.as_tensor(R_out, dtype=torch.float32, device=dev)
         pt = torch.as_tensor(pel_out, dtype=torch.float32, device=dev)
         bt = torch.as_tensor(bone, dtype=torch.float32, device=dev)[None].expand(T, -1)
         Hh = torch.full((T,), float(H), dtype=torch.float32, device=dev)
-        Rw, Pw, sf = kin.fk(Rt, pt - (Rt @ off0), qt, Hh, bt)
+        Rw, Pw, sf = kin.fk(Rt, kin.pelvis_to_root(Rt, pt, Hh), qt, Hh, bt)
         kp3_all = kin.keypoints(Rw, Pw, sf, Hh).cpu().numpy()
 
     # Rychlý celosekvenční sken kolizí (< 1 ms)

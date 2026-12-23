@@ -209,8 +209,7 @@ def predict_clip(
         sil_done = True
 
     # OpenCV kamera → buď přesně do world rámu přes (R_cw, t_cw), nebo SDK kamera (×(-1,-1,1)) → rám podlahy
-    off0 = kin.offset[0].cpu().numpy() * height_m
-    p_cv = pel_sel - np.einsum("nij,j->ni", R_sel, off0)
+    p_cv = kin.pelvis_to_root(R_sel, pel_sel, height_m)
     Rg = np.eye(3) if ground_R is None else np.asarray(ground_R, dtype=np.float64)
     sh = np.zeros(3) if ground_shift is None else np.asarray(ground_shift, dtype=np.float64)
     mc = MotionClip(
@@ -243,8 +242,7 @@ def predict_clip(
             pt_f = torch.as_tensor(pel_sel, dtype=torch.float32, device=dev)
             bt_f = torch.as_tensor(bone, dtype=torch.float32, device=dev)[None].expand(T, -1)
             Hh_f = torch.full((T,), float(height_m), dtype=torch.float32, device=dev)
-            off0_t = kin.offset[0] * float(height_m)
-            Rw_f, Pw_f, sf_f = kin.fk(Rt_f, pt_f - (Rt_f @ off0_t), qt_f, Hh_f, bt_f)
+            Rw_f, Pw_f, sf_f = kin.fk(Rt_f, kin.pelvis_to_root(Rt_f, pt_f, Hh_f), qt_f, Hh_f, bt_f)
             kp3_final = kin.keypoints(Rw_f, Pw_f, sf_f, Hh_f).cpu().numpy()
         foot_xyz = kp3_final[:, [ix[n] for n in can_foot_names]]  # (T, 4, 3) v OpenCV kameře (+y dolů)
         foot_h = -foot_xyz[:, :, 1]

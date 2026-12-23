@@ -77,7 +77,7 @@ def _load_cached_gt_masks_for_clip(
         return None, 1.0
 
 
-def _compute_dqs_vertices_for_clip(clip) -> tuple["object | None", "object | None"]:
+def _compute_dqs_vertices_for_clip(clip) -> tuple["object | None", "object | None", str]:
     """Spočítá 3D vrcholy `(T, V, 3)` a trojúhelníky `(F, 3)` DQS meshe pro siluetové vyhodnocení."""
     import numpy as np
     import torch
@@ -86,7 +86,7 @@ def _compute_dqs_vertices_for_clip(clip) -> tuple["object | None", "object | Non
 
     mesh = Mesh.default(coarse=True, device="cpu")
     if mesh is None:
-        return None, None
+        return None, None, ""
     dev = mesh.V0.device
     T = clip.T
     qt = torch.as_tensor(np.asarray(clip.q, dtype=np.float32), device=dev)
@@ -105,11 +105,12 @@ def _compute_dqs_vertices_for_clip(clip) -> tuple["object | None", "object | Non
     with torch.no_grad():
         verts = mesh.vertices(rrt, rpt, qt, Ht, bone=bone_t, girth=girth_t).cpu().numpy()
         faces = mesh.T.cpu().numpy()
-    return verts, faces
+    rig_name = mesh.rig_path.name if getattr(mesh, "rig_path", None) is not None else ""
+    return verts, faces, rig_name
 
 
 def _cmd_motion_metrics(args) -> int:
-    from avatar_one.sdk.fit.metrics import evaluate_motion_clip
+    from avatar_one.sdk.fit.metrics import evaluate_motion_clip, motion_metrics_provenance
     from avatar_one.sdk.nn import find_default_checkpoint, infer_on_arrays
 
     tpl = _default_template()
@@ -156,10 +157,11 @@ def _cmd_motion_metrics(args) -> int:
     gt_masks = None
     mask_scale = 1.0
     verts, faces = None, None
+    rig_used = ""
     if video_stem and not bool(getattr(args, "no_masks", False)):
         gt_masks, mask_scale = _load_cached_gt_masks_for_clip(video_stem, clip.frames, kp2d_det, kp2d_score)
         if gt_masks:
-            verts, faces = _compute_dqs_vertices_for_clip(clip)
+            verts, faces, rig_used = _compute_dqs_vertices_for_clip(clip)
 
     metrics = evaluate_motion_clip(
         clip,
@@ -173,11 +175,15 @@ def _cmd_motion_metrics(args) -> int:
         kp2d_score=kp2d_score if npz_path is not None else None,
     )
 
+    prov = motion_metrics_provenance(tpl, body_rig_path=rig_used or None)
     payload = {
         "format": "ithaca-motion-metrics/1",
         "clip": clip_label,
         "arrays": str(npz_path) if npz_path is not None else "",
         "solver": clip.solver,
+        "skeleton_id": prov["skeleton_id"],
+        "skeleton_sha8": prov["skeleton_sha8"],
+        "body_rig": prov["body_rig"],
         "metrics": metrics,
     }
     if getattr(args, "out", ""):

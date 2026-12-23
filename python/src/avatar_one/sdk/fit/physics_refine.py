@@ -393,7 +393,7 @@ def refine_clip_physics(
     from avatar_one.sdk.body.kin import Kin
 
     torch.set_num_threads(4)
-    kin = Kin()
+    kin = Kin(template)
     kp_names = list(kin.kp_names)
     T = clip.T
 

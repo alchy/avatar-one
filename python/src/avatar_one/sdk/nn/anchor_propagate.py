@@ -57,8 +57,7 @@ def _eval_per_frame_loss(
         pt = torch.as_tensor(pel_np, dtype=torch.float32, device=dev)
         bt = torch.as_tensor(bone_np, dtype=torch.float32, device=dev)[None].expand(T, -1)
         Hh = torch.full((T,), float(H), dtype=torch.float32, device=dev)
-        off0 = kin.offset[0] * float(H)
-        Rw, Pw, sf = kin.fk(Rt, pt - (Rt @ off0), qt, Hh, bt)
+        Rw, Pw, sf = kin.fk(Rt, kin.pelvis_to_root(Rt, pt, Hh), qt, Hh, bt)
         kp3 = kin.keypoints(Rw, Pw, sf, Hh)
 
         fa = torch.as_tensor(f_t, dtype=torch.float32, device=dev)[:, None]
@@ -101,12 +100,12 @@ def _polish_single_frame(
     dev = kin.offset.device
     bt = torch.as_tensor(bone_np, dtype=torch.float32, device=dev)[None]
     Hh = torch.full((1,), float(H), dtype=torch.float32, device=dev)
-    off0 = kin.offset[0] * float(H)
 
     q0_t = torch.as_tensor(q_prev, dtype=torch.float32, device=dev)[None]
     R0_t = torch.as_tensor(R_prev, dtype=torch.float32, device=dev)[None]
     with torch.no_grad():
-        Rw0, Pw0, sf0 = kin.fk(R0_t, -(R0_t @ off0), q0_t, Hh, bt)
+        zero_pel = torch.zeros((1, 3), dtype=torch.float32, device=dev)
+        Rw0, Pw0, sf0 = kin.fk(R0_t, kin.pelvis_to_root(R0_t, zero_pel, Hh), q0_t, Hh, bt)
         kp_loc = kin.keypoints(Rw0, Pw0, sf0, Hh).cpu().numpy()
 
     pel_ls = solve_root_fn(
@@ -141,7 +140,7 @@ def _polish_single_frame(
 
     for _ in range(int(steps)):
         R_cur = R0_t @ rotvec_to_R(drot_var)
-        Rw, Pw, sf = kin.fk(R_cur, pel_var - (R_cur @ off0), q_var, Hh, bt)
+        Rw, Pw, sf = kin.fk(R_cur, kin.pelvis_to_root(R_cur, pel_var, Hh), q_var, Hh, bt)
         kp3 = kin.keypoints(Rw, Pw, sf, Hh)
         z_c = kp3[..., 2].clamp(min=0.1)
         uv = torch.stack([f_val * kp3[..., 0] / z_c + cx_val, f_val * kp3[..., 1] / z_c + cy_val], dim=-1)
@@ -263,15 +262,14 @@ def bidirectional_anchor_warmstart(
                         with torch.no_grad():
                             bt_1 = torch.as_tensor(bone, dtype=torch.float32, device=dev_k)[None]
                             H_1 = torch.tensor([float(H)], dtype=torch.float32, device=dev_k)
-                            off0_1 = kin.offset[0] * float(H)
                             q_o1 = torch.as_tensor(q_out[t:t + 1], dtype=torch.float32, device=dev_k)
                             R_o1 = torch.as_tensor(R_out[t:t + 1], dtype=torch.float32, device=dev_k)
                             p_o1 = torch.as_tensor(pel_out[t:t + 1], dtype=torch.float32, device=dev_k)
-                            kp_o1 = kin.keypoints(*kin.fk(R_o1, p_o1 - (R_o1 @ off0_1), q_o1, H_1, bt_1), H_1).cpu().numpy()
+                            kp_o1 = kin.keypoints(*kin.fk(R_o1, kin.pelvis_to_root(R_o1, p_o1, H_1), q_o1, H_1, bt_1), H_1).cpu().numpy()
                             q_c1 = torch.as_tensor(q_c[None], dtype=torch.float32, device=dev_k)
                             R_c1 = torch.as_tensor(R_c[None], dtype=torch.float32, device=dev_k)
                             p_c1 = torch.as_tensor(pel_c[None], dtype=torch.float32, device=dev_k)
-                            kp_c1 = kin.keypoints(*kin.fk(R_c1, p_c1 - (R_c1 @ off0_1), q_c1, H_1, bt_1), H_1).cpu().numpy()
+                            kp_c1 = kin.keypoints(*kin.fk(R_c1, kin.pelvis_to_root(R_c1, p_c1, H_1), q_c1, H_1, bt_1), H_1).cpu().numpy()
                         _, st_o1 = capsule_self_collision_np(kp_o1, kin.kp_names, height=float(H))
                         _, st_c1 = capsule_self_collision_np(kp_c1, kin.kp_names, height=float(H))
                         if float(st_c1["max_pen_mm"]) <= max(float(st_o1["max_pen_mm"]) + 12.0, 22.0):
@@ -518,8 +516,7 @@ def silhouette_pose_accept_gate(
         pt = torch.as_tensor(pel_after[idx], dtype=torch.float32, device=dev)
         bt = torch.as_tensor(bone_after, dtype=torch.float32, device=dev)[None].expand(n, -1)
         Hh = torch.full((n,), float(H), dtype=torch.float32, device=dev)
-        off0 = torch.tensor([0.0, float(kin.offset[0, 1].item()), 0.0], dtype=torch.float32, device=dev) * float(H)
-        Rw, Pw, sf = kin.fk(Rt, pt - (Rt @ off0), qt, Hh, bt)
+        Rw, Pw, sf = kin.fk(Rt, kin.pelvis_to_root(Rt, pt, Hh), qt, Hh, bt)
         kp_after_np = kin.keypoints(Rw, Pw, sf, Hh).cpu().numpy()
 
     def _reject() -> bool:
@@ -563,8 +560,8 @@ def silhouette_pose_accept_gate(
                     torch.as_tensor(girth_after, dtype=torch.float32, device=dev)[None].expand(n, -1)
                     if girth_after is not None else None
                 )
-                Vb = mesh.vertices(Rb_t, pb_t - (Rb_t @ off0), qb_t, Hh, bone=bb_t, girth=gb_t).cpu().numpy()
-                Va = mesh.vertices(Rt, pt - (Rt @ off0), qt, Hh, bone=bt, girth=ga_t).cpu().numpy()
+                Vb = mesh.vertices(Rb_t, mesh.k.pelvis_to_root(Rb_t, pb_t, Hh), qb_t, Hh, bone=bb_t, girth=gb_t).cpu().numpy()
+                Va = mesh.vertices(Rt, mesh.k.pelvis_to_root(Rt, pt, Hh), qt, Hh, bone=bt, girth=ga_t).cpu().numpy()
             I3 = np.eye(3, dtype=np.float64)
             Z3 = np.zeros(3, dtype=np.float64)
             ib_list, ia_list = [], []

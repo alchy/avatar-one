@@ -27,7 +27,7 @@ _LOG = logging.getLogger(__name__)
 N_DOF_DEFAULT = 40
 
 
-# Canonical 25 keypoint order matching templates/species/human-ragdoll.json
+# Canonical 25 keypoint order matching templates/species/human-rig.json (and human-ragdoll.json)
 RAGDOLL_25_NAMES: tuple[str, ...] = (
     "nose", "eye_l", "eye_r", "ear_l", "ear_r", "head_top", "neck",
     "shoulder_l", "shoulder_r", "elbow_l", "elbow_r", "wrist_l", "wrist_r",

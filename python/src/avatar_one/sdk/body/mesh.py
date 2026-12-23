@@ -7,8 +7,8 @@
 
 from __future__ import annotations
 
+import json
 import pathlib
-import tempfile
 
 import numpy as np
 import torch
@@ -167,13 +167,9 @@ class Mesh:
     def _kin_from_rig(d, device) -> Kin:
         if "template" not in d.files:
             return Kin(device=device)
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
-            tf.write(str(d["template"]))
-            tp = pathlib.Path(tf.name)
-        try:
-            return Kin(template=tp, device=device)
-        finally:
-            tp.unlink(missing_ok=True)
+        from avatar_one.sdk.core.species import load_template
+
+        return Kin(template=load_template(json.loads(str(d["template"]))), device=device)
 
     @classmethod
     def default(cls, coarse: bool = True, device="cpu") -> "Mesh | None":

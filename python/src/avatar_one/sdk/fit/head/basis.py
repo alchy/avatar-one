@@ -1,7 +1,7 @@
 """Template-agnostic C2 Wendland RBF deformation basis for 3D head fitting.
 
 All coordinates are in meters in the canonical head frame:
-  +X anatomical left, +Y up, +Z forward (1:1 with human-ragdoll.json).
+  +X anatomical left, +Y up, +Z forward (1:1 with human-rig.json / human-ragdoll.json).
 """
 
 from __future__ import annotations

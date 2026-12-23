@@ -239,7 +239,6 @@ class _Scorer:
         R0 = (torch.as_tensor(Ry, dtype=dt, device=dev) @ c["Rt0"][sel_t][None]).reshape(N, 3, 3)
         q0 = c["qt0"][sel_t].repeat(C, 1)
         bt, Hh = c["bt"][sel_t].repeat(C, 1), c["Hh"][sel_t].repeat(C)
-        off0 = kin.offset[0] * Hh[:, None]
         pel0 = torch.as_tensor(pel_c.reshape(N, 3), dtype=dt, device=dev)
         rep = lambda x: torch.as_tensor(np.tile(x, (C,) + (1,) * (x.ndim - 1)), dtype=dt, device=dev)  # noqa: E731
         uv, w, hpx = rep(self.uv), rep(self.w), rep(self.hpx)[:, None]
@@ -257,7 +256,7 @@ class _Scorer:
             R = R0 @ _rotvec_to_R(rv)
             pel = pel0 + dpel * z_sc
             q = q0 + dq
-            Rw, Pw, sf = kin.fk(R, pel - (R @ off0[..., None])[..., 0], q, Hh, bt)
+            Rw, Pw, sf = kin.fk(R, kin.pelvis_to_root(R, pel, Hh), q, Hh, bt)
             return kin.keypoints(Rw, Pw, sf, Hh), q
 
         for st in range(n):
@@ -472,8 +471,7 @@ def segment_stats(kin, q: torch.Tensor, R: torch.Tensor, pel: torch.Tensor, bt: 
                   uv_obs, w_obs, f_t, cx_t, cy_t, hpx, fn: np.ndarray, fps: float, prefix: str) -> dict:
     """2D chyba (metrika `init_err_2d`) + yaw statistiky pro jednu fázi `refine_segment`."""
     with torch.no_grad():
-        off0 = kin.offset[0] * Hh[0]
-        Rw, Pw, sf = kin.fk(R, pel - (R @ off0), q.clamp(kin.rom_lo, kin.rom_hi), Hh, bt)
+        Rw, Pw, sf = kin.fk(R, kin.pelvis_to_root(R, pel, Hh), q.clamp(kin.rom_lo, kin.rom_hi), Hh, bt)
         X = kin.keypoints(Rw, Pw, sf, Hh).cpu().numpy().astype(np.float64)
     out = {f"{prefix}err_2d": reproj_err_2d(X, np.asarray(uv_obs, np.float64), np.asarray(w_obs, np.float64),
                                             np.asarray(f_t, np.float64), np.asarray(cx_t, np.float64),

@@ -94,3 +94,30 @@ def is_final_body_rig(path: str | os.PathLike) -> bool:
 
     with np.load(pathlib.Path(path), allow_pickle=False) as d:
         return "T" in d.files and "F" not in d.files
+
+
+def resolve_pipeline_skeleton_and_rig(repo_root: str | os.PathLike) -> tuple[pathlib.Path, pathlib.Path | None]:
+    """Deterministické dohledání aktivní šablony kostry a rigu vůči `repo_root` (1:1 s C++ `pipeline_hash.cpp`)."""
+    root = pathlib.Path(repo_root)
+    raw_skel = os.environ.get("AVATAR_ONE_SKELETON", "").strip()
+    mode = raw_skel.lower()
+    if mode in ("", "rig", "human-rig", "human-ragdoll-avatar"):
+        skel_p = root / "templates" / "species" / "human-rig.json"
+    elif mode in ("ragdoll", "human-ragdoll"):
+        skel_p = root / "templates" / "species" / "human-ragdoll.json"
+    else:
+        skel_p = pathlib.Path(raw_skel).expanduser()
+
+    cands: list[pathlib.Path] = []
+    if final_body_enabled():
+        raw_br = os.environ.get("AVATAR_ONE_BODY_RIG", "").strip()
+        if raw_br:
+            cands.append(pathlib.Path(raw_br).expanduser())
+        cands.append(root / "data" / "derived" / "avatar" / "_base" / BODY_RIG_NAME)
+    raw_base = os.environ.get("AVATAR_ONE_BASE_RIG", "").strip()
+    if raw_base:
+        cands.append(pathlib.Path(raw_base).expanduser())
+    cands.append(root / "data" / "derived" / "avatar" / "_base" / BASE_RIG_NAME)
+    cands.append(root / "data" / "models" / BASE_RIG_NAME)
+    rig_p = next((p for p in cands if p.is_file()), None)
+    return skel_p, rig_p
