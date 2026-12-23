@@ -26,7 +26,7 @@ from avatar_one.sdk.core.camera import Camera
 from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.fit.body_shape import sanitize_body_shape
 from avatar_one.sdk.fit.texture.bake_masks import bake_foreground_mask
-from avatar_one.sdk.nn.mesh import Mesh
+from avatar_one.sdk.body.mesh import Mesh
 
 _LOG = logging.getLogger(__name__)
 

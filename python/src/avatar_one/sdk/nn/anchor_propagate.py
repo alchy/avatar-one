@@ -14,10 +14,10 @@ from typing import Any
 import numpy as np
 import torch
 
+from avatar_one.sdk.body.kin import Kin, rotvec_to_R
 from avatar_one.sdk.core.bspline import _smooth_1d_tridiag, _smooth_R_geodesic
 from avatar_one.sdk.core.dqs_raster import _rasterize_dqs_mesh
-from avatar_one.sdk.fit.physics_losses import capsule_self_collision_np, capsule_self_collision_torch
-from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
+from avatar_one.sdk.physics.losses import capsule_self_collision_np, capsule_self_collision_torch
 
 
 def _compute_hpx(uv_obs: np.ndarray, w_obs: np.ndarray, hpx_arr: np.ndarray | None) -> np.ndarray:

@@ -12,8 +12,8 @@ MAX_NEW_FILE_LINES = 800
 
 # Explicitní allowlist existujících větších souborů (nesmí dál růst nad aktuální strop).
 MONOLITH_LINE_ALLOWLIST: dict[str, int] = {
-    "sdk/fit/spacetime.py": 1510,
-    "sdk/nn/refine.py": 1427,
+    "sdk/fit/spacetime.py": 1311,
+    "sdk/nn/refine.py": 1253,
     "sdk/runtime/preview.py": 1179,
     "sdk/head_bridge/spline_stitch.py": 1044,
     "sdk/fit/texture/body_bake.py": 932,
@@ -23,13 +23,26 @@ MONOLITH_LINE_ALLOWLIST: dict[str, int] = {
 
 def _imported_modules(py_file: pathlib.Path) -> list[str]:
     tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+    rel_parts = list(py_file.relative_to(PKG_ROOT.parent).with_suffix("").parts)
+    if rel_parts[-1] == "__init__":
+        pkg_parts = rel_parts[:-1]
+    else:
+        pkg_parts = rel_parts[:-1]
     mods: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 mods.append(alias.name)
         elif isinstance(node, ast.ImportFrom):
-            if node.module:
+            if node.level and node.level > 0:
+                up = node.level - 1
+                base = pkg_parts[: len(pkg_parts) - up] if up <= len(pkg_parts) else []
+                if node.module:
+                    mods.append(".".join([*base, node.module]))
+                else:
+                    for alias in node.names:
+                        mods.append(".".join([*base, alias.name]))
+            elif node.module:
                 mods.append(node.module)
     return mods
 
@@ -47,17 +60,44 @@ def test_no_backward_layer_imports() -> None:
         (
             PKG_ROOT / "sdk" / "core",
             (
+                "avatar_one.sdk.body",
+                "avatar_one.sdk.physics",
                 "avatar_one.sdk.fit",
                 "avatar_one.sdk.nn",
+                "avatar_one.sdk.head_bridge",
                 "avatar_one.sdk.runtime",
                 "avatar_one.sdk.workflow",
+                "avatar_one.web",
+            ),
+        ),
+        (
+            PKG_ROOT / "sdk" / "body",
+            (
+                "avatar_one.sdk.physics",
+                "avatar_one.sdk.fit",
+                "avatar_one.sdk.nn",
                 "avatar_one.sdk.head_bridge",
+                "avatar_one.sdk.runtime",
+                "avatar_one.sdk.workflow",
+                "avatar_one.web",
+            ),
+        ),
+        (
+            PKG_ROOT / "sdk" / "physics",
+            (
+                "avatar_one.sdk.fit",
+                "avatar_one.sdk.nn",
+                "avatar_one.sdk.head_bridge",
+                "avatar_one.sdk.runtime",
+                "avatar_one.sdk.workflow",
                 "avatar_one.web",
             ),
         ),
         (
             PKG_ROOT / "sdk" / "nn",
             (
+                "avatar_one.sdk.fit",
+                "avatar_one.sdk.head_bridge",
                 "avatar_one.sdk.runtime",
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",
@@ -66,6 +106,8 @@ def test_no_backward_layer_imports() -> None:
         (
             PKG_ROOT / "sdk" / "fit",
             (
+                "avatar_one.sdk.nn",
+                "avatar_one.sdk.runtime",
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",
             ),
@@ -73,6 +115,7 @@ def test_no_backward_layer_imports() -> None:
         (
             PKG_ROOT / "sdk" / "head_bridge",
             (
+                "avatar_one.sdk.runtime",
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",
             ),
@@ -146,3 +189,59 @@ def test_no_hardcoded_external_paths_outside_core_paths() -> None:
                         violations.append(f"{rel}:{node.lineno} obsahuje {forbidden!r} v {node.value!r}")
 
     assert not violations, f"Pevné externí cesty mimo sdk/core/paths.py: {violations}"
+
+
+def test_body_and_physics_layer_shims_backward_compat() -> None:
+    """Ověří identitu re-exportovaných symbolů mezi novými vrstvami L1 `body` / L2 `physics` a starými shimy."""
+    import avatar_one.sdk.body.assets as body_assets
+    import avatar_one.sdk.body.constants as body_constants
+    import avatar_one.sdk.body.kin as body_kin
+    import avatar_one.sdk.body.kinematic_model as body_km
+    import avatar_one.sdk.body.mesh as body_mesh
+    import avatar_one.sdk.core.body_assets as core_body_assets
+    import avatar_one.sdk.fit.contour_slices as fit_contour
+    import avatar_one.sdk.fit.physics_flow as fit_flow
+    import avatar_one.sdk.fit.physics_geometry as fit_geom
+    import avatar_one.sdk.fit.physics_losses as fit_losses
+    import avatar_one.sdk.fit.spacetime as fit_spacetime
+    import avatar_one.sdk.nn.kin as nn_kin
+    import avatar_one.sdk.nn.mesh as nn_mesh
+    import avatar_one.sdk.nn.model as nn_model
+    import avatar_one.sdk.physics.balance as phys_balance
+    import avatar_one.sdk.physics.capsules as phys_capsules
+    import avatar_one.sdk.physics.contour_slices as phys_contour
+    import avatar_one.sdk.physics.flow as phys_flow
+    import avatar_one.sdk.physics.footprints as phys_footprints
+    import avatar_one.sdk.physics.losses as phys_losses
+
+    assert nn_mesh.Mesh is body_mesh.Mesh
+    assert nn_mesh.dqs is body_mesh.dqs
+    assert nn_mesh.fit_body_shape_to_silhouette is body_mesh.fit_body_shape_to_silhouette
+    assert nn_kin.Kin is body_kin.Kin
+    assert nn_kin.rotvec_to_R is body_kin.rotvec_to_R
+    assert nn_kin.rot6d_to_R is body_kin.rot6d_to_R
+    assert nn_model.BODY is body_constants.BODY
+    assert nn_model.BONES is body_constants.BONES
+    assert nn_model.BODY_SEG is body_constants.BODY_SEG
+    assert nn_model.BONE_SEG is body_constants.BONE_SEG
+    assert fit_spacetime.KinematicModel is body_km.KinematicModel
+    assert fit_spacetime._so3_left_update is body_km._so3_left_update
+    assert body_assets.find_body_rig is core_body_assets.find_body_rig
+    assert body_assets.find_base_rig is core_body_assets.find_base_rig
+    assert body_assets.find_final_body_rig is core_body_assets.find_final_body_rig
+    assert body_assets.find_final_body_meshes is core_body_assets.find_final_body_meshes
+    assert body_assets.is_final_body_rig is core_body_assets.is_final_body_rig
+
+    assert fit_contour.exp_frame_aggregate is phys_contour.exp_frame_aggregate
+    assert fit_contour.part_and_slice_contour_loss_torch is phys_contour.part_and_slice_contour_loss_torch
+    assert fit_geom.capsule_self_collision_torch is phys_capsules.capsule_self_collision_torch
+    assert fit_geom.footprint_map_loss_torch is phys_footprints.footprint_map_loss_torch
+    assert fit_flow.compute_grid_pixel_flow_stillness is phys_flow.compute_grid_pixel_flow_stillness
+    assert fit_flow.compute_3d_posture_diagnostics is phys_balance.compute_3d_posture_diagnostics
+
+    for sym in phys_losses.__all__:
+        assert getattr(fit_losses, sym) is getattr(phys_losses, sym), f"Nesedí re-export {sym}"
+    assert not hasattr(phys_losses, "refine_clip_physics")
+    assert callable(fit_losses.refine_clip_physics)
+    assert callable(fit_losses.smooth_clip_3d_joint_splines)
+    assert callable(fit_losses.fit_adaptive_3d_joint_splines)

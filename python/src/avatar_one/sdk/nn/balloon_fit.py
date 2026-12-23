@@ -20,13 +20,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from avatar_one.sdk.fit.contour_slices import (
-    compute_signed_distance_field,
-    part_and_slice_contour_loss_torch,
-    skeleton_inside_margin_loss_torch,
-    vertex_part_indices,
-)
-from avatar_one.sdk.fit.physics_geometry import (
+from avatar_one.sdk.physics.capsules import (
     CAPSULE_SPECS,
     COLLISION_PAIRS,
     _ep_torch,
@@ -36,12 +30,18 @@ from avatar_one.sdk.fit.physics_geometry import (
     capsule_self_collision_np,
     segment_distance_torch,
 )
+from avatar_one.sdk.physics.contour_slices import (
+    compute_signed_distance_field,
+    part_and_slice_contour_loss_torch,
+    skeleton_inside_margin_loss_torch,
+    vertex_part_indices,
+)
 from avatar_one.sdk.nn.anchor_propagate import _eval_per_frame_loss
 from avatar_one.sdk.nn.foot_turn_anchors import (
     apply_clamped_balloon_rotation,
     clamp_balloon_rotation as _clamp_balloon_rotation,
 )
-from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
+from avatar_one.sdk.body.kin import Kin, rotvec_to_R
 from avatar_one.sdk.nn.lr_flow_disambig import swap_limb_dofs
 
 

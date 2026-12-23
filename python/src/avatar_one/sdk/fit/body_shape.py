@@ -2,7 +2,7 @@
 
 Využívá:
   1. Čistou segmentaci popředí z pozadí + spline vyhlazení obrysu (`extract_clean_silhouette`),
-  2. Diferencovatelný 5061-vrcholový DQS mesh (`avatar_one.sdk.nn.mesh.Mesh`) přes více pohledů klipu,
+  2. Diferencovatelný 5061-vrcholový DQS mesh (`avatar_one.sdk.body.mesh.Mesh`) přes více pohledů klipu,
   3. 2D Signed Distance Field (SDF) obrysu + `F.grid_sample` na obrysových (silhouette-rim) vrcholech meshe:
      - vrcholy na okraji meshe (`|n_z| < 0.35`) jsou taženy přímo na `SDF = 0` (přesný obrys postavy),
      - všechny vrcholy jsou penalizovány, pokud vyčnívají mimo masku (`SDF > 0`).
@@ -18,15 +18,15 @@ import torch
 import torch.nn.functional as F
 from scipy.spatial.transform import Rotation
 
+from avatar_one.sdk.body.constants import BODY, BONES
+from avatar_one.sdk.body.mesh import Mesh
 from avatar_one.sdk.core.camera import Camera
 from avatar_one.sdk.core.motion import MotionClip
-from avatar_one.sdk.fit.contour_slices import (
+from avatar_one.sdk.physics.contour_slices import (
     exp_frame_aggregate,
     part_and_slice_contour_loss_torch,
     vertex_part_indices,
 )
-from avatar_one.sdk.nn.mesh import Mesh
-from avatar_one.sdk.nn.model import BODY, BONES
 
 
 # Anatomické meze v lineárním prostoru (1.0 = výchozí šablona) pro zachování lidských proporcí

@@ -23,9 +23,9 @@ import torch
 import torch.nn as nn
 from scipy.spatial.transform import Rotation
 
+from avatar_one.sdk.body.kin import Kin
+from avatar_one.sdk.body.kinematic_model import KinematicModel
 from avatar_one.sdk.core.motion import MotionClip
-from avatar_one.sdk.fit.spacetime import KinematicModel
-from avatar_one.sdk.nn.kin import Kin
 
 # 20 anatomických pseudo-svalů: (název, bod_A, bod_B, F_max [N], ovlivněný_DOF_název, znaménko)
 MUSCLE_SPECS: tuple[tuple[str, str, str, float, str, float], ...] = (

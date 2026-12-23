@@ -11,104 +11,23 @@ try:
 except ImportError:  # pragma: no cover
     torch = None  # type: ignore[assignment]
 
-from avatar_one.sdk.fit.physics_flow import (
+from avatar_one.sdk.physics.losses import (
+    arm_torso_lateral_repulsion_torch,
+    capsule_self_collision_np,
+    capsule_self_collision_torch,
     com_lateral_centering_loss_torch,
     compute_dis_flow_at_joints,
     compute_grid_pixel_flow_stillness,
     compute_joint_silhouette_dynamics,
     dis_flow_joint_consistency_loss_torch,
-    gravity_floor_projection_loss_torch,
-    head_feet_pelvis_shoulder_coupling_loss_torch,
-    still_flow_freeze_and_overlay_loss_torch,
-)
-from avatar_one.sdk.fit.physics_geometry import (
-    arm_torso_lateral_repulsion_torch,
-    capsule_self_collision_np,
-    capsule_self_collision_torch,
     extract_footprints_and_loss_np,
     footprint_map_loss_torch,
+    gravity_floor_projection_loss_torch,
+    head_feet_pelvis_shoulder_coupling_loss_torch,
+    root_rotation_and_pelvis_smoothness_loss_torch,
+    standing_knee_ankle_loss_torch,
+    still_flow_freeze_and_overlay_loss_torch,
 )
-
-
-def standing_knee_ankle_loss_torch(
-    kp3d: "torch.Tensor",
-    kp_names: Sequence[str],
-    fps: float = 30.0,
-) -> "torch.Tensor":
-    """Loss proti cukání/poskakování kotníků při klidných kolenou a stání:
-
-      1. Měří vzdálenost mezi bodem na hlavě (`head_top`) a koleny (`knee_l`, `knee_r`).
-      2. Pokud se tato výška avatara v čase nemění (`|Δh_hk| ≈ 0`), indikuje to stání (`w_stand -> 1`).
-      3. V tomto režimu (a obzvlášť pokud jsou kolena v klidu) přímo penalizuje rozdíl mezi pohybem
-         kotníků/chodidel a pohybem kolen — kotníky se nemohou samovolně hýbat, když kolena stojí!
-    """
-    if torch is None:
-        raise RuntimeError("PyTorch není dostupný")
-    kix = {n: i for i, n in enumerate(kp_names)}
-    req = ("head_top", "knee_l", "knee_r", "ankle_l", "ankle_r")
-    if not all(n in kix for n in req) or kp3d.shape[-3] < 2:
-        return kp3d.new_zeros(())
-
-    head = kp3d[..., kix["head_top"], :]
-    kl = kp3d[..., kix["knee_l"], :]
-    kr = kp3d[..., kix["knee_r"], :]
-    al = kp3d[..., kix["ankle_l"], :]
-    ar = kp3d[..., kix["ankle_r"], :]
-
-    # 1) Indikátor stání: stálá vzdálenost mezi hlavou a koleny
-    d_hl = torch.sqrt((head - kl).pow(2).sum(dim=-1) + 1e-10)
-    d_hr = torch.sqrt((head - kr).pow(2).sum(dim=-1) + 1e-10)
-    h_hk = 0.5 * (d_hl + d_hr)  # (..., T)
-    dh_dt = (h_hk[..., 1:] - h_hk[..., :-1]).abs() * float(fps)  # [m/s]
-    w_stand = torch.exp(-(dh_dt / 0.08).pow(2))  # ~1 když se výška hlava-koleno nemění
-
-    # 2) Pro každou nohu: když jsou kolena v klidu a kotníky se hýbou, nebo při stání rozdíl pohybu kolen a nohou
-    tot = kp3d.new_zeros(())
-    for knee_p, ankle_p in ((kl, al), (kr, ar)):
-        dk = (knee_p[..., 1:, :] - knee_p[..., :-1, :]) * float(fps)   # [m/s]
-        da = (ankle_p[..., 1:, :] - ankle_p[..., :-1, :]) * float(fps) # [m/s]
-        vk = torch.sqrt(dk.pow(2).sum(dim=-1) + 1e-10)
-        va = torch.sqrt(da.pow(2).sum(dim=-1) + 1e-10)
-        # Brána klidného kolene (~1 když se koleno téměř nehýbe)
-        w_knee_still = torch.exp(-(vk / 0.18).pow(2))
-        # Přebytečný pohyb kotníku oproti kolenu + vektorový rozdíl pohybu nohy vs kolene při stání
-        ex_ankle = torch.relu(va - 1.15 * vk)
-        v_diff_sq = (da - dk).pow(2).sum(dim=-1)
-        tot = tot + (
-            w_stand * ((1.0 + 2.5 * w_knee_still) * ex_ankle.pow(2) + 0.30 * w_knee_still * v_diff_sq)
-        ).mean()
-    return 0.5 * tot
-
-
-def root_rotation_and_pelvis_smoothness_loss_torch(
-    R_root: "torch.Tensor",
-    pel: "torch.Tensor",
-    *,
-    fps: float = 30.0,
-    max_ang_vel_deg_s: float = 160.0,
-    max_pel_acc_mps2: float = 2.0,
-) -> "torch.Tensor":
-    """Pravidlo 11 (`otocka`): tvrdý strop úhlové rychlosti pánve/kořene (`160 °/s`, p95 lidského mocapu),
-    postih úhlového zrychlení `R_rel` a zrychlení pánve `pel_a > 2 m/s²`."""
-    if torch is None or pel.shape[0] < 3:
-        return pel.new_zeros(())
-    fps_f = max(float(fps), 1.0)
-    # Relativní rotace R_rel(t) = R(t)^T @ R(t+1) -> úhel otočení z trace
-    R_rel = torch.matmul(R_root[:-1].transpose(-1, -2), R_root[1:])
-    tr = R_rel[..., 0, 0] + R_rel[..., 1, 1] + R_rel[..., 2, 2]
-    cos_a = ((tr - 1.0) * 0.5).clamp(-1.0 + 1e-6, 1.0 - 1e-6)
-    ang = torch.acos(cos_a)  # (T-1,) [rad]
-    ang_vel_deg_s = ang * (180.0 / float(np.pi) * fps_f)
-    l_vel_cap = torch.relu(ang_vel_deg_s - float(max_ang_vel_deg_s)).pow(2).mean() * 1e-4
-
-    # Úhlové zrychlení (změna rychlosti otočky mezi sousedními snímky)
-    d_ang_acc = (ang[1:] - ang[:-1]) * fps_f
-    l_ang_acc = d_ang_acc.pow(2).mean()
-
-    # Zrychlení pánve pel_a > max_pel_acc_mps2 [m/s²]
-    pel_acc = torch.sqrt((pel[2:] - 2.0 * pel[1:-1] + pel[:-2]).pow(2).sum(dim=-1) + 1e-10) * (fps_f ** 2)
-    l_pel_acc = torch.relu(pel_acc - float(max_pel_acc_mps2)).pow(2).mean() * 0.05
-    return l_vel_cap + 0.35 * l_ang_acc + l_pel_acc
 
 
 def fit_adaptive_3d_joint_splines(
@@ -191,7 +110,7 @@ def smooth_clip_3d_joint_splines(
         raise RuntimeError("PyTorch není dostupný")
     from scipy.spatial.transform import Rotation
     from avatar_one.sdk.core.motion import MotionClip
-    from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
+    from avatar_one.sdk.body.kin import Kin, rotvec_to_R
     from avatar_one.sdk.core.bspline import _bspline_basis, _fit_ctrl
 
     T = int(clip.T)
@@ -471,7 +390,7 @@ def refine_clip_physics(
         raise RuntimeError("PyTorch není dostupný")
     from scipy.spatial.transform import Rotation
     from avatar_one.sdk.core.motion import MotionClip
-    from avatar_one.sdk.nn.kin import Kin
+    from avatar_one.sdk.body.kin import Kin
 
     torch.set_num_threads(4)
     kin = Kin()
@@ -548,7 +467,7 @@ def refine_clip_physics(
             ih_e,
         )
         if use_contour_esc:
-            from avatar_one.sdk.fit.contour_slices import (
+            from avatar_one.sdk.physics.contour_slices import (
                 compute_outer_distance_field,
                 compute_signed_distance_field,
                 keypoint_part_indices,
@@ -714,7 +633,7 @@ def refine_clip_physics(
             ze = pce[..., 2].clamp(min=0.15)
             uve = torch.stack([f_e * pce[..., 0] / ze + cx_e, f_e * pce[..., 1] / ze + cy_e], dim=-1)
             if use_contour_esc and d_out_t is not None and kp_part_t is not None:
-                from avatar_one.sdk.fit.contour_slices import (
+                from avatar_one.sdk.physics.contour_slices import (
                     segment_contour_escape_loss_torch,
                     skeleton_inside_margin_loss_torch,
                 )

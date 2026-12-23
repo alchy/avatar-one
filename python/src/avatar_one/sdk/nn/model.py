@@ -14,6 +14,8 @@ import math
 
 import numpy as np
 
+from avatar_one.sdk.body.constants import BODY, BODY_SEG, BONES, BONE_SEG
+
 N_DOF = 40
 N_KP = 25
 K_HYP = 4
@@ -33,19 +35,6 @@ CAM_IN = (
     "reziduum stabilizace (px/výška)", "poměr stran obrazu",
     "zoom vůči snímku 0 (log)", "posun obrazu x / výška",
     "posun obrazu y / výška", "rotace obrazu vůči snímku 0",
-)
-BONES = (
-    "pánev (šířka kyčlí)", "bederní páteř", "hrudní páteř", "krk", "hlava",
-    "klíční kost (šířka ramen)", "nadloktí", "předloktí", "ruka", "stehno", "holeň", "chodidlo",
-)
-BONE_SEG = (
-    "pelvis", "spine_lower", "spine_upper", "neck", "head", "clavicle",
-    "upperarm", "forearm", "hand", "thigh", "shank", "foot",
-)
-BODY = ("boky", "pas", "hrudník", "krk", "hlava", "nadloktí", "předloktí", "stehno", "lýtko")
-BODY_SEG = (
-    ("pelvis",), ("spine_lower",), ("spine_upper",), ("neck",), ("head",),
-    ("upperarm",), ("forearm",), ("thigh",), ("shank",),
 )
 SURF_LEVELS = (("hrubá: postava", 16), ("střední: svaly, prsa, hýždě", 24), ("jemná: obličej, prsty", 24))
 N_SURF = sum(n for _, n in SURF_LEVELS)  # 64
@@ -187,7 +176,7 @@ def load_checkpoint(ck: dict, device="cpu"):
 def unpack(hyp):
     """hyp (B,T,K,50) → (q, R (…,3,3), logz, ray, conf_logit)."""
     import torch
-    from avatar_one.sdk.nn.kin import rot6d_to_R
+    from avatar_one.sdk.body.kin import rot6d_to_R
 
     rot0 = torch.tensor([1.0, 0.0, 0.0, 0.0, -1.0, 0.0], device=hyp.device, dtype=hyp.dtype)
     q = hyp[..., :N_DOF]

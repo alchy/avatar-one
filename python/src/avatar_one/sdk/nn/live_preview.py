@@ -298,7 +298,7 @@ class LiveIterVisualizer:
         """Vykreslí průběžný stav 2×2 klíčových snímků + konvergenční graf a atomicky uloží PNG + JSON."""
         import cv2
         from avatar_one.sdk.core.dqs_raster import _rasterize_dqs_mesh
-        from avatar_one.sdk.fit.physics_geometry import capsule_self_collision_np
+        from avatar_one.sdk.physics.capsules import capsule_self_collision_np
 
         phase = str(ev.get("phase", "Infer"))
         phase_id = str(ev.get("phase_id", "refine_1"))

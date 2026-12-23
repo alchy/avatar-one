@@ -11,9 +11,13 @@ from typing import Callable, Sequence
 import numpy as np
 import torch
 
+from avatar_one.sdk.body.kin import Kin, rotvec_to_R
 from avatar_one.sdk.core.motion import MotionClip
-from avatar_one.sdk.fit.contour_slices import exp_frame_aggregate
-from avatar_one.sdk.fit.physics_losses import (
+from avatar_one.sdk.nn import losses as L
+from avatar_one.sdk.nn import model as FN
+from avatar_one.sdk.nn.refine import _posture_prior_losses, _vertical_balance_loss, clean_detections
+from avatar_one.sdk.physics.contour_slices import exp_frame_aggregate
+from avatar_one.sdk.physics.losses import (
     capsule_self_collision_np,
     capsule_self_collision_torch,
     com_lateral_centering_loss_torch,
@@ -24,10 +28,6 @@ from avatar_one.sdk.fit.physics_losses import (
     standing_knee_ankle_loss_torch,
     weighted_wrist_instability_loss_torch,
 )
-from avatar_one.sdk.nn import losses as L
-from avatar_one.sdk.nn import model as FN
-from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
-from avatar_one.sdk.nn.refine import _posture_prior_losses, _vertical_balance_loss, clean_detections
 
 
 def prepare_clip_inputs(

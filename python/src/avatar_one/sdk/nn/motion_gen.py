@@ -7,7 +7,7 @@ ze spojitých ovládacích parametrů `controls = (walk_speed, turn_rate, arm_l,
   - `arm_l`, `arm_r`: zvednutí levé / pravé paže (`-1` podél těla .. `+1` nad hlavou)
   - `phase`: periodická fáze kroku (rad, kódovaná jako `sin(phase), cos(phase)` bez švu na `2π`)
 
-Trénink i generování využívají sdílené fyzikální ztráty ze `sdk.fit.physics_losses`:
+Trénink i generování využívají sdílené fyzikální ztráty ze `sdk.physics.losses`:
   - `capsule_self_collision_torch` (nulové protínání končetin a trupu)
   - `footprint_map_loss_torch` (čistá mapa chůze bez prokluzu a chaotického křížení)
 """
@@ -24,8 +24,10 @@ import torch
 import torch.nn as nn
 from scipy.spatial.transform import Rotation
 
+from avatar_one.sdk.body.kin import Kin, rotvec_to_R
 from avatar_one.sdk.core.motion import MotionClip
-from avatar_one.sdk.fit.physics_losses import (
+from avatar_one.sdk.nn import model as FN
+from avatar_one.sdk.physics.losses import (
     capsule_self_collision_np,
     capsule_self_collision_torch,
     extract_footprints_and_loss_np,
@@ -33,8 +35,6 @@ from avatar_one.sdk.fit.physics_losses import (
     head_feet_pelvis_shoulder_coupling_loss_torch,
     standing_knee_ankle_loss_torch,
 )
-from avatar_one.sdk.nn import model as FN
-from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
 
 
 def _encode_controls(controls: torch.Tensor) -> torch.Tensor:

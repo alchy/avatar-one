@@ -14,13 +14,13 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from avatar_one.sdk.fit.contour_slices import (
+from avatar_one.sdk.physics.contour_slices import (
     compute_signed_distance_field,
     exp_frame_aggregate,
     part_and_slice_contour_loss_torch,
     vertex_part_indices,
 )
-from avatar_one.sdk.fit.physics_losses import (
+from avatar_one.sdk.physics.losses import (
     capsule_self_collision_torch,
     weighted_wrist_instability_loss_torch,
 )
@@ -47,7 +47,7 @@ from avatar_one.sdk.nn.foot_turn_anchors import (
     resolve_floor_gate,
     yaw_rate_and_accel_loss,
 )
-from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
+from avatar_one.sdk.body.kin import Kin, rotvec_to_R
 from avatar_one.sdk.nn.masks import complete_mask_missing_limbs
 from avatar_one.sdk.nn import model as FN
 from avatar_one.sdk.nn.yaw_explore import YawExploreConfig, YawSplit, hpx_from_obs, segment_stats, twist_settings, yaw_sweep_apply
