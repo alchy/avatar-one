@@ -395,17 +395,10 @@ def load_motion_control_net(ckpt_path: str | os.PathLike, device: str = "cpu") -
 
 
 def find_default_motion_gen_checkpoint(ckpt_path: str | os.PathLike | None = None) -> pathlib.Path | None:
-    """Najde výchozí checkpoint `motion_gen.pt`."""
-    if ckpt_path and pathlib.Path(ckpt_path).is_file():
-        return pathlib.Path(ckpt_path)
-    repo = pathlib.Path(__file__).resolve().parents[5]
-    for c in (
-        repo / "data" / "models" / "motion_gen.pt",
-        repo / "data" / "derived" / "editor" / "motion_gen.pt",
-    ):
-        if c.is_file():
-            return c
-    return None
+    """Najde výchozí checkpoint `motion_gen.pt` přes `avatar_one.sdk.core.paths`."""
+    from avatar_one.sdk.core.paths import find_motion_gen_checkpoint
+
+    return find_motion_gen_checkpoint(ckpt_path)
 
 
 def _biomechanical_gait_prior(

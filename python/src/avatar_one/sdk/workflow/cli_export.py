@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import pathlib
 
+from avatar_one.sdk.core.paths import REPO_ROOT, clip_meta_search_roots
 from avatar_one.sdk.workflow import emit_event
 
-REPO = pathlib.Path(__file__).resolve().parents[5]
+REPO = REPO_ROOT
 from avatar_one.sdk.workflow.cli_helpers import (
     _build_cameras_and_kp2d,
     _default_template,
@@ -38,10 +39,7 @@ def _cmd_import_video(args) -> int:
 
     # Registrujeme video do clips_index.json (pokud už není, přidáme jako 'imported')
     idx_path = pathlib.Path(args.out) if getattr(args, "out", "") else (REPO / "data" / "derived" / "editor" / "clips_index.json")
-    idx = scan_available_clips([
-        REPO / "data" / "derived",
-        REPO.parent / "ithaca-avatar3" / "data" / "derived" / "avatar" / "meta",
-    ])
+    idx = scan_available_clips(clip_meta_search_roots(REPO))
     v_abs = str(vp.resolve())
     extracted: dict | None = None
     if getattr(args, "extract", False):

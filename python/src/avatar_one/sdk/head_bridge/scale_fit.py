@@ -87,16 +87,13 @@ def compute_volume_prior_scale(
 
 
 def find_gt_masks_for_arrays(arrays_path: pathlib.Path | str) -> pathlib.Path | None:
-    """Najde odpovídající `masks.npz` pro daný `arrays.npz` (např. v `ithaca-avatar4/data/nn/real/<video>/`)."""
+    """Najde odpovídající `masks.npz` pro daný `arrays.npz` přes `avatar_one.sdk.core.paths`."""
+    from avatar_one.sdk.core.paths import mask_cache_candidates
+
     ap = pathlib.Path(arrays_path).resolve()
     # Typicky .../meta/<video_name>/segments/<seg>.arrays.npz
     video_name = ap.parent.parent.name if ap.parent.name == "segments" else ap.parent.name
-    roots = [
-        pathlib.Path("/Users/j/Projects/ithaca-avatar4/data/nn/real"),
-        pathlib.Path("/Users/j/Projects/avatar-one/data/nn/real"),
-    ]
-    for r in roots:
-        cand = r / video_name / "masks.npz"
+    for cand in mask_cache_candidates(video_name):
         if cand.is_file():
             return cand
     return None

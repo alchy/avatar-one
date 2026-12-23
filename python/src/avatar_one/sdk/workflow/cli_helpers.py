@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import pathlib
 
-REPO = pathlib.Path(__file__).resolve().parents[5]
+from avatar_one.sdk.core.paths import REPO_ROOT
+
+REPO = REPO_ROOT
 
 
 def _default_template():

@@ -14,6 +14,7 @@ import numpy as np
 from avatar_one.sdk.core.camera import Camera
 from avatar_one.sdk.core.kinematics import keypoints_batch
 from avatar_one.sdk.core.motion import MotionClip
+from avatar_one.sdk.core.paths import DEFAULT_SPECIES_TEMPLATE, REPO_ROOT as _REPO_ROOT
 from avatar_one.sdk.core.species import Template, load_template
 
 from .motion_quality import (
@@ -37,11 +38,9 @@ from .silhouette_metrics import (
     slice_metrics,
 )
 
-_REPO_ROOT = pathlib.Path(__file__).resolve().parents[6]
-
 
 def _default_template() -> Template:
-    return load_template(_REPO_ROOT / "templates" / "species" / "human-ragdoll.json")
+    return load_template(DEFAULT_SPECIES_TEMPLATE)
 
 
 def _clean_num(val, default: float = 0.0) -> float:

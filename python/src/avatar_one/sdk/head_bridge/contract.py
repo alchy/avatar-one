@@ -9,7 +9,7 @@ import numpy as np
 
 @dataclass(frozen=True)
 class HeadBankInfo:
-    """Metadata jedné objevené banky hlavy (`assets/default_head` nebo `/Users/j/AvatarBanks/<avatar>`)."""
+    """Metadata jedné objevené banky hlavy (`assets/default_head` nebo `$AVATAR_BANKS_DIR/<avatar>`)."""
 
     id: str
     name: str

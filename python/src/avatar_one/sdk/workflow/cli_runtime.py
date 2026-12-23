@@ -7,6 +7,7 @@ import pathlib
 import sys
 
 from avatar_one.sdk import VERSION
+from avatar_one.sdk.core.paths import REPO_ROOT, clip_meta_search_roots
 from avatar_one.sdk.workflow import emit_event
 from avatar_one.sdk.workflow.cli_helpers import (
     _default_template,
@@ -14,7 +15,7 @@ from avatar_one.sdk.workflow.cli_helpers import (
     _make_demo_clip,
 )
 
-_DEFAULT_REPO = pathlib.Path(__file__).resolve().parents[5]
+_DEFAULT_REPO = REPO_ROOT
 REPO = _DEFAULT_REPO
 
 
@@ -132,14 +133,7 @@ def _cmd_scan_clips(args) -> int:
     from avatar_one.sdk.runtime.preview import scan_available_clips
 
     repo = _get_repo()
-    roots = []
-    if args.root:
-        roots.append(pathlib.Path(args.root))
-    else:
-        roots.extend([
-            repo / "data" / "derived",
-            repo.parent / "ithaca-avatar3" / "data" / "derived" / "avatar" / "meta",
-        ])
+    roots = [pathlib.Path(args.root)] if args.root else clip_meta_search_roots(repo)
     index = scan_available_clips(roots)
     if args.out:
         out_p = pathlib.Path(args.out)

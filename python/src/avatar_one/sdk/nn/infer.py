@@ -304,33 +304,10 @@ def load_body_shape(
 
 
 def find_default_checkpoint(ckpt_path: str | os.PathLike | None = None) -> pathlib.Path | None:
-    """Dohledá checkpoint FitNet: explicitní cesta → AVATAR_ONE_FITNET_CKPT → data/models/m2s.pt →
-    ../ithaca-avatar4/data/nn/ckpt/m2s.pt (s fallbackem na m2r.pt)."""
-    if ckpt_path is not None and str(ckpt_path).strip():
-        p = pathlib.Path(ckpt_path)
-        if p.is_file():
-            return p
-    env_p = os.environ.get("AVATAR_ONE_FITNET_CKPT", "").strip()
-    if env_p:
-        p = pathlib.Path(env_p)
-        if p.is_file():
-            return p
-    repo = pathlib.Path(__file__).resolve().parents[5]
-    candidates = [
-        repo / "data" / "derived" / "editor" / "fitnet_teacher.pt",
-        repo / "data" / "models" / "fitnet_teacher.pt",
-    ]
-    for name in ("m2s.pt", "m2r.pt"):
-        candidates.extend([
-            repo / "data" / "models" / name,
-            repo.parent / "ithaca-avatar4" / "data" / "nn" / "ckpt" / name,
-            repo.parent.parent / "ithaca-avatar4" / "data" / "nn" / "ckpt" / name,
-            pathlib.Path.home() / "Projects" / "ithaca-avatar4" / "data" / "nn" / "ckpt" / name,
-        ])
-    for c in candidates:
-        if c.is_file():
-            return c
-    return None
+    """Dohledá checkpoint FitNet přes jednotný resolver `avatar_one.sdk.core.paths.find_fitnet_checkpoint`."""
+    from avatar_one.sdk.core.paths import find_fitnet_checkpoint
+
+    return find_fitnet_checkpoint(ckpt_path)
 
 
 def _find_coarse_rig() -> pathlib.Path | None:

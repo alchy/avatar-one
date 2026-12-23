@@ -6,6 +6,7 @@ import json
 import pathlib
 import sys
 
+from avatar_one.sdk.core.paths import REPO_ROOT, find_clip_arrays, find_video_for_meta, find_warm_start_npz
 from avatar_one.sdk.workflow import emit_event
 from avatar_one.sdk.workflow.cli_helpers import (
     _build_cameras_and_kp2d,
@@ -14,7 +15,7 @@ from avatar_one.sdk.workflow.cli_helpers import (
     _make_demo_clip,
 )
 
-_DEFAULT_REPO = pathlib.Path(__file__).resolve().parents[5]
+_DEFAULT_REPO = REPO_ROOT
 REPO = _DEFAULT_REPO
 
 
@@ -33,7 +34,6 @@ def _cmd_fit_motion(args) -> int:
     import numpy as np
     from avatar_one.sdk.core.motion import load_a4_warm_start
     from avatar_one.sdk.fit.spacetime import KinematicModel, SpaceTimeConfig, solve_spacetime
-    from avatar_one.sdk.runtime.preview import _find_video_for_meta
 
     repo = _get_repo()
     tpl = _default_template()
@@ -50,9 +50,7 @@ def _cmd_fit_motion(args) -> int:
     if (ws_path is None or not ws_path.is_file()) and npz_path is not None and npz_path.is_file():
         meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
         seg_id = npz_path.name.replace(".arrays.npz", "")
-        cand_ws = repo.parent / "ithaca-avatar4" / "data" / "export" / "a3" / "nn" / meta_dir.name / f"{seg_id}.nn.npz"
-        if cand_ws.is_file():
-            ws_path = cand_ws
+        ws_path = find_warm_start_npz(meta_dir.name, seg_id, repo_root=repo)
     if ws_path is not None and ws_path.is_file():
         ws = load_a4_warm_start(ws_path, clip.frames, np.eye(3), np.zeros(3), 0.0)
         if ws is not None and ws["q"].shape == q_init.shape:
@@ -68,7 +66,7 @@ def _cmd_fit_motion(args) -> int:
     v_found = None
     if npz_path is not None and npz_path.is_file():
         meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
-        v_found = _find_video_for_meta(meta_dir, meta_dir.name)
+        v_found = find_video_for_meta(meta_dir, meta_dir.name, repo_root=repo)
         if v_found:
             import cv2
             cap = cv2.VideoCapture(v_found)
@@ -329,12 +327,12 @@ def _cmd_fit_body(args) -> int:
 
     # Fit 3D tvaru DQS meshe (`bone` + `girth`) proti Přesnému obrysu z reálného videa
     bone_opt, girth_opt, shape_metrics = None, None, {}
-    from avatar_one.sdk.runtime.preview import _find_body_rig, _find_video_for_meta, export_clip_preview
+    from avatar_one.sdk.runtime.preview import _find_body_rig, export_clip_preview
     rig_p = _find_body_rig()
     v_found = ""
     if npz_path is not None and npz_path.is_file():
         meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
-        v_found = _find_video_for_meta(meta_dir, meta_dir.name)
+        v_found = find_video_for_meta(meta_dir, meta_dir.name, repo_root=repo)
     if rig_p is not None and v_found and pathlib.Path(v_found).is_file():
         import cv2
         from avatar_one.sdk.fit.body_shape import fit_dqs_body_shape
@@ -429,7 +427,7 @@ def _cmd_bake_body(args) -> int:
     import cv2
     import numpy as np
     from avatar_one.sdk.fit.texture.body_bake import bake_body_texture, generate_body_bump_map
-    from avatar_one.sdk.runtime.preview import _find_base_rig, _find_video_for_meta, resolve_body_shape
+    from avatar_one.sdk.runtime.preview import _find_base_rig, resolve_body_shape
 
     repo = _get_repo()
     tpl = _default_template()
@@ -437,14 +435,16 @@ def _cmd_bake_body(args) -> int:
     if rig is None:
         emit_event("bake.error", "error", 1.0, "nenalezen base_rig.npz")
         return 1
-    npz_path = pathlib.Path(args.arrays) if args.arrays else (
-        repo.parent / "ithaca-avatar3" / "data" / "derived" / "avatar" / "meta" / "101-shortclip-pose-mode" / "segments" / "0-105.arrays.npz"
+    npz_path = (
+        pathlib.Path(args.arrays)
+        if args.arrays
+        else find_clip_arrays("101-shortclip-pose-mode/segments/0-105.arrays.npz", repo_root=repo)
     )
     if not npz_path.is_file():
         emit_event("bake.error", "error", 1.0, f"chybí arrays.npz: {npz_path}")
         return 1
     meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
-    v_found = args.video or _find_video_for_meta(meta_dir, meta_dir.name)
+    v_found = args.video or find_video_for_meta(meta_dir, meta_dir.name, repo_root=repo)
     if not v_found or not pathlib.Path(v_found).is_file():
         emit_event("bake.error", "error", 1.0, "nenalezeno zdrojové video pro UV bake")
         return 1

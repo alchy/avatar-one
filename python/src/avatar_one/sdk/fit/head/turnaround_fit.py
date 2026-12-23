@@ -542,6 +542,11 @@ def load_head_template_obj(obj_path: str | pathlib.Path) -> tuple[np.ndarray, np
 def resolve_default_head_template(repo_root: pathlib.Path) -> pathlib.Path | None:
     """Locate an existing head_template.npz or auto-build and cache it from a real OBJ head mesh."""
     import json
+    from avatar_one.sdk.core.paths import env_file, head_template_obj_candidates
+
+    ep = env_file("AVATAR_ONE_HEAD_TEMPLATE")
+    if ep is not None and ep.suffix.lower() == ".npz":
+        return ep
 
     cache_npz = repo_root / "data" / "derived" / "editor" / "head_template.npz"
     if cache_npz.is_file():
@@ -554,12 +559,7 @@ def resolve_default_head_template(repo_root: pathlib.Path) -> pathlib.Path | Non
         if p.is_file():
             return p
 
-    candidates_obj = [
-        pathlib.Path("/Users/j/AvatarBanks/011-model-intro_hlava/head.obj"),
-        pathlib.Path("/Users/j/AvatarBanks/112-video-test_hlava/head.obj"),
-        pathlib.Path("/Users/j/AvatarBanks/199-china/head.obj"),
-    ]
-    for obj_p in candidates_obj:
+    for obj_p in head_template_obj_candidates(repo_root):
         if obj_p.is_file():
             pos, tris, lm, uv = load_head_template_obj(obj_p)
             cache_npz.parent.mkdir(parents=True, exist_ok=True)

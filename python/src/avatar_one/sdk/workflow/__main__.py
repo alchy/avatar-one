@@ -10,6 +10,7 @@ import argparse
 import pathlib
 
 from avatar_one.sdk import VERSION
+from avatar_one.sdk.core.paths import REPO_ROOT
 from avatar_one.sdk.workflow.cli_export import (
     _cmd_export_glb,
     _cmd_export_video,
@@ -48,7 +49,7 @@ from avatar_one.sdk.workflow.cli_runtime import (
     _cmd_scan_clips,
 )
 
-REPO = pathlib.Path(__file__).resolve().parents[5]
+REPO = REPO_ROOT
 
 
 def main() -> None:

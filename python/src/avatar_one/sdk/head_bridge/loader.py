@@ -7,21 +7,21 @@ v hlavičkách `*.artifact.json`.
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 from typing import Any
 
 import numpy as np
 
+from avatar_one.sdk.core.paths import (
+    avatar_banks_root as _avatar_banks_root,
+    default_head_bank_dir as _default_head_bank_dir,
+)
 from avatar_one.sdk.head_bridge.contract import HeadBankInfo, HeadPack
 
 
 def default_avatar_banks_root() -> pathlib.Path:
     """Vrátí kořenovou složku AvatarBanks z `AVATAR_BANKS_DIR` s fallbackem na `$HOME/AvatarBanks`."""
-    env = os.environ.get("AVATAR_BANKS_DIR", "").strip()
-    if env:
-        return pathlib.Path(env).expanduser()
-    return pathlib.Path.home() / "AvatarBanks"
+    return _avatar_banks_root()
 
 
 DEFAULT_AVATAR_BANKS_ROOT = default_avatar_banks_root()
@@ -30,10 +30,7 @@ _UNSET = object()
 
 def default_head_bank_dir(repo_root: pathlib.Path | None = None) -> pathlib.Path:
     """Vrátí cestu k výchozí základní hlavě přímo v repu (`assets/default_head/`)."""
-    if repo_root is None:
-        # python/src/avatar_one/sdk/head_bridge/loader.py -> parents[5] == repo root
-        repo_root = pathlib.Path(__file__).resolve().parents[5]
-    return pathlib.Path(repo_root) / "assets" / "default_head"
+    return _default_head_bank_dir(repo_root)
 
 
 def _unpack_typed_array(obj: Any) -> np.ndarray:

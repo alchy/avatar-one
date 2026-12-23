@@ -1,7 +1,7 @@
 """Čistá extrakce masek popředí pro libovolná (i ne-studiová) videa bez vazeb na starý kód.
 
 3-vrstvý pipeline v `extract_foreground_masks(video_path, frames, ...)`:
-  1. Okamžitá cache (`masks.npz` / `outline.npz` v `cache_dir`, `data/masks/<video>/` nebo `ithaca-avatar4/data/nn/real/<video>/`).
+  1. Okamžitá cache (`masks.npz` / `outline.npz` v `cache_dir`, `data/masks/<video>/` nebo externí keši z `core.paths`).
   2. Přímá ONNX inference `u2net_human_seg.onnx` přes `onnxruntime` (funguje na libovolném rušném pozadí bez balíčku `rembg`).
   3. OpenCV fallback: přesný ořez jednolitého pozadí (`bg_std < 20`) nebo GrabCut s volitelnou `hint_mask`.
 
@@ -74,19 +74,9 @@ def find_mask_cache(
     require_fresh: bool = False,
 ) -> pathlib.Path | None:
     """Najde předpočítaný `masks.npz` pro `video_stem` (upřednostní aktuální `ver >= MASK_CACHE_VER`)."""
-    repo = pathlib.Path(__file__).resolve().parents[5]
-    cands: list[pathlib.Path] = []
-    if cache_dir:
-        cd = pathlib.Path(cache_dir)
-        cands.extend([cd / "masks.npz", cd / video_stem / "masks.npz"])
-    cands.extend([
-        repo / "data" / "masks" / video_stem / "masks.npz",
-        repo / "data" / "derived" / "masks" / video_stem / "masks.npz",
-        repo.parent / "ithaca-avatar4" / "data" / "nn" / "real" / video_stem / "masks.npz",
-        repo.parent.parent / "ithaca-avatar4" / "data" / "nn" / "real" / video_stem / "masks.npz",
-        pathlib.Path.home() / "Projects" / "ithaca-avatar4" / "data" / "nn" / "real" / video_stem / "masks.npz",
-    ])
-    existing = [p for p in cands if p.is_file()]
+    from avatar_one.sdk.core.paths import mask_cache_candidates
+
+    existing = [p for p in mask_cache_candidates(video_stem, cache_dir=cache_dir) if p.is_file()]
     for p in existing:
         if mask_cache_is_fresh(p):
             return p
@@ -96,25 +86,10 @@ def find_mask_cache(
 
 
 def find_u2net_onnx(onnx_path: str | os.PathLike | None = None) -> pathlib.Path | None:
-    """Najde ONNX model `u2net_human_seg.onnx`."""
-    if onnx_path and pathlib.Path(onnx_path).is_file():
-        return pathlib.Path(onnx_path)
-    env_p = os.environ.get("AVATAR_ONE_U2NET_ONNX", "").strip()
-    if env_p and pathlib.Path(env_p).is_file():
-        return pathlib.Path(env_p)
-    repo = pathlib.Path(__file__).resolve().parents[5]
-    cands = [
-        repo / "data" / "models" / "u2net_human_seg.onnx",
-        repo.parent / "ithaca-avatar4" / "data" / "ext" / "rembg" / "models" / "u2net_human_seg" / "u2net_human_seg.onnx",
-        repo.parent.parent / "ithaca-avatar4" / "data" / "ext" / "rembg" / "models" / "u2net_human_seg" / "u2net_human_seg.onnx",
-        pathlib.Path.home() / "Projects" / "ithaca-avatar4" / "data" / "ext" / "rembg" / "models" / "u2net_human_seg" / "u2net_human_seg.onnx",
-        pathlib.Path.home() / ".rembg" / "models" / "u2net_human_seg" / "u2net_human_seg.onnx",
-        pathlib.Path.home() / ".u2net" / "u2net_human_seg.onnx",
-    ]
-    for p in cands:
-        if p.is_file():
-            return p
-    return None
+    """Najde ONNX model `u2net_human_seg.onnx` přes `avatar_one.sdk.core.paths`."""
+    from avatar_one.sdk.core.paths import find_u2net_onnx_model
+
+    return find_u2net_onnx_model(onnx_path)
 
 
 def _clean_largest_component(mask_u8: np.ndarray, close_ksize: int = 3) -> np.ndarray:
@@ -459,12 +434,13 @@ def extract_foreground_masks(
     # Uložíme/sloučíme nově spočítané masky s aktuální MASK_CACHE_VER (zastaralé ver < MASK_CACHE_VER se neslučují)
     if newly_computed and (session is not None or cache_dir is not None):
         try:
-            repo = pathlib.Path(__file__).resolve().parents[5]
+            from avatar_one.sdk.core.paths import data_dir
+
             cd_p = pathlib.Path(cache_dir) if cache_dir else None
             if cd_p is not None:
                 local_cache = (cd_p / stem / "masks.npz") if (cd_p / stem / "masks.npz").is_file() else (cd_p / "masks.npz")
             else:
-                local_cache = repo / "data" / "masks" / stem / "masks.npz"
+                local_cache = data_dir() / "masks" / stem / "masks.npz"
             local_cache.parent.mkdir(parents=True, exist_ok=True)
             merged: dict[int, np.ndarray] = {}
             if local_cache.is_file() and mask_cache_is_fresh(local_cache):

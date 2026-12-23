@@ -103,3 +103,46 @@ def test_anti_monolith_line_limits() -> None:
             violations.append(f"{rel}: {n_lines} řádků (limit {limit})")
 
     assert not violations, f"Překročen anti-monolit limit řádků: {violations}"
+
+
+FORBIDDEN_EXTERNAL_PATH_SUBSTRINGS: tuple[str, ...] = (
+    "/Users/",
+    "/home/",
+    "ithaca-avatar3",
+    "ithaca-avatar4",
+)
+
+
+def _docstring_constant_ids(tree: ast.AST) -> set[int]:
+    """Vrátí `id(node)` všech AST `Constant(str)`, které tvoří docstring modulu, třídy nebo funkce."""
+    doc_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if (
+                node.body
+                and isinstance(node.body[0], ast.Expr)
+                and isinstance(node.body[0].value, ast.Constant)
+                and isinstance(node.body[0].value.value, str)
+            ):
+                doc_ids.add(id(node.body[0].value))
+    return doc_ids
+
+
+def test_no_hardcoded_external_paths_outside_core_paths() -> None:
+    """Mimo `sdk/core/paths.py` nesmí žádný nedocstringový řetězcový literál obsahovat externí cesty ani sesterská repa."""
+    allowed_rel = "sdk/core/paths.py"
+    violations: list[str] = []
+
+    for fp in sorted(PKG_ROOT.rglob("*.py")):
+        rel = fp.relative_to(PKG_ROOT).as_posix()
+        if rel == allowed_rel:
+            continue
+        tree = ast.parse(fp.read_text(encoding="utf-8"), filename=str(fp))
+        doc_ids = _docstring_constant_ids(tree)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
+                for forbidden in FORBIDDEN_EXTERNAL_PATH_SUBSTRINGS:
+                    if forbidden in node.value:
+                        violations.append(f"{rel}:{node.lineno} obsahuje {forbidden!r} v {node.value!r}")
+
+    assert not violations, f"Pevné externí cesty mimo sdk/core/paths.py: {violations}"

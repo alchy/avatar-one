@@ -6,6 +6,7 @@ import json
 import pathlib
 import sys
 
+from avatar_one.sdk.core.paths import REPO_ROOT, find_video_for_meta
 from avatar_one.sdk.workflow import emit_event
 from avatar_one.sdk.workflow.cli_helpers import (
     _build_cameras_and_kp2d,
@@ -14,7 +15,7 @@ from avatar_one.sdk.workflow.cli_helpers import (
     _make_demo_clip,
 )
 
-_DEFAULT_REPO = pathlib.Path(__file__).resolve().parents[5]
+_DEFAULT_REPO = REPO_ROOT
 REPO = _DEFAULT_REPO
 
 
@@ -110,7 +111,6 @@ def _compute_dqs_vertices_for_clip(clip) -> tuple["object | None", "object | Non
 def _cmd_motion_metrics(args) -> int:
     from avatar_one.sdk.fit.metrics import evaluate_motion_clip
     from avatar_one.sdk.nn import find_default_checkpoint, infer_on_arrays
-    from avatar_one.sdk.runtime.preview import _find_video_for_meta
 
     tpl = _default_template()
     npz_arg = getattr(args, "arrays", "") or ""
@@ -129,7 +129,7 @@ def _cmd_motion_metrics(args) -> int:
         meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
         video_stem = meta_dir.name
         if not video_path:
-            video_path = _find_video_for_meta(meta_dir, video_stem)
+            video_path = find_video_for_meta(meta_dir, video_stem, repo_root=_get_repo())
 
     clip_label = f"{video_stem}/{npz_path.stem}" if (video_stem and npz_path) else (npz_path.stem if npz_path else "demo")
     mode_tag = "existing" if use_existing else f"infer(refine={refine_steps},sil={silhouette_steps})"

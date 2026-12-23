@@ -7,10 +7,11 @@ import pathlib
 import numpy as np
 import torch
 
+from avatar_one.sdk.core.paths import DEFAULT_SPECIES_TEMPLATE
 from avatar_one.sdk.core.species import load_template
 from avatar_one.sdk.nn.model import BODY_SEG, BONE_SEG
 
-DEFAULT_TEMPLATE = pathlib.Path(__file__).resolve().parents[5] / "templates" / "species" / "human-ragdoll.json"
+DEFAULT_TEMPLATE = DEFAULT_SPECIES_TEMPLATE
 
 
 def _base(name: str) -> str:

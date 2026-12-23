@@ -11,11 +11,10 @@ import subprocess
 import sys
 from urllib.parse import unquote, urlparse
 
+from avatar_one.sdk.core.paths import REPO_ROOT
 from avatar_one.web.data import collect_clips, collect_status
 from avatar_one.web.jobs import JobManager, VALID_STEPS
 from avatar_one.web.ui import render_studio_html
-
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
 _ALLOWED_VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
 _MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
 

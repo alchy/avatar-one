@@ -188,11 +188,13 @@ def test_direct_texture_bake_suppresses_outlier():
 
 def test_head_pose_track_real_export_011_101():
     """Optional integration check when avatar3 meta exports exist locally (read-only)."""
+    from avatar_one.sdk.core.paths import find_clip_arrays
+
     for rel in (
-        "/Users/j/Projects/ithaca-avatar3/data/derived/avatar/meta/011-model-intro/segments/1224-1368.arrays.npz",
-        "/Users/j/Projects/ithaca-avatar3/data/derived/avatar/meta/101-shortclip-pose-mode/segments/0-105.arrays.npz",
+        "011-model-intro/segments/1224-1368.arrays.npz",
+        "101-shortclip-pose-mode/segments/0-105.arrays.npz",
     ):
-        p = pathlib.Path(rel)
+        p = find_clip_arrays(rel)
         if not p.is_file():
             continue
         ht = HeadPoseTrack.from_arrays_npz(p)

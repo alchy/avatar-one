@@ -6,9 +6,10 @@ import json
 import pathlib
 
 from avatar_one.sdk.contracts import HEAD_SUMMARY_FORMAT
+from avatar_one.sdk.core.paths import REPO_ROOT
 from avatar_one.sdk.workflow import emit_event
 
-REPO = pathlib.Path(__file__).resolve().parents[5]
+REPO = REPO_ROOT
 
 
 def _cmd_fit_head(args) -> int:

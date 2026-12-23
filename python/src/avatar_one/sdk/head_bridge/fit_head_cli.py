@@ -16,10 +16,10 @@ import time
 
 import numpy as np
 
+from avatar_one.sdk.core.paths import REPO_ROOT
+
 from .graft import NeckFitParams, stitch_head_pack_to_body
 from .loader import default_head_bank_dir, load_head_pack
-
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[5]
 
 
 def _find_base_rig() -> pathlib.Path:

@@ -6,6 +6,7 @@ import json
 import pathlib
 import sys
 
+from avatar_one.sdk.core.paths import REPO_ROOT
 from avatar_one.sdk.workflow import emit_event
 from avatar_one.sdk.workflow.cli_helpers import (
     _build_cameras_and_kp2d,
@@ -14,7 +15,7 @@ from avatar_one.sdk.workflow.cli_helpers import (
     _make_demo_clip,
 )
 
-_DEFAULT_REPO = pathlib.Path(__file__).resolve().parents[5]
+_DEFAULT_REPO = REPO_ROOT
 REPO = _DEFAULT_REPO
 
 

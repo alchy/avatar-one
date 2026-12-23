@@ -33,4 +33,5 @@ test = [
 packages = ["python/src/avatar_one"]
 
 [tool.pytest.ini_options]
+pythonpath = ["python/src"]
 testpaths = ["python/tests"]

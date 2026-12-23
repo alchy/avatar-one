@@ -20,11 +20,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np
 from PIL import Image, ImageDraw
 
+from avatar_one.sdk.core.paths import DERIVED_DIR, REPO_ROOT
+
 from .graft import NeckFitParams, stitch_head_pack_to_body
 from .loader import default_head_bank_dir, discover_head_banks, load_head_pack
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[5]
-PRESET_PATH = REPO_ROOT / "data" / "derived" / "editor" / "neck_fit_params.json"
+PRESET_PATH = DERIVED_DIR / "editor" / "neck_fit_params.json"
 
 
 def _find_base_rig() -> pathlib.Path:

@@ -11,9 +11,11 @@ import json
 import pathlib
 import time
 
-REPO = pathlib.Path(__file__).resolve().parents[5]
-DEFAULT_CTL_PATH = REPO / "data" / "derived" / "editor" / "ctl.ndjson"
-DEFAULT_STATE_PATH = REPO / "data" / "derived" / "editor" / "ctl_state.json"
+from avatar_one.sdk.core.paths import DERIVED_DIR, REPO_ROOT
+
+REPO = REPO_ROOT
+DEFAULT_CTL_PATH = DERIVED_DIR / "editor" / "ctl.ndjson"
+DEFAULT_STATE_PATH = DERIVED_DIR / "editor" / "ctl_state.json"
 
 
 class EditorController:

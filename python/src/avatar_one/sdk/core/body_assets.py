@@ -4,8 +4,8 @@ Dva druhy rigu:
 
 - **base rig** (`base_rig.npz`): původní 20 191-vrcholová quad DQS síť s per-corner UV (`F`, `uv`, `loop_vert`).
   Je to *vstup* řetězce: přišití hlavy (`head_bridge`), UV bake textury těla, export GLB a náhledy.
-- **final body rig** (`default_body_rig.npz`): nové anatomické tělo (přišité nohy, ruce, zkrácený krk; skripty
-  `splice_*_mesh.py` v `ithaca-avatar4`). Trojúhelníková síť `V/T/W/UV` + hrubá varianta `*_coarse` a `n_body`
+- **final body rig** (`default_body_rig.npz`): nové anatomické tělo (přišité nohy, ruce, zkrácený krk).
+  Trojúhelníková síť `V/T/W/UV` + hrubá varianta `*_coarse` a `n_body`
   (prvních `n_body` vrcholů je tělo, zbytek hlava). Vedle leží ITHM meshe `default_body.bin` a `default_head.bin`.
 
 Pořadí hledání (první existující vyhrává):
@@ -23,8 +23,7 @@ from __future__ import annotations
 import os
 import pathlib
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[5]
-BASE_DIR = REPO_ROOT / "data" / "derived" / "avatar" / "_base"
+from avatar_one.sdk.core.paths import BASE_DIR, MODELS_DIR, REPO_ROOT, env_file
 
 BASE_RIG_NAME = "base_rig.npz"
 BODY_RIG_NAME = "default_body_rig.npz"
@@ -33,15 +32,11 @@ HEAD_BIN_NAME = "default_head.bin"
 
 
 def _env_path(name: str) -> pathlib.Path | None:
-    v = os.environ.get(name, "").strip()
-    if not v:
-        return None
-    p = pathlib.Path(v).expanduser()
-    return p if p.is_file() else None
+    return env_file(name)
 
 
 def base_rig_candidates() -> list[pathlib.Path]:
-    return [BASE_DIR / BASE_RIG_NAME, REPO_ROOT / "data" / "models" / BASE_RIG_NAME]
+    return [BASE_DIR / BASE_RIG_NAME, MODELS_DIR / BASE_RIG_NAME]
 
 
 def body_rig_candidates() -> list[pathlib.Path]:

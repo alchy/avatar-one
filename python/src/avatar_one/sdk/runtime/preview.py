@@ -14,6 +14,7 @@ from avatar_one.sdk.core.camera import Camera
 from avatar_one.sdk.core.dqs_raster import _clip_poly_to_viewport, _rasterize_dqs_mesh
 from avatar_one.sdk.core.kinematics import Pose, keypoint_positions
 from avatar_one.sdk.core.motion import MotionClip
+from avatar_one.sdk.core.paths import REPO_ROOT, find_video_for_meta
 from avatar_one.sdk.core.species import Template
 from avatar_one.sdk.fit.spacetime import KinematicModel
 
@@ -51,20 +52,8 @@ def skeleton_edges(tpl: Template) -> list[list[int]]:
 
 
 def _find_video_for_meta(meta_dir: pathlib.Path, video_name: str, extra_root: pathlib.Path | None = None) -> str:
-    """Najde odpovídající video (.mp4/.mov) pro dané `video_name` v okolních složkách `raw`, `raw/video`, `input`."""
-    cands: list[pathlib.Path] = []
-    for p in list(meta_dir.parents)[:5]:
-        cands.extend([p / "raw", p / "raw" / "video", p / "input"])
-    if extra_root is not None:
-        cands.extend([extra_root / "raw", extra_root / "raw" / "video", extra_root / "input"])
-    for cand_dir in cands:
-        if not cand_dir.is_dir():
-            continue
-        for ext in (".mp4", ".mov", ".MP4", ".MOV", ".mkv"):
-            vp = cand_dir / f"{video_name}{ext}"
-            if vp.is_file():
-                return str(vp.resolve())
-    return ""
+    """Najde odpovídající video (.mp4/.mov) pro dané `video_name` přes `avatar_one.sdk.core.paths`."""
+    return find_video_for_meta(meta_dir, video_name, extra_root=extra_root)
 
 
 def _yaw_only_view_matrix(R_cw: np.ndarray | None) -> np.ndarray:
@@ -109,8 +98,7 @@ def resolve_body_shape(
       3. Canonical path: `<dir>/body/body_shape.json`
       4. Fallbacks: `<dir>/body_shape.json` and `<repo>/out/body_shape.json`
     """
-    repo = pathlib.Path(__file__).resolve().parents[5]
-    ed_default = repo / "data" / "derived" / "editor"
+    ed_default = REPO_ROOT / "data" / "derived" / "editor"
 
     def _try_load(p: pathlib.Path, check_video: bool) -> tuple[np.ndarray | None, np.ndarray | None, pathlib.Path | None]:
         if not p.is_file():
@@ -155,7 +143,7 @@ def resolve_body_shape(
         cands.append(r / "body" / "body_shape.json")
     for r in roots:
         cands.append(r / "body_shape.json")
-    cands.append(repo / "out" / "body_shape.json")
+    cands.append(REPO_ROOT / "out" / "body_shape.json")
 
     seen: set[str] = set()
     for c in cands:
@@ -225,7 +213,7 @@ _PIPELINE_HASH_FILES: tuple[str, ...] = (
 
 def compute_pipeline_fingerprint(repo_root: str | os.PathLike | None = None) -> str:
     """Deterministický 64bit FNV-1a otisk klíčových souborů fit/preview pipeline (shodný s C++ editorem)."""
-    root = pathlib.Path(repo_root) if repo_root else pathlib.Path(__file__).resolve().parents[5]
+    root = pathlib.Path(repo_root) if repo_root else REPO_ROOT
     h = 14695981039346656037
     prime = 1099511628211
     mask64 = (1 << 64) - 1
