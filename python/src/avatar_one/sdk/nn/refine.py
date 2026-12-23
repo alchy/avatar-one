@@ -32,6 +32,21 @@ from avatar_one.sdk.nn.anchor_propagate import (
     silhouette_pose_accept_gate,
     standing_floor_weights,
 )
+from avatar_one.sdk.nn.foot_turn_anchors import (
+    YAW_ACC_LIM_DEG_S2,
+    YAW_LIM_DEG_S,
+    _detect_foot_2d_swing,
+    _detect_foot_anchors,
+    _estimate_full_hpx,
+    _lower_body_visibility,
+    _morph_clean,
+    _normalize_floor_n,
+    _pelvis_yaw_deg_and_rate,
+    boost_swing_foot_weights,
+    compute_depth_scale,
+    resolve_floor_gate,
+    yaw_rate_and_accel_loss,
+)
 from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
 from avatar_one.sdk.nn.masks import complete_mask_missing_limbs
 from avatar_one.sdk.nn import model as FN
@@ -68,6 +83,7 @@ def clean_detections(
     for s in ("l", "r"):
         hip_k = ix.get(f"hip_{s}")
         knee_k = ix.get(f"knee_{s}")
+        ank_k = ix.get(f"ankle_{s}")
         hip_ok = ok[:, hip_k] if hip_k is not None else np.zeros(T, dtype=bool)
         knee_ok = ok[:, knee_k] if knee_k is not None else np.zeros(T, dtype=bool)
         both_missing = (~hip_ok) & (~knee_ok)
@@ -75,11 +91,26 @@ def clean_detections(
             ck = ix.get(cname)
             if ck is not None:
                 ok[:, ck] &= ~both_missing
+        ank_ok = ok[:, ank_k] if ank_k is not None else np.zeros(T, dtype=bool)
+        no_ka = (~knee_ok) & (~ank_ok)
+        for cname in (f"heel_{s}", f"toe_{s}"):
+            ck = ix.get(cname)
+            if ck is not None:
+                ok[:, ck] &= ~no_ka
+        sh_k, elb_k, wri_k, tip_k = ix.get(f"shoulder_{s}"), ix.get(f"elbow_{s}"), ix.get(f"wrist_{s}"), ix.get(f"hand_tip_{s}")
+        sh_ok = ok[:, sh_k] if sh_k is not None else np.zeros(T, dtype=bool)
+        elb_ok = ok[:, elb_k] if elb_k is not None else np.zeros(T, dtype=bool)
+        if wri_k is not None:
+            ok[:, wri_k] &= ~((~sh_ok) & (~elb_ok))
+        if tip_k is not None:
+            ok[:, tip_k] &= ~((~sh_ok) & (~elb_ok))
 
-    # 3) Okrajová halucinace dolních kloubů (~3–4 % od hrany obrazu), pokud chybí rodičovský kloub
+    # 3) Okrajová halucinace dolních kloubů (~3–4 % od hrany obrazu), pokud chybí rodičovský kloub nebo kolabují na spodní hraně
     if has_bounds:
         w_f, h_f = float(img_w), float(img_h)
         mx, my = 0.03 * w_f, 0.04 * h_f
+        m_edge = max(3.0, 0.008 * min(w_f, h_f))
+        on_bot = kp[..., 1] >= (h_f - m_edge)
         near_border = (
             (kp[..., 0] < mx) | (kp[..., 0] > w_f - mx)
             | (kp[..., 1] < my) | (kp[..., 1] > h_f - my)
@@ -87,15 +118,26 @@ def clean_detections(
         for s in ("l", "r"):
             hip_k = ix.get(f"hip_{s}")
             knee_k = ix.get(f"knee_{s}")
+            ank_k = ix.get(f"ankle_{s}")
+            if hip_k is not None:
+                ok[:, hip_k] &= ~on_bot[:, hip_k]
             hip_ok = ok[:, hip_k] if hip_k is not None else np.zeros(T, dtype=bool)
             if knee_k is not None:
-                ok[:, knee_k] &= ~(near_border[:, knee_k] & (~hip_ok))
+                ok[:, knee_k] &= ~(on_bot[:, knee_k] | (near_border[:, knee_k] & (~hip_ok)))
             knee_ok = ok[:, knee_k] if knee_k is not None else np.zeros(T, dtype=bool)
             parent_missing = (~hip_ok) | (~knee_ok)
+            collapsed = (
+                (np.abs(kp[:, ank_k, 1] - kp[:, knee_k, 1]) < 0.03 * h_f)
+                if (ank_k is not None and knee_k is not None)
+                else np.zeros(T, dtype=bool)
+            )
             for cname in (f"ankle_{s}", f"heel_{s}", f"toe_{s}"):
                 ck = ix.get(cname)
                 if ck is not None:
-                    ok[:, ck] &= ~(near_border[:, ck] & parent_missing)
+                    ok[:, ck] &= ~(
+                        (near_border[:, ck] & parent_missing)
+                        | (on_bot[:, ck] & (collapsed | (~knee_ok) | (score[:, ck] < 0.65)))
+                    )
 
     ys = np.where(ok, kp[..., 1], np.nan)
     has_y = np.isfinite(ys).any(axis=1)
@@ -128,105 +170,6 @@ def clean_detections(
 
 
 from avatar_one.sdk.core.bspline import _bspline_basis, _fit_ctrl, _smooth_1d_tridiag, _smooth_R_geodesic
-
-
-def _lower_body_visibility(
-    w_obs: np.ndarray,
-    ix: dict[str, int],
-    uv_obs: np.ndarray | None = None,
-    img_w: float | None = None,
-    img_h: float | None = None,
-    thr: float = 0.35,
-) -> np.ndarray:
-    """Per-frame váha viditelnosti dolní poloviny těla `vis_lower_t ∈ [0, 1]` s jemným vyhlazením pro zoom-in/out."""
-    T = len(w_obs)
-    if T == 0:
-        return np.zeros(0, dtype=np.float32)
-    w = np.asarray(w_obs, dtype=np.float32)
-    valid = w > float(thr)
-    if uv_obs is not None and img_w is not None and img_h is not None and float(img_w) > 0.0 and float(img_h) > 0.0:
-        uv = np.asarray(uv_obs, dtype=np.float32)
-        in_img = (
-            np.isfinite(uv).all(-1)
-            & (uv[..., 0] >= 0.0) & (uv[..., 0] <= float(img_w))
-            & (uv[..., 1] >= 0.0) & (uv[..., 1] <= float(img_h))
-        )
-        valid = valid & in_img
-
-    def _vis(name: str) -> np.ndarray:
-        k = ix.get(name)
-        return valid[:, k].astype(np.float32) if k is not None else np.zeros(T, dtype=np.float32)
-
-    hip_vis = 0.5 * (_vis("hip_l") + _vis("hip_r"))
-    knee_vis = 0.5 * (_vis("knee_l") + _vis("knee_r"))
-    foot_l = np.maximum(np.maximum(_vis("ankle_l"), _vis("heel_l")), _vis("toe_l"))
-    foot_r = np.maximum(np.maximum(_vis("ankle_r"), _vis("heel_r")), _vis("toe_r"))
-    foot_vis = 0.5 * (foot_l + foot_r)
-    vis = np.clip(0.25 * hip_vis + 0.35 * knee_vis + 0.40 * foot_vis, 0.0, 1.0).astype(np.float32)
-    if T >= 5:
-        vp = np.pad(vis, (2, 2), mode="edge")
-        vis = np.convolve(vp, np.ones(5, dtype=np.float32) / 5.0, mode="valid").astype(np.float32)
-    return np.clip(vis, 0.0, 1.0).astype(np.float32)
-
-
-def _estimate_full_hpx(
-    uv_obs: np.ndarray,
-    w_obs: np.ndarray,
-    ix: dict[str, int],
-    img_h: float | None = None,
-) -> np.ndarray:
-    """Per-frame anatomický odhad celkové výšky postavy v pixelech `hpx_t (T,)` i pro oříznuté záběry."""
-    uv = np.asarray(uv_obs, dtype=np.float64)
-    w = np.asarray(w_obs, dtype=np.float64)
-    T = len(uv)
-    if T == 0:
-        return np.zeros(0, dtype=np.float32)
-
-    vis_lower = _lower_body_visibility(w, ix)
-    ys = np.where(w > 0.0, uv[..., 1], np.nan)
-    has_y = np.isfinite(ys).any(axis=1)
-    h_raw = np.full(T, np.nan, dtype=np.float64)
-    if has_y.any():
-        h_raw[has_y] = np.nanmax(ys[has_y], axis=1) - np.nanmin(ys[has_y], axis=1)
-
-    thr = 0.30
-    ish_l, ish_r = ix.get("shoulder_l"), ix.get("shoulder_r")
-    iht, ink = ix.get("head_top"), ix.get("neck")
-    iel_l, iel_r = ix.get("elbow_l"), ix.get("elbow_r")
-
-    h_out = np.full(T, np.nan, dtype=np.float64)
-    for t in range(T):
-        ests: list[float] = []
-        if ish_l is not None and ish_r is not None and w[t, ish_l] > thr and w[t, ish_r] > thr:
-            d_sh = float(np.linalg.norm(uv[t, ish_l] - uv[t, ish_r]))
-            if d_sh > 5.0:
-                ests.append(d_sh / 0.23)
-        if iht is not None and ink is not None and w[t, iht] > thr and w[t, ink] > thr:
-            d_hn = float(np.linalg.norm(uv[t, iht] - uv[t, ink]))
-            if d_hn > 5.0:
-                ests.append(d_hn / 0.17)
-        if ish_l is not None and ish_r is not None and iel_l is not None and iel_r is not None:
-            if w[t, ish_l] > thr and w[t, ish_r] > thr and w[t, iel_l] > thr and w[t, iel_r] > thr:
-                sh_m = 0.5 * (uv[t, ish_l] + uv[t, ish_r])
-                el_m = 0.5 * (uv[t, iel_l] + uv[t, iel_r])
-                d_se = float(np.linalg.norm(sh_m - el_m))
-                if d_se > 5.0:
-                    ests.append(d_se / 0.18)
-        hr = float(h_raw[t]) if np.isfinite(h_raw[t]) and h_raw[t] > 20.0 else np.nan
-        ha = float(np.median(ests)) if ests else np.nan
-        vl = float(vis_lower[t])
-        if np.isfinite(hr) and np.isfinite(ha):
-            h_out[t] = vl * hr + (1.0 - vl) * max(hr, ha)
-        elif np.isfinite(ha):
-            h_out[t] = ha
-        elif np.isfinite(hr):
-            h_out[t] = hr
-
-    fallback = float(np.nanmedian(h_out)) if np.isfinite(h_out).any() else (
-        max(float(img_h) * 0.5, 50.0) if img_h is not None and float(img_h) > 0.0 else 200.0
-    )
-    h_out = np.where(np.isfinite(h_out) & (h_out > 20.0), h_out, max(fallback, 50.0))
-    return np.maximum(h_out, 50.0).astype(np.float32)
 
 
 def solve_root_ls(kp_local: np.ndarray, uv_obs: np.ndarray, w_obs: np.ndarray,
@@ -275,47 +218,6 @@ def solve_root_ls(kp_local: np.ndarray, uv_obs: np.ndarray, w_obs: np.ndarray,
         pel = _smooth_1d_tridiag(pel, lam_smooth)
         pel[:, 2] = np.maximum(pel[:, 2], 0.35)
     return pel
-
-
-def _morph_clean(mask: np.ndarray, min_run: int = 4, max_gap: int = 6) -> np.ndarray:
-    m = mask.astype(bool).copy()
-    T = len(m)
-    if T < 3:
-        return m
-    i = 0
-    while i < T:
-        if not m[i]:
-            j = i
-            while j < T and not m[j]:
-                j += 1
-            if i > 0 and j < T and (j - i) <= max_gap:
-                m[i:j] = True
-            i = j
-        else:
-            i += 1
-    i = 0
-    while i < T:
-        if m[i]:
-            j = i
-            while j < T and m[j]:
-                j += 1
-            if (j - i) < min_run:
-                m[i:j] = False
-            i = j
-        else:
-            i += 1
-    return m
-
-
-def _normalize_floor_n(floor_n: np.ndarray | None) -> np.ndarray:
-    """Normalizuje jednotkový vektor 'nahoru' podlahy v OpenCV souřadnicích kamery (výchozí [0, -1, 0])."""
-    if floor_n is None:
-        return np.array([0.0, -1.0, 0.0], dtype=np.float32)
-    n = np.asarray(floor_n, dtype=np.float32).reshape(3)
-    norm = float(np.linalg.norm(n))
-    if not np.isfinite(norm) or norm < 1e-6:
-        return np.array([0.0, -1.0, 0.0], dtype=np.float32)
-    return (n / norm).astype(np.float32)
 
 
 def _vertical_balance_loss(
@@ -415,98 +317,6 @@ def _posture_prior_losses(
     return l_hip, l_arm, l_twist
 
 
-def _detect_foot_anchors(
-    X0: np.ndarray,
-    ix: dict[str, int],
-    fps: float,
-    contact_prob: np.ndarray | None = None,
-    floor_n: np.ndarray | None = None,
-    lock_standing_horiz: bool = False,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Detekce opory chodidel podél `floor_n` (světové nahoru v OpenCV kameře) s hysterezí.
-
-    Vrací `(target_xyz, w_horiz_pos, w_up, w_vel, standing)` v pořadí `(heel_l, heel_r, toe_l, toe_r)`.
-    Pro stojící snímky s `lock_standing_horiz=False` nepřibíjí chodidla horizontálně k surovému `X0`,
-    ale ukotví jejich výšku k podlaze a rychlost prokluzu, aby se chodidla mohla srovnat pod těžiště.
-    """
-    T = len(X0)
-    fn = _normalize_floor_n(floor_n)
-    fnames = ("heel_l", "heel_r", "toe_l", "toe_r")
-    F = X0[:, [ix[n] for n in fnames]]
-    pel = 0.5 * (X0[:, ix["hip_l"]] + X0[:, ix["hip_r"]])
-
-    vp = np.zeros(T, dtype=np.float32)
-    if T > 1:
-        vp[1:] = np.linalg.norm(np.diff(pel, axis=0), axis=-1) * fps
-        vp[0] = vp[1]
-    k = min(7, T)
-    vps = np.convolve(vp, np.ones(k) / k, mode="same")
-    # Výška podél světového "nahoru" `fn` (vyšší bod = větší h) a horizontální složka kolmá k `fn`
-    F_h = np.einsum("tfi,i->tf", F, fn)  # (T, 4)
-    F_horiz = F - F_h[..., None] * fn[None, None, :]  # (T, 4, 3)
-    standing = _morph_clean((vps < 0.18) & (((pel @ fn) - F_h.min(axis=1)) >= 0.62), min_run=5, max_gap=5)
-
-    vf = np.zeros((T, 4), dtype=np.float32)
-    if T > 1:
-        vf[1:] = np.linalg.norm(np.diff(F_horiz, axis=0), axis=-1) * fps
-        vf[0] = vf[1]
-    if T >= 3:
-        for j in range(4):
-            vf[:, j] = np.convolve(vf[:, j], np.ones(3) / 3, mode="same")
-
-    h_ground = float(np.percentile(F_h.min(axis=1), 5))
-    target = F.copy()
-    w_xz = np.zeros((T, 4), dtype=np.float32)
-    w_y = np.zeros((T, 4), dtype=np.float32)
-    w_vel = np.zeros((T, 4), dtype=np.float32)
-
-    for side_idx in ((0, 2), (1, 3)):
-        f_h = np.minimum(F_h[:, side_idx[0]], F_h[:, side_idx[1]])
-        f_v = np.minimum(vf[:, side_idx[0]], vf[:, side_idx[1]])
-        above_g = f_h - h_ground
-        near_g = above_g < 0.075
-        raw_c = (standing & near_g) | ((~standing) & (above_g < 0.055) & (f_v < 0.65))
-        if contact_prob is not None and len(contact_prob) == T:
-            p_side = np.maximum(contact_prob[:, side_idx[0]], contact_prob[:, side_idx[1]])
-            raw_c = raw_c | ((~standing) & (p_side > 0.65) & (above_g < 0.07) & (f_v < 0.65))
-        c_mask = _morph_clean(raw_c, min_run=3, max_gap=6)
-
-        i = 0
-        while i < T:
-            if not c_mask[i]:
-                i += 1
-                continue
-            j = i
-            while j < T and c_mask[j]:
-                j += 1
-            seg_stand = bool(standing[i:j].mean() >= 0.5)
-            for fi in side_idx:
-                seg_h = F_h[i:j, fi]
-                seg_horiz = F_horiz[i:j, fi]
-                h_med = float(np.median(seg_h))
-                h_anch = h_ground if abs(h_med - h_ground) < 0.06 else h_med
-                w_vel[i:j, fi] = 1.0
-                if seg_stand and not lock_standing_horiz:
-                    # Fáze 1 ve stoje: kotva výšky k rovině podlahy s mírnou vahou, horizontálně volné pro srovnání pod CoM
-                    target[i:j, fi] = seg_horiz + h_anch * fn[None, :]
-                    w_y[i:j, fi] = 0.5
-                    w_xz[i:j, fi] = 0.0
-                else:
-                    w_y[i:j, fi] = 1.0
-                    horiz_med = np.median(seg_horiz, axis=0)
-                    spread = float(np.percentile(np.linalg.norm(seg_horiz - horiz_med, axis=-1), 90))
-                    if spread < 0.09:
-                        target[i:j, fi] = horiz_med[None, :] + h_anch * fn[None, :]
-                        w_xz[i:j, fi] = 0.5 if seg_stand else 1.0
-                    else:
-                        sm_h = _smooth_1d_tridiag(seg_horiz, lam=30.0)
-                        target[i:j, fi] = sm_h + h_anch * fn[None, :]
-                        w_xz[i:j, fi] = 0.4 if seg_stand else 0.6
-            i = j
-
-    return target, w_xz, w_y, w_vel, standing
-
-
 def _standing_floor_weight(
     kp3_np: np.ndarray,
     q_np: np.ndarray,
@@ -567,7 +377,10 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                    on_progress=None,
                    progress_every: int = 10,
                    anchor_init_fn=None, stats: dict | None = None,
-                   yaw_cfg: YawExploreConfig | None = None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+                   yaw_cfg: YawExploreConfig | None = None,
+                   cam: dict | None = None,
+                   yaw_lim_deg_s: float = YAW_LIM_DEG_S,
+                   yaw_acc_lim_deg_s2: float = YAW_ACC_LIM_DEG_S2) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Dvoufázové IK doladění výstupu fit-net nad segmentem → `(q_ref, R_ref, pel_ref)` v OpenCV kameře.
     `yaw_cfg` (výchozí z env `AVATAR_YAW_*`) řídí průzkum yaw kolem páteře; `stats` (out) dostane 2D chyby a yaw metriky."""
     T = len(q_nn)
@@ -577,11 +390,10 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
     ix = {n: i for i, n in enumerate(kin.kp_names)}
     dof_ix = {d.name: i for i, d in enumerate(kin.t.dofs)}
     dev = kin.offset.device
-    fn_np = _normalize_floor_n(floor_n)
+    vis_lower_np = _lower_body_visibility(w_obs, ix, uv_obs=uv_obs, img_w=img_w, img_h=img_h)
+    fn_np, floor_enabled = resolve_floor_gate(cam, floor_n, vis_lower_np, f_t, cy_t, img_h=img_h)
     fn_t = torch.as_tensor(fn_np, dtype=torch.float32, device=dev)
     ycfg = yaw_cfg if yaw_cfg is not None else YawExploreConfig.from_env()
-
-    vis_lower_np = _lower_body_visibility(w_obs, ix, uv_obs=uv_obs, img_w=img_w, img_h=img_h)
     cropped_np = vis_lower_np < 0.5
     any_cropped = bool(cropped_np.any())
     only_leg_idx = [i for i, d_ in enumerate(kin.t.dofs) if d_.name.startswith(("hip_", "knee_", "ankle_"))]
@@ -610,7 +422,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         Rw0, Pw0, sf0 = kin.fk(Rt0, torch.zeros(T, 3, device=dev), qt0, Hh, bt)
         kp_loc0 = (kin.keypoints(Rw0, Pw0, sf0, Hh) - Pw0[:, :1]).cpu().numpy()
 
-    hpx_est_np = _estimate_full_hpx(uv_obs, w_obs, ix, img_h=img_h) if any_cropped else None
+    hpx_est_np = _estimate_full_hpx(uv_obs, w_obs, ix, img_h=img_h, img_w=img_w) if any_cropped else None
     pel_ls = solve_root_ls(kp_loc0, uv_obs, w_obs, f_t, cx_t, cy_t, pel_fallback=pel_nn, lam_smooth=1.5, hpx_arr=hpx_est_np)
     if steps > 0:
         q_init_np, R_sm_np, pel_ls, _pinfo = bidirectional_anchor_warmstart(
@@ -627,15 +439,30 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         Rt0, kp_loc0, pel_ls = yaw_sweep_apply(Rt0, kp_loc0, pel_ls, uv_obs, w_obs, f_t, cx_t, cy_t, hpx_est_np, fn_np, fps, ycfg,
                                                solve_root_ls, pel_nn, stats, kin=kin, qt0=qt0, bt=bt, Hh=Hh)
     X0 = kp_loc0 + pel_ls[:, None, :]
-    floor_w, floor_w_t_np = standing_floor_weights(X0, q_init_np, ix, dof_ix, fn_np, kind=kind, fps=fps)
-    if any_cropped:
-        floor_w_t_np = (floor_w_t_np * vis_lower_np).astype(np.float32)
-        floor_w = float(floor_w * float(np.mean(vis_lower_np)))
+    hpx_arr = hpx_from_obs(uv_obs, w_obs, hpx_est_np)
+    depth_scale = compute_depth_scale(pel_ls, z_ref=4.5)
+    if floor_enabled:
+        floor_w, floor_w_t_np = standing_floor_weights(X0, q_init_np, ix, dof_ix, fn_np, kind=kind, fps=fps)
+        if any_cropped:
+            floor_w_t_np = (floor_w_t_np * vis_lower_np).astype(np.float32)
+            floor_w = float(floor_w * float(np.mean(vis_lower_np)))
+    else:
+        floor_w, floor_w_t_np = 0.0, np.zeros(T, dtype=np.float32)
+    swings_2d, _, _ = _detect_foot_2d_swing(uv_obs, w_obs, ix, hpx_arr=hpx_arr)
+    yaw_deg_np, yaw_dps_s_np = _pelvis_yaw_deg_and_rate(X0, ix, fps, floor_n=fn_np)
+    turning_25_np = np.array(
+        [float(np.max(yaw_deg_np[max(0, t_ - 5):min(T, t_ + 6)]) - np.min(yaw_deg_np[max(0, t_ - 5):min(T, t_ + 6)])) > 25.0 for t_ in range(T)],
+        dtype=bool,
+    ) if T > 2 else np.zeros(T, dtype=bool)
     f_tgt_np, w_xz_np, w_y_np, w_vel_np, standing_np = _detect_foot_anchors(
-        X0, ix, fps, contact_prob=contact_prob, floor_n=fn_np, lock_standing_horiz=False
+        X0, ix, fps, contact_prob=contact_prob, floor_n=fn_np, lock_standing_horiz=False,
+        lower_vis=vis_lower_np, uv_obs=uv_obs, w_obs=w_obs, hpx_arr=hpx_arr,
     )
     if any_cropped:
         w_xz_np, w_y_np, w_vel_np = w_xz_np * vis_lower_np[:, None], w_y_np * vis_lower_np[:, None], w_vel_np * vis_lower_np[:, None]
+    if stats is not None:
+        stats["floor_enabled"] = bool(floor_enabled)
+        stats["depth_scale"] = round(float(depth_scale), 4)
     if steps <= 0:
         return np.asarray(q_init_np, np.float32), np.asarray(R_sm_np, np.float32), pel_ls
 
@@ -662,7 +489,6 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
     ca = torch.as_tensor(cx_t, dtype=torch.float32, device=dev)[:, None]
     da = torch.as_tensor(cy_t, dtype=torch.float32, device=dev)[:, None]
 
-    hpx_arr = hpx_from_obs(uv_obs, w_obs, hpx_est_np)
     hpx_t = torch.as_tensor(hpx_arr, dtype=torch.float32, device=dev)[:, None]
     z0_c = np.maximum(X0[..., 2], 0.1)
     uv0 = np.stack([f_t[:, None] * X0[..., 0] / z0_c + cx_t[:, None], f_t[:, None] * X0[..., 1] / z0_c + cy_t[:, None]], axis=-1)
@@ -703,6 +529,18 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
             w_t_eff[:, ix[fn_]] = w_t_eff[:, ix[fn_]] * (1.0 - 0.85 * good_fit_gate * floor_w * w_xz[:, fi_loc])
         w_t_eff[:, ix["ankle_l"]] = w_t_eff[:, ix["ankle_l"]] * (1.0 - 0.65 * good_fit_gate * floor_w * torch.maximum(w_xz[:, 0], w_xz[:, 2]))
         w_t_eff[:, ix["ankle_r"]] = w_t_eff[:, ix["ankle_r"]] * (1.0 - 0.65 * good_fit_gate * floor_w * torch.maximum(w_xz[:, 1], w_xz[:, 3]))
+    w_t_eff = boost_swing_foot_weights(w_t_eff, w_t, ix, swings_2d, w_xz=w_xz, turning_mask=turning_25_np)
+    raw_still = np.clip((40.0 - yaw_dps_s_np) / 20.0, 0.0, 1.0)
+    w_yaw_still = 1.0 - vis_lower_np * (1.0 - raw_still)
+    w_rot_sm = torch.as_tensor(0.35 + 0.65 * w_yaw_still[1:-1], dtype=torch.float32, device=dev) if T > 2 else None
+    w_q_anc_t = torch.full((T, qt0.shape[1]), 0.05, dtype=torch.float32, device=dev)
+    if len(swings_2d) == 2:
+        for si_, side_s in ((0, "_l"), (1, "_r")):
+            sw_m = swings_2d[si_] | (turning_25_np & (np.maximum(w_xz_np[:, si_], w_xz_np[:, si_ + 2]) <= 1e-4))
+            if sw_m.any():
+                s_cols = [i for i, d_ in enumerate(kin.t.dofs) if d_.name.startswith(("hip_", "knee_", "ankle_")) and d_.name.endswith(side_s)]
+                if s_cols:
+                    w_q_anc_t[np.ix_(sw_m, s_cols)] = 0.008
 
     ih_l, ih_r = ix["hip_l"], ix["hip_r"]
     is_l, is_r = ix["shoulder_l"], ix["shoulder_r"]
@@ -710,16 +548,8 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
     cs = torch.minimum(torch.minimum(w_t[:, ih_l], w_t[:, ih_r]), torch.minimum(w_t[:, is_l], w_t[:, is_r]))
     side_mask = (cs > 0.4) & (wo.abs() > 0.08 * hpx_t[:, 0])
     side_sign = torch.sign(wo)
-    yaw_lim_rad_s = math.radians(260.0)
-
-    def _yaw_rate_t(P, ia, ib):
-        d = P[:, ib] - P[:, ia]
-        d_h = d - (d * fn_t[None, :]).sum(dim=-1, keepdim=True) * fn_t[None, :]
-        # Úhlová rychlost v rovině kolmé na `fn_t`
-        cr = torch.cross(d_h[:-1], d_h[1:], dim=-1)
-        sin_a = (cr * fn_t[None, :]).sum(dim=-1)
-        cos_a = (d_h[:-1] * d_h[1:]).sum(dim=-1)
-        return torch.atan2(sin_a, cos_a + 1e-8).abs() * fps
+    yaw_lim_rad_s = math.radians(float(yaw_lim_deg_s))
+    yaw_acc_lim_rad_s2 = math.radians(float(yaw_acc_lim_deg_s2))
 
     def _foot_err_decomp(diff_xyz: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Rozklad rozdílu `(..., 3)` na horizontální (kolmé k `fn_t`) a vertikální (podél `fn_t`) čtverec."""
@@ -757,7 +587,11 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         h2 = torch.where(d2 < 0.015, 0.5 * d2 * d2 / 0.015, d2 - 0.0075)
         L_2d_frame = (w_t_eff * h2).sum(dim=-1) / w_t_eff.sum(dim=-1).clamp(min=1.0)
         L_2d = exp_frame_aggregate(L_2d_frame)
-        L_anc = 0.05 * (q - qt0).pow(2).mean() + (0.35 * anc_s) * ysp.anchor(d_rot) + (0.60 * anc_s) * (pel - pel_ls_t).pow(2).mean()
+        L_anc = (
+            (w_q_anc_t * (q - qt0).pow(2)).mean()
+            + (0.35 * anc_s) * ysp.anchor(d_rot)
+            + (0.60 * depth_scale * anc_s) * (pel - pel_ls_t).pow(2).mean()
+        )
 
         F_cur = kp3[:, f_idx]
         ehoriz, eup = _foot_err_decomp(F_cur - f_tgt)
@@ -774,20 +608,15 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                 + 6.0 * (w_y_m * vup).sum() / w_y_m.sum().clamp(min=1.0)
             )
 
-        R_rel = R[:-1].transpose(-1, -2) @ R[1:]
-        tr = R_rel[:, 0, 0] + R_rel[:, 1, 1] + R_rel[:, 2, 2]
-        ang_s = torch.acos(((tr - 1.0) * 0.5).clamp(-1.0 + 1e-6, 1.0 - 1e-6)) * fps
-        L_rot = (torch.relu(ang_s - yaw_lim_rad_s).pow(2).mean()
-                 + torch.relu(_yaw_rate_t(kp3, ih_r, ih_l) - yaw_lim_rad_s).pow(2).mean()
-                 + torch.relu(_yaw_rate_t(kp3, is_r, is_l) - yaw_lim_rad_s).pow(2).mean()) * 2.5
-        if T > 2:
-            L_rot = L_rot + (R_rel[1:] - R_rel[:-1]).pow(2).mean() * 10.0
+        L_rot = depth_scale * yaw_rate_and_accel_loss(
+            R, kp3, ih_r, ih_l, is_r, is_l, fn_t, fps, yaw_lim_rad_s, yaw_acc_lim_rad_s2, w_rot_sm=w_rot_sm,
+        )
 
         L_sm = torch.tensor(0.0, device=dev)
         if T > 2:
             qa = q[2:] - 2.0 * q[1:-1] + q[:-2]
             pa = pel[2:] - 2.0 * pel[1:-1] + pel[:-2]
-            L_sm = 1.2 * qa.pow(2).mean() + 18.0 * pa.pow(2).mean()
+            L_sm = 1.2 * qa.pow(2).mean() + (18.0 * depth_scale) * pa.pow(2).mean()
 
         L_side = torch.tensor(0.0, device=dev)
         if side_mask.any():
@@ -861,7 +690,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         stats.update({k.replace("p1_", "final_"): v for k, v in list(stats.items()) if k.startswith("p1_")})
 
     # Fáze 2: foot-lock polish jen na dolních končetinách (only_leg_idx: hip/knee/ankle) + omezený B-spline posun pánve (d0bc98c)
-    if only_leg_idx and steps >= 20 and (not any_cropped or float(vis_lower_np.mean()) >= 0.25):
+    if floor_enabled and only_leg_idx and steps >= 20 and (not any_cropped or float(vis_lower_np.mean()) >= 0.25):
         with torch.no_grad():
             R_fix = (Rt0 @ rotvec_to_R(d_rot)).detach()
             q_fix = q.clamp(kin.rom_lo, kin.rom_hi).detach()
@@ -869,7 +698,8 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
             Rw1, Pw1, sf1 = kin.fk(R_fix, pel_fix - (R_fix @ off0), q_fix, Hh, bt)
             X1 = kin.keypoints(Rw1, Pw1, sf1, Hh).cpu().numpy()
         f_tgt2_np, w_xz2_np, w_y2_np, w_vel2_np, stand2_np = _detect_foot_anchors(
-            X1, ix, fps, contact_prob=contact_prob, floor_n=fn_np, lock_standing_horiz=True
+            X1, ix, fps, contact_prob=contact_prob, floor_n=fn_np, lock_standing_horiz=True,
+            lower_vis=vis_lower_np, uv_obs=uv_obs, w_obs=w_obs, hpx_arr=hpx_arr,
         )
         if (w_xz2_np.sum() > 0) or (w_y2_np.sum() > 0):
             f_tgt2 = torch.as_tensor(f_tgt2_np, dtype=torch.float32, device=dev)
@@ -881,6 +711,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
             w_bal2 = torch.maximum(stand2_t, 0.35 * both2.to(torch.float32))
             w_vel2_m = torch.minimum(w_vel2[1:], w_vel2[:-1])
             w_y2_m = torch.minimum(w_y2[1:], w_y2[:-1])
+            w_t2_eff = boost_swing_foot_weights(w_t_eff, w_t, ix, swings_2d, w_xz=w_xz2, turning_mask=turning_25_np)
             floor_w2, fw2_np = standing_floor_weights(X1, q_fix.cpu().numpy(), ix, dof_ix, fn_np, kind=kind, fps=fps)
             if any_cropped:
                 fw2_np = (fw2_np * vis_lower_np).astype(np.float32)
@@ -909,7 +740,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                 uv2 = torch.stack([fa * kp3_2[..., 0] / z2 + ca, fa * kp3_2[..., 1] / z2 + da], -1)
                 d2_2 = (uv2 - uv_t).norm(dim=-1) / hpx_t
                 h2_2 = torch.where(d2_2 < 0.02, 0.5 * d2_2 * d2_2 / 0.02, d2_2 - 0.01)
-                L_2d_2 = (w_t_eff * h2_2).sum() / w_t_eff.sum().clamp(min=1.0)
+                L_2d_2 = (w_t2_eff * h2_2).sum() / w_t2_eff.sum().clamp(min=1.0)
                 ehoriz2, eup2 = _foot_err_decomp(Fc - f_tgt2)
                 Lf = (
                     12.0 * (fw2_t[:, None] * w_xz2 * ehoriz2).sum() / w_xz2.sum().clamp(min=1.0)

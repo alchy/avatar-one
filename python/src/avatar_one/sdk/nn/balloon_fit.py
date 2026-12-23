@@ -37,6 +37,10 @@ from avatar_one.sdk.fit.physics_geometry import (
     segment_distance_torch,
 )
 from avatar_one.sdk.nn.anchor_propagate import _eval_per_frame_loss
+from avatar_one.sdk.nn.foot_turn_anchors import (
+    apply_clamped_balloon_rotation,
+    clamp_balloon_rotation as _clamp_balloon_rotation,
+)
 from avatar_one.sdk.nn.kin import Kin, rotvec_to_R
 from avatar_one.sdk.nn.lr_flow_disambig import swap_limb_dofs
 
@@ -52,6 +56,8 @@ class BalloonConfig:
     centroid_trigger_frac: float = 0.14
     max_rescue_frames: int = 3
     min_rescue_gap: int = 8
+    max_yaw_jump_deg: float = 5.0
+    yaw_blend_radius: int = 3
     offline_mode: bool = False
 
 
@@ -735,7 +741,10 @@ def balloon_warmstart_sequence(
         if res.reason != "healthy_skip":
             triggered += 1
         if res.accepted:
-            q_out[ti], R_out[ti], pel_out[ti] = res.q, res.R, res.pel
+            q_out[ti], pel_out[ti] = res.q, res.pel
+            apply_clamped_balloon_rotation(
+                R_out, res.R, ti, max_yaw_deg=cfg.max_yaw_jump_deg, blend_radius=cfg.yaw_blend_radius,
+            )
             accepted_cnt += 1
             accepted_frames.append(ti)
 
