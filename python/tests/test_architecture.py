@@ -10,12 +10,8 @@ PKG_ROOT = REPO / "python" / "src" / "avatar_one"
 
 MAX_NEW_FILE_LINES = 800
 
-# Explicitní allowlist existujících větších souborů (nesmí dál růst nad aktuální strop).
-MONOLITH_LINE_ALLOWLIST: dict[str, int] = {
-    "sdk/fit/spacetime.py": 1311,
-    "sdk/runtime/preview.py": 1167,
-    "sdk/fit/texture/body_bake.py": 905,
-}
+# Nulový allowlist monolitů: žádný Python soubor v SDK ani webu nesmí překročit MAX_NEW_FILE_LINES (800).
+MONOLITH_LINE_ALLOWLIST: dict[str, int] = {}
 
 
 def _imported_modules(py_file: pathlib.Path) -> list[str]:
@@ -158,6 +154,20 @@ def test_no_backward_layer_imports() -> None:
                 "avatar_one.sdk.fit",
                 "avatar_one.sdk.nn",
                 "avatar_one.sdk.runtime",
+                "avatar_one.sdk.workflow",
+                "avatar_one.web",
+            ),
+        ),
+        (
+            PKG_ROOT / "sdk" / "runtime",
+            (
+                "avatar_one.sdk.workflow",
+                "avatar_one.web",
+            ),
+        ),
+        (
+            PKG_ROOT / "sdk" / "export",
+            (
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",
             ),

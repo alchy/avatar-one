@@ -1,0 +1,293 @@
+"""Export 3D animovaného UV meshe těla + spline-přišité hlavy do binárního formátu `ITHM` v1 (`export_preview_mesh_bin`)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import pathlib
+import warnings
+
+import cv2
+import numpy as np
+import torch
+from scipy.spatial.transform import Rotation
+
+from avatar_one.sdk.core.motion import MotionClip
+from avatar_one.sdk.fit.body_shape import sanitize_body_shape as _default_sanitize_body_shape
+from avatar_one.sdk.head.ithm import (
+    match_head_skin_to_body as _default_match_skin,
+    write_ithm_v1 as _default_write_ithm,
+)
+from avatar_one.sdk.head.rig_uv import load_full_rig_and_uv as _default_load_rig_uv
+
+from .uv_atlas import _resolve_facade_attr, generate_body_bump_map
+
+_LOG = logging.getLogger(__name__)
+
+
+def export_preview_mesh_bin(
+    rig_path: pathlib.Path | str,
+    clip: MotionClip,
+    out_bin: pathlib.Path | str,
+    texture_path: pathlib.Path | str | None = None,
+    bone: np.ndarray | None = None,
+    girth: np.ndarray | None = None,
+    M_view: np.ndarray | None = None,
+    head_bank_dir: pathlib.Path | str | None = None,
+    target_head_to_stature: float | None = None,
+    arrays_path: pathlib.Path | str | None = None,
+) -> dict:
+    """Vyexportuje 3D animovaný UV mesh v binárním formátu `ITHM` v1 pro přímý real-time OpenGL render v C++ editoru.
+
+    Binární rozložení (`<4sIIII`, little-endian):
+      - header (20 B): magic="ITHM", version=1, n_frames=T, n_verts=Nv, n_tris=Nt
+      - F: uint32[Nt, 3] (indexy UV-unikátních vrcholů 0..Nv-1, připraveno pro glDrawElements)
+      - UV: float32[Nv, 2] (u v [0,1], v v [0,1] s počátkem vlevo dole; v obrazu y = 1 - v)
+      - V: float32[T, Nv, 3] (pozice v +X doprava, +Y nahoru, +Z ke kameře, podlaha Y=0)
+      - N: float32[T, Nv, 3] (hladké jednotkové vrcholové normály pro 3-bodové osvětlení)
+    """
+    torch.set_num_threads(4)
+    sanitize_fn = _resolve_facade_attr("sanitize_body_shape", _default_sanitize_body_shape)
+    load_rig_fn = _resolve_facade_attr("_load_full_rig_and_uv", _default_load_rig_uv)
+    match_skin_fn = _resolve_facade_attr("match_head_skin_to_body", _default_match_skin)
+    write_ithm_fn = _resolve_facade_attr("write_ithm_v1", _default_write_ithm)
+    bump_fn = _resolve_facade_attr("generate_body_bump_map", generate_body_bump_map)
+
+    bone, girth = sanitize_fn(bone, girth)
+    mesh, T_v, T_uv = load_rig_fn(rig_path)
+    T = clip.T
+
+    q_t = torch.tensor(clip.q, dtype=torch.float32)
+    rp_t = torch.tensor(clip.root_pos, dtype=torch.float32)
+    rr_t = torch.tensor(Rotation.from_rotvec(clip.root_rot).as_matrix(), dtype=torch.float32)
+    H_t = torch.full((T,), float(clip.height), dtype=torch.float32)
+    b_t = torch.tensor(np.asarray(bone, np.float32))[None].expand(T, -1) if bone is not None else None
+    g_t = torch.tensor(np.asarray(girth, np.float32))[None].expand(T, -1) if girth is not None else None
+
+    with torch.no_grad():
+        V_all = mesh.vertices(rr_t, rp_t, q_t, H_t, bone=b_t, girth=g_t).cpu().numpy()
+        Rp_all, Pp_all, _ = mesh.k.fk(rr_t, rp_t, q_t, H_t, bone=b_t)
+        Rp_np = Rp_all.cpu().numpy()
+        Pp_np = Pp_all.cpu().numpy()
+
+    if M_view is None:
+        M_view = np.diag([-1.0, 1.0, -1.0])
+    V_v = np.einsum("ij,tvj->tvi", M_view, V_all).astype(np.float32)
+    center_xz = V_v[:, :, [0, 2]].mean(axis=(0, 1))
+    min_y = float(np.nanmin(V_v[:, :, 1]))
+    V_v[:, :, 0] -= center_xz[0]
+    V_v[:, :, 2] -= center_xz[1]
+    V_v[:, :, 1] -= min_y
+
+    # Čisté topologické přišití hlavy ze `sdk/head` přes spliny (`fourier:8`) + Hermite C1 pás (`stitch_head_pack_to_body`).
+    bin_p = pathlib.Path(out_bin)
+    ed_dir = bin_p.parent
+    extra_layer_meta: dict = {}
+    V_body_export = V_v
+    T_v_body = T_v
+    T_uv_body = T_uv
+    N_body_override: np.ndarray | None = None
+    if "head" in mesh.seg_names:
+        try:
+            from avatar_one.sdk.head import (
+                NeckFitParams,
+                estimate_head_scale_from_video,
+                load_head_pack,
+                stitch_head_pack_to_body,
+            )
+
+            fit_params = NeckFitParams()
+            scale_override_use = 1.0
+            neck_y_offset_use = 0.0
+            resolved_bank_dir = head_bank_dir
+            if head_bank_dir is not None:
+                fh_json = pathlib.Path(head_bank_dir) / "fitted_head.json"
+                if fh_json.is_file():
+                    try:
+                        fh_doc = json.loads(fh_json.read_text(encoding="utf-8"))
+                        if fh_doc.get("bank_dir"):
+                            resolved_bank_dir = fh_doc["bank_dir"]
+                        scale_override_use = float(fh_doc.get("scale_override", 1.0))
+                        neck_y_offset_use = float(fh_doc.get("neck_y_offset_mm", 0.0)) * 1e-3
+                        nfd = fh_doc.get("params") or {}
+                        fit_params = NeckFitParams(
+                            **{k: nfd[k] for k in NeckFitParams.__dataclass_fields__ if k in nfd}
+                        )
+                    except Exception:
+                        pass
+
+            pack = load_head_pack(resolved_bank_dir)
+            if scale_override_use == 1.0 and neck_y_offset_use == 0.0:
+                nfp_path = ed_dir / "neck_fit_params.json"
+                if not nfp_path.is_file():
+                    nfp_path = pathlib.Path("data/derived/editor/neck_fit_params.json")
+                if nfp_path.is_file():
+                    try:
+                        nfd = json.loads(nfp_path.read_text(encoding="utf-8"))
+                        fit_params = NeckFitParams(
+                            **{k: nfd[k] for k in NeckFitParams.__dataclass_fields__ if k in nfd}
+                        )
+                    except Exception:
+                        pass
+
+            h_seg = mesh.seg_names.index("head")
+            n_seg = mesh.seg_names.index("neck") if "neck" in mesh.seg_names else h_seg
+            eye1 = torch.eye(3, dtype=torch.float32)[None]
+            z1 = torch.zeros((1, 3), dtype=torch.float32)
+            H1 = torch.tensor([float(clip.height)], dtype=torch.float32)
+            b1 = b_t[:1] if b_t is not None else None
+            g1 = g_t[:1] if g_t is not None else None
+            with torch.no_grad():
+                V_rest = mesh.vertices(eye1, z1, mesh.q_rest[None], H1, bone=b1, girth=g1)[0].cpu().numpy()
+                R_h0_all, P_h0_all, _ = mesh.k.fk(eye1, z1, mesh.q_rest[None], H1, bone=b1)
+                R0_all = R_h0_all[0].cpu().numpy().astype(np.float64)
+                P0_all = P_h0_all[0].cpu().numpy().astype(np.float64)
+                P_h0 = P0_all[h_seg]
+                P_n0 = P0_all[n_seg]
+            W_rig = mesh.W.cpu().numpy().astype(np.float64)
+
+            head_scale_rep = None
+            if arrays_path is not None and abs(scale_override_use - 1.0) < 1e-4:
+                try:
+                    head_scale_rep = estimate_head_scale_from_video(
+                        pack,
+                        arrays_path,
+                        body_rest_positions=V_rest,
+                        neck_joint_pos=P_n0,
+                        head_joint_pos=P_h0,
+                        stature_m=float(clip.height),
+                    )
+                    if head_scale_rep.scale_volume_prior > 1e-4:
+                        scale_override_use = float(head_scale_rep.scale_final / head_scale_rep.scale_volume_prior)
+                except Exception:
+                    head_scale_rep = None
+
+            st = stitch_head_pack_to_body(
+                V_rest,
+                T_v,
+                T_uv,
+                pack,
+                neck_joint_pos=P_n0,
+                head_joint_pos=P_h0,
+                body_skin_weights=W_rig,
+                head_bone_index=h_seg,
+                target_head_to_stature=None if head_scale_rep is not None else target_head_to_stature,
+                scale_override=scale_override_use,
+                neck_y_offset_m=neck_y_offset_use,
+                fit_params=fit_params,
+            )
+            att = st.attached
+
+            def _to_view(v_w: np.ndarray) -> np.ndarray:
+                v_v = np.einsum("ij,tnj->tni", M_view, v_w).astype(np.float32)
+                v_v[:, :, 0] -= center_xz[0]
+                v_v[:, :, 2] -= center_xz[1]
+                v_v[:, :, 1] -= min_y
+                return v_v
+
+            Rt_all = Rp_np.astype(np.float64)
+            Pt_all = Pp_np.astype(np.float64)
+            M_R = np.einsum("tbij,bkj->tbik", Rt_all, R0_all)
+            M_t = Pt_all - np.einsum("tbij,bj->tbi", M_R, P0_all)
+
+            V_att = att.V.astype(np.float64)
+            W_att = att.W.astype(np.float64)
+            N_tot = len(V_att)
+            V_welded_w = np.zeros((T, N_tot, 3), dtype=np.float64)
+            for bi in range(W_att.shape[1]):
+                wb = W_att[:, bi]
+                idx_b = np.flatnonzero(wb > 1e-6)
+                if len(idx_b) == 0:
+                    continue
+                vb_t = np.einsum("tij,nj->tni", M_R[:, bi], V_att[idx_b]) + M_t[:, bi, None, :]
+                V_welded_w[:, idx_b, :] += wb[None, idx_b, None] * vb_t
+
+            V_body_export = _to_view(V_welded_w)
+            m_body = att.part != 2
+            m_head = att.part == 2
+            T_v_body = att.T[m_body].astype(np.int32)
+            T_v_head = att.T[m_head].astype(np.int32)
+            if st.all_uv is not None and len(st.all_uv) == len(att.T):
+                T_uv_body = st.all_uv[m_body]
+                T_uv_head = st.all_uv[m_head]
+            else:
+                T_uv_body = np.concatenate([st.body_uv_cut, st.band_uv], axis=0)
+                T_uv_head = st.head_uv_cut
+
+            T_welded = att.T.astype(np.int32)
+            N_welded = np.zeros_like(V_body_export, dtype=np.float32)
+            wi0, wi1, wi2 = T_welded[:, 0], T_welded[:, 1], T_welded[:, 2]
+            for ti in range(T):
+                Vt = V_body_export[ti]
+                fn = np.cross(Vt[wi1] - Vt[wi0], Vt[wi2] - Vt[wi0])
+                fn /= np.maximum(np.linalg.norm(fn, axis=-1, keepdims=True), 1e-8)
+                nt = np.zeros_like(Vt, dtype=np.float32)
+                np.add.at(nt, wi0, fn)
+                np.add.at(nt, wi1, fn)
+                np.add.at(nt, wi2, fn)
+                nt /= np.maximum(np.linalg.norm(nt, axis=-1, keepdims=True), 1e-8)
+                N_welded[ti] = nt
+            N_body_override = N_welded
+            N_head_override = N_welded
+
+            head_tex_use = pack.color_png
+            if head_tex_use is not None and head_tex_use.is_file() and texture_path and pathlib.Path(texture_path).is_file():
+                head_tex_use = match_skin_fn(
+                    head_tex_use, pathlib.Path(texture_path), ed_dir / "head_texture_matched.png", blend=0.55
+                )
+            head_bump_use = pack.bump_png
+
+            head_bin = ed_dir / "preview_head.bin"
+            write_ithm_fn(
+                V_body_export,
+                T_v_head,
+                T_uv_head,
+                head_bin,
+                fps=float(clip.fps),
+                texture_path=head_tex_use,
+                bump_path=head_bump_use,
+                N_override=N_head_override,
+            )
+            extra_layer_meta["head_mesh_bin"] = str(head_bin.resolve())
+            extra_layer_meta["head_bank_id"] = pack.info.id
+            extra_layer_meta["head_scale"] = st.report.scale_applied
+            extra_layer_meta["head_height_to_stature"] = st.report.head_height_to_stature
+            extra_layer_meta["seam_open_edges"] = st.seam_open_edges
+            extra_layer_meta["seam_dihedral_mean_deg"] = st.seam_dihedral_mean_deg
+            extra_layer_meta["seam_dihedral_max_deg"] = st.seam_dihedral_max_deg
+        except Exception as exc:
+            msg = (
+                f"Spline HeadPack stitching failed in export_preview_mesh_bin "
+                f"({type(exc).__name__}: {exc}); falling back to body-only mesh."
+            )
+            _LOG.warning(msg)
+            warnings.warn(msg, RuntimeWarning, stacklevel=2)
+            V_body_export = V_v
+            T_v_body = T_v
+            T_uv_body = T_uv
+            N_body_override = None
+            extra_layer_meta = {}
+
+    tex_resolved = str(pathlib.Path(texture_path).resolve()) if texture_path else ""
+    bump_resolved = ""
+    if texture_path and pathlib.Path(texture_path).is_file():
+        tp = pathlib.Path(texture_path)
+        bp = tp.with_name(tp.stem + "_bump.png")
+        if not bp.is_file():
+            tbgr = cv2.imread(str(tp), cv2.IMREAD_COLOR)
+            if tbgr is not None:
+                cv2.imwrite(str(bp), bump_fn(tbgr))
+        if bp.is_file():
+            bump_resolved = str(bp.resolve())
+
+    return write_ithm_fn(
+        V_body_export,
+        T_v_body,
+        T_uv_body,
+        bin_p,
+        fps=float(clip.fps),
+        texture_path=tex_resolved,
+        bump_path=bump_resolved,
+        extra_meta=extra_layer_meta,
+        N_override=N_body_override,
+    )
