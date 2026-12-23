@@ -1,6 +1,6 @@
-"""Standalone raw-video extraction for avatar-one (no ithaca-avatar3 dependency)."""
+"""Zpětně kompatibilní re-export shim pro `avatar_one.sdk.perception.video`."""
 
-from avatar_one.sdk.extract.video import (
+from avatar_one.sdk.perception.video import (
     RAGDOLL_25_NAMES,
     clean_kp2d_teleports,
     estimate_camera_intrinsics,
