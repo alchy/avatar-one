@@ -51,7 +51,7 @@ def _project_to_floor_frame(
     if not math.isfinite(nrm) or nrm < 1e-8:
         return pts
     up = up / nrm
-    if np.allclose(up, [0.0, 1.0, 0.0], atol=1e-6):
+    if np.allclose(up, [0.0, 1.0, 0.0], atol=1e-12):
         return pts
     ref_z = np.array([0.0, 0.0, 1.0]) if abs(float(up[2])) < 0.9 else np.array([1.0, 0.0, 0.0])
     e_x = np.cross(up, ref_z)
@@ -164,6 +164,8 @@ def quality(
     out: dict = {k: np.nan for k in KEYS}
     out["stupne_na_krok"] = None
     out["kroky_n"] = 0
+    out["spin_stoj_frames"] = 0
+    out["otoc_bez_kroku_windows"] = 0
     out["n"] = int(len(fr))
     if len(fr) < 3:
         return out
@@ -229,6 +231,7 @@ def quality(
     low_r = np.minimum(kp_f[:, ix["heel_r"], 1], kp_f[:, ix["toe_r"], 1])
     floor_h = float(np.percentile(np.concatenate([low_l, low_r]), 5))
     spin_sum = 0.0
+    g_any = np.zeros(len(fr) - 1, dtype=bool)
     for h_nm, t_nm, mid_f, low_f in (
         ("heel_l", "toe_l", mid_l, low_l),
         ("heel_r", "toe_r", mid_r, low_r),
@@ -238,18 +241,22 @@ def quality(
         vf_step = np.linalg.norm(np.diff(mid_f[:, [0, 2]], axis=0), axis=-1) * eff_fps
         near_f = (low_f - floor_h) < 0.05
         g_step = cons & near_f[:-1] & near_f[1:] & (vf_step < 0.12)
+        g_any |= g_step
         spin_sum += float(dyf_deg[g_step].sum())
     out["spin_stoj_100"] = 100.0 * spin_sum / (2.0 * nc)
+    out["spin_stoj_frames"] = int(g_any.sum())
 
     # Otočka bez kroku (otoc_bez_kroku_100): okna 0,5 s (krok 1/2 okna), |Δyaw pánve| > 15° a obě chodidla < 12 cm
     win = max(2, int(round(0.5 * eff_fps)))
     stride = max(1, win // 2)
+    n_eval_win = 0
     n_spin_win = 0
     if len(fr) > win:
         for t0 in range(0, len(fr) - win, stride):
             t1 = t0 + win
             if not cons[t0:t1].all():
                 continue
+            n_eval_win += 1
             dy_pel = abs(float(np.degrees(np.sum(_wrap(np.diff(yp[t0 : t1 + 1]))))))
             if dy_pel <= 15.0:
                 continue
@@ -258,6 +265,7 @@ def quality(
             if disp_l < 0.12 and disp_r < 0.12:
                 n_spin_win += 1
     out["otoc_bez_kroku_100"] = 100.0 * float(n_spin_win) / nc
+    out["otoc_bez_kroku_windows"] = int(n_eval_win)
 
     # Stupně otočení pánve na krok (stupne_na_krok + kroky_n) při celkovém |Δyaw pánve| >= 30°
     dyp = _wrap(np.diff(yp))
@@ -317,6 +325,8 @@ def agg(rows: list[dict]) -> dict:
     ]
     res["stupne_na_krok"] = float(sum(a * n for a, n in snk) / max(1, sum(n for _, n in snk))) if snk else None
     res["kroky_n"] = int(sum(int(r.get("kroky_n", 0) or 0) for r in rows))
+    res["spin_stoj_frames"] = int(sum(int(r.get("spin_stoj_frames", 0) or 0) for r in rows))
+    res["otoc_bez_kroku_windows"] = int(sum(int(r.get("otoc_bez_kroku_windows", 0) or 0) for r in rows))
     res["n"] = int(nf)
     return res
 

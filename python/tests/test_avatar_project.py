@@ -183,6 +183,7 @@ def test_strict_isolation_between_av_alpha_and_av_beta_export_glb(
     monkeypatch.setattr(cli_export, "REPO", tmp_path)
     monkeypatch.setattr("avatar_one.sdk.export.glb.export_avatar_glb", _fake_export_glb)
     monkeypatch.setattr("avatar_one.sdk.runtime.preview._find_base_rig", lambda: tmp_path / "fake_rig.npz")
+    monkeypatch.setattr("avatar_one.sdk.runtime.preview._find_body_rig", lambda: tmp_path / "fake_rig.npz")
 
     # Export av_alpha
     rc_a = cli_export._cmd_export_glb(

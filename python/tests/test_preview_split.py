@@ -111,10 +111,12 @@ def test_preview_setattr_forwards_monkeypatch_to_stages(
         mp.setattr(preview, "compute_pipeline_fingerprint", _fake_fingerprint)
 
         assert assets_hash._find_base_rig is _fake_base_rig
-        assert exporter._find_base_rig is _fake_base_rig
         assert assets_hash._find_body_rig is _fake_body_rig
+        assert exporter._find_body_rig is _fake_body_rig
         assert render_2d3d._find_body_rig is _fake_body_rig
         assert exporter.compute_pipeline_fingerprint is _fake_fingerprint
+
+        assert preview._find_base_rig() is None
 
         tpl = load_template(DEFAULT_SPECIES_TEMPLATE)
         clip = MotionClip(
@@ -142,7 +144,7 @@ def test_preview_setattr_forwards_monkeypatch_to_stages(
     # Po skončení monkeypatch kontextu musí být původní reference obnoveny ve všech modulech
     assert preview._find_base_rig is orig_base
     assert assets_hash._find_base_rig is orig_base
-    assert exporter._find_base_rig is orig_base
     assert preview._find_body_rig is orig_body
+    assert exporter._find_body_rig is orig_body
     assert render_2d3d._find_body_rig is orig_body
     assert exporter.compute_pipeline_fingerprint is orig_hash

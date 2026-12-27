@@ -151,10 +151,29 @@ def predict_clip(
 
         anchor_init_fn = _anchor_balloon
 
+    Rg = np.eye(3) if ground_R is None else np.asarray(ground_R, dtype=np.float64)
+    g_up_world = Rg.T @ np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    g_up_world /= max(float(np.linalg.norm(g_up_world)), 1e-9)
+    fn_cv: np.ndarray | None = None
+    if R_cw is not None:
+        R_cw_f = np.asarray(R_cw, dtype=np.float64)
+        cand_cv = np.median(np.einsum("tij,j->ti", R_cw_f, g_up_world), axis=0) if R_cw_f.ndim == 3 else (R_cw_f @ g_up_world)
+        c_nrm = float(np.linalg.norm(cand_cv))
+        if np.isfinite(c_nrm) and c_nrm > 1e-6:
+            cand_u = cand_cv / c_nrm
+            if float(cand_u[1]) < -0.2:
+                fn_cv = cand_u.astype(np.float32)
+    elif ground_R is not None:
+        cand_cv = np.diag([-1.0, -1.0, 1.0]) @ g_up_world
+        c_nrm = float(np.linalg.norm(cand_cv))
+        if np.isfinite(c_nrm) and c_nrm > 1e-6:
+            fn_cv = (cand_cv / c_nrm).astype(np.float32)
+
     # Vždy zarovnáme 3D kořen přes přesnou 3x3 IRLS soustavu (i pro refine_steps=0 / FitNet Fast!)
     q_sel, R_sel, pel_sel = refine_segment(
         q_sel, R_sel, pel_sel, bone, kp_c, w_c, f_t, cx_t, cy_t,
         kin, fps=fps, contact_prob=cp_model if "contact" in out else None, steps=max(0, int(refine_steps)), H=height_m,
+        floor_n=fn_cv,
         kind=kind,
         img_w=width, img_h=height,
         on_progress=on_progress,
@@ -210,7 +229,6 @@ def predict_clip(
 
     # OpenCV kamera → buď přesně do world rámu přes (R_cw, t_cw), nebo SDK kamera (×(-1,-1,1)) → rám podlahy
     p_cv = kin.pelvis_to_root(R_sel, pel_sel, height_m)
-    Rg = np.eye(3) if ground_R is None else np.asarray(ground_R, dtype=np.float64)
     sh = np.zeros(3) if ground_shift is None else np.asarray(ground_shift, dtype=np.float64)
     mc = MotionClip(
         frames=fr, fps=fps, q=np.zeros_like(q_sel, dtype=np.float64),
@@ -245,12 +263,13 @@ def predict_clip(
             Rw_f, Pw_f, sf_f = kin.fk(Rt_f, kin.pelvis_to_root(Rt_f, pt_f, Hh_f), qt_f, Hh_f, bt_f)
             kp3_final = kin.keypoints(Rw_f, Pw_f, sf_f, Hh_f).cpu().numpy()
         foot_xyz = kp3_final[:, [ix[n] for n in can_foot_names]]  # (T, 4, 3) v OpenCV kameře (+y dolů)
-        foot_h = -foot_xyz[:, :, 1]
+        fn_use = fn_cv.astype(np.float64) if fn_cv is not None else np.array([0.0, -1.0, 0.0], dtype=np.float64)
+        foot_h = np.einsum("tfi,i->tf", foot_xyz.astype(np.float64), fn_use)
         h_floor = float(np.percentile(foot_h.min(axis=1), 5))
         above_floor = foot_h - h_floor
-        foot_xz = foot_xyz[:, :, [0, 2]]
+        foot_horiz = foot_xyz.astype(np.float64) - foot_h[..., None] * fn_use[None, None, :]
         v_h = np.zeros((T, 4), dtype=np.float32)
-        v_h[1:] = np.linalg.norm(np.diff(foot_xz, axis=0), axis=-1) * float(fps)
+        v_h[1:] = np.linalg.norm(np.diff(foot_horiz, axis=0), axis=-1) * float(fps)
         v_h[0] = v_h[1]
         if T >= 3:
             for j in range(4):

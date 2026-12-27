@@ -120,6 +120,8 @@ def evaluate_motion_clip(
     out: dict[str, float | int] = {
         "n_frames": int(clip.T),
         "kroky_n": int(mq.get("kroky_n", 0) or 0),
+        "spin_stoj_frames": int(mq.get("spin_stoj_frames", 0) or 0),
+        "otoc_bez_kroku_windows": int(mq.get("otoc_bez_kroku_windows", 0) or 0),
         "spin_stoj_100": _clean_num(mq.get("spin_stoj_100")),
         "otoc_bez_kroku_100": _clean_num(mq.get("otoc_bez_kroku_100")),
         "otocky_100": _clean_num(mq.get("otocky_100")),

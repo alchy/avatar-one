@@ -109,6 +109,38 @@ def _compute_dqs_vertices_for_clip(clip) -> tuple["object | None", "object | Non
     return verts, faces, rig_name
 
 
+def _resolve_clip_floor_normal(clip, npz_path: pathlib.Path | None) -> "object":
+    """Určí jednotkový normálový vektor podlahy `u_up` v souřadném rámci `MotionClip`."""
+    import numpy as np
+
+    g_up = np.asarray(clip.ground_R, dtype=np.float64).T @ np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    nrm = float(np.linalg.norm(g_up))
+    g_up = (g_up / nrm) if (np.isfinite(nrm) and nrm > 1e-8) else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    if npz_path is None or not npz_path.is_file():
+        return g_up
+    try:
+        with np.load(npz_path, allow_pickle=False) as d:
+            files = set(d.files)
+            if "ground_n" in files:
+                gn = np.asarray(d["ground_n"], dtype=np.float64).reshape(3)
+                gn_n = float(np.linalg.norm(gn))
+                if np.isfinite(gn_n) and gn_n > 1e-8:
+                    return gn / gn_n
+            # Pokud má klip pouze rotaci kamery `R_cw` bez `t_cw`, pózy `MotionClip` jsou v SDK kameře (×(-1,-1,1))
+            if "R_cw" in files and "t_cw" not in files and not ({"head_pos_world", "head_rot_world"} <= files):
+                R_cw = np.asarray(d["R_cw"], dtype=np.float64)
+                fn_cv = np.median(np.einsum("tij,j->ti", R_cw, g_up), axis=0) if R_cw.ndim == 3 else (R_cw @ g_up)
+                fn_sdk = np.diag([-1.0, -1.0, 1.0]) @ fn_cv
+                fn_clip = np.asarray(clip.ground_R, dtype=np.float64) @ fn_sdk
+                fn_n = float(np.linalg.norm(fn_clip))
+                if np.isfinite(fn_n) and fn_n > 1e-8:
+                    u = fn_clip / fn_n
+                    return u if float(u[1]) >= 0.0 else -u
+    except Exception:
+        pass
+    return g_up
+
+
 def _cmd_motion_metrics(args) -> int:
     from avatar_one.sdk.fit.metrics import evaluate_motion_clip, motion_metrics_provenance
     from avatar_one.sdk.nn import find_default_checkpoint, infer_on_arrays
@@ -153,6 +185,7 @@ def _cmd_motion_metrics(args) -> int:
         )
 
     cams, _, kp2d_det, kp2d_score = _build_cameras_and_kp2d(tpl, clip, npz_path)
+    floor_n = _resolve_clip_floor_normal(clip, npz_path)
 
     gt_masks = None
     mask_scale = 1.0
@@ -166,6 +199,7 @@ def _cmd_motion_metrics(args) -> int:
     metrics = evaluate_motion_clip(
         clip,
         template=tpl,
+        floor_n=floor_n,
         masks=gt_masks,
         cameras=cams,
         mask_scale=mask_scale,
@@ -195,7 +229,8 @@ def _cmd_motion_metrics(args) -> int:
     sil_part = f", IoU={metrics['iou']:.3f}, precniva={metrics['precniva_pct']:.1f}%" if "iou" in metrics else ""
     detail = (
         f"{clip_label} ({clip.solver}): kroky={metrics['kroky_n']}, "
-        f"spin_stoj={metrics['spin_stoj_100']:.1f}, otoc_bez_kroku={metrics['otoc_bez_kroku_100']:.1f}, "
+        f"spin_stoj={metrics['spin_stoj_100']:.1f} ({metrics['spin_stoj_frames']}fr), "
+        f"otoc_bez_kroku={metrics['otoc_bez_kroku_100']:.1f}, "
         f"skluz={metrics['skluz_ms']:.3f}m/s, ryv={metrics['ryv_ms3']:.1f}m/s³{sil_part}"
     )
     emit_event("metrics.done", "ok", 1.0, detail, metrics)

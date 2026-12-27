@@ -101,12 +101,16 @@ def test_in_place_spin_vs_straight_walk_metrics():
             assert isinstance(v, (int, float)), f"{k}: neočekávaný typ {type(v)}"
             assert math.isfinite(float(v)), f"{k}: neplatná hodnota {v}"
 
-    # Čistá pirueta na místě: vysoký spin_stoj_100 a otoc_bez_kroku_100, žádné kroky
+    # Čistá pirueta na místě: vysoký spin_stoj_100 a otoc_bez_kroku_100, žádné kroky, nenulové počty snímků/oken
+    assert isinstance(m_spin["spin_stoj_frames"], int) and m_spin["spin_stoj_frames"] == 89
+    assert isinstance(m_spin["otoc_bez_kroku_windows"], int) and m_spin["otoc_bez_kroku_windows"] > 0
     assert m_spin["spin_stoj_100"] > 120.0
     assert m_spin["otoc_bez_kroku_100"] > 8.0
     assert m_spin["kroky_n"] == 0
 
-    # Rovná chůze: kroky_n >= 2, nízký spin na místě, žádná otočka bez kroku, smysluplný zdvih a nízký skluz
+    # Rovná chůze: kroky_n >= 2, stojné snímky prošly hradlem (`spin_stoj_frames > 0`), ale nízký spin na místě
+    assert isinstance(m_walk["spin_stoj_frames"], int) and m_walk["spin_stoj_frames"] > 30
+    assert isinstance(m_walk["otoc_bez_kroku_windows"], int) and m_walk["otoc_bez_kroku_windows"] > 0
     assert m_walk["kroky_n"] >= 2
     assert m_walk["spin_stoj_100"] < 5.0
     assert m_walk["otoc_bez_kroku_100"] == 0.0
@@ -210,6 +214,67 @@ def test_cli_motion_metrics_subcommand(tmp_path: pathlib.Path):
     done_evs = [d for d in lines if d.get("schema") == "ithaca-job-events/1" and d.get("stage") == "metrics.done"]
     assert len(done_evs) == 1 and done_evs[0]["status"] == "ok"
     assert done_evs[0]["metrics"]["kroky_n"] >= 1
+    assert isinstance(done_evs[0]["metrics"]["spin_stoj_frames"], int)
+    assert done_evs[0]["metrics"]["spin_stoj_frames"] > 0
+    assert isinstance(done_evs[0]["metrics"]["otoc_bez_kroku_windows"], int)
+    assert done_evs[0]["metrics"]["otoc_bez_kroku_windows"] > 0
+
+
+def test_floor_gate_camera_pitch_invariance(tmp_path: pathlib.Path):
+    """P6: Společné naklopení souřadného rámce i `floor_n` musí dát identické `spin_stoj_100`, `spin_stoj_frames` a `otoc_bez_kroku_100`."""
+    from scipy.spatial.transform import Rotation
+    from avatar_one.sdk.workflow.cli_metrics import _resolve_clip_floor_normal
+
+    tpl = _tpl()
+    spin_clip = _make_in_place_spin_clip(tpl, n_frames=90)
+    walk_clip = _make_straight_walk_clip(tpl, n_frames=90)
+
+    def _tilt_clip(clip: MotionClip, R_tilt: np.ndarray) -> MotionClip:
+        rp_t = clip.root_pos @ R_tilt.T
+        R_orig = Rotation.from_rotvec(clip.root_rot).as_matrix()
+        rr_t = Rotation.from_matrix(np.einsum("ij,tjk->tik", R_tilt, R_orig)).as_rotvec()
+        return MotionClip(
+            frames=clip.frames.copy(),
+            fps=clip.fps,
+            q=clip.q.copy(),
+            root_pos=rp_t,
+            root_rot=rr_t,
+            height=clip.height,
+        )
+
+    m_spin_ref = evaluate_motion_clip(spin_clip, template=tpl)
+    m_walk_ref = evaluate_motion_clip(walk_clip, template=tpl)
+
+    for pitch_deg, roll_deg, yaw_deg in [(18.5, 0.0, 0.0), (-24.0, 9.5, 33.0), (32.0, -14.0, -75.0)]:
+        R_tilt = Rotation.from_euler("xyz", [pitch_deg, yaw_deg, roll_deg], degrees=True).as_matrix()
+        u_up = R_tilt @ np.array([0.0, 1.0, 0.0], dtype=np.float64)
+
+        m_spin_t = evaluate_motion_clip(_tilt_clip(spin_clip, R_tilt), template=tpl, floor_n=u_up)
+        m_walk_t = evaluate_motion_clip(_tilt_clip(walk_clip, R_tilt), template=tpl, floor_n=u_up)
+
+        for k in ("spin_stoj_frames", "otoc_bez_kroku_windows", "kroky_n"):
+            assert m_spin_t[k] == m_spin_ref[k], f"spin {k} mismatch at ({pitch_deg}, {roll_deg})"
+            assert m_walk_t[k] == m_walk_ref[k], f"walk {k} mismatch at ({pitch_deg}, {roll_deg})"
+        for k in ("spin_stoj_100", "otoc_bez_kroku_100", "skluz_ms", "opora_pct"):
+            assert math.isclose(float(m_spin_t[k]), float(m_spin_ref[k]), abs_tol=1e-3), f"spin {k} mismatch"
+            assert math.isclose(float(m_walk_t[k]), float(m_walk_ref[k]), abs_tol=1e-3), f"walk {k} mismatch"
+
+    # Bez `floor_n` na sklopené chůzi vpřed (+25° pitch -> Δy ≈ 0.55 m podél chůze) hradlo kamery selže,
+    # zatímco s pravou normálou podlahy (vč. dohledání z `R_cw` v `.arrays.npz`) obnoví plný počet stojných snímků!
+    R_pitch = Rotation.from_euler("x", 25.0, degrees=True).as_matrix()
+    walk_tilted = _tilt_clip(walk_clip, R_pitch)
+    m_wrong_cam = evaluate_motion_clip(walk_tilted, template=tpl, floor_n=None)
+    assert m_wrong_cam["spin_stoj_frames"] < m_walk_ref["spin_stoj_frames"] // 2
+
+    # Uložíme `R_cw` (world->OpenCV cam) pro klip v SDK kameře: F @ R_cw @ [0,1,0] == R_pitch @ [0,1,0]
+    F = np.diag([-1.0, -1.0, 1.0])
+    R_cw_cam = F @ R_pitch
+    cam_npz = tmp_path / "cam_pitched.arrays.npz"
+    np.savez_compressed(cam_npz, frame=walk_tilted.frames, R_cw=np.broadcast_to(R_cw_cam[None], (walk_tilted.T, 3, 3)))
+    fn_resolved = _resolve_clip_floor_normal(walk_tilted, cam_npz)
+    m_fixed = evaluate_motion_clip(walk_tilted, template=tpl, floor_n=fn_resolved)
+    assert m_fixed["spin_stoj_frames"] == m_walk_ref["spin_stoj_frames"]
+    assert math.isclose(float(m_fixed["spin_stoj_100"]), float(m_walk_ref["spin_stoj_100"]), abs_tol=1e-3)
 
 
 def test_mask_cache_ver_auto_rebuild_and_flow_hygiene(tmp_path: pathlib.Path, monkeypatch):

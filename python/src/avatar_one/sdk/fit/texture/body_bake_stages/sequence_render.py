@@ -7,6 +7,7 @@ import pathlib
 import cv2
 import numpy as np
 import torch
+from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from avatar_one.sdk.core.motion import MotionClip
@@ -14,6 +15,57 @@ from avatar_one.sdk.fit.body_shape import sanitize_body_shape as _default_saniti
 from avatar_one.sdk.head.rig_uv import load_full_rig_and_uv as _default_load_rig_uv
 
 from .uv_atlas import _aces_tonemap, _resolve_facade_attr
+
+
+def _resolve_head_render_texture(body_tex_bgr: np.ndarray) -> np.ndarray:
+    """Načte UV texturu `default_head` a jemně sladí tón pleti s `body_tex_bgr` (fallback na čistý odstín pleti)."""
+    def _skin_lab_median(bgr: np.ndarray) -> np.ndarray | None:
+        ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb)
+        y, cr, cb = ycrcb[:, :, 0], ycrcb[:, :, 1], ycrcb[:, :, 2]
+        m = (y > 65) & (y < 235) & (cr > 132) & (cr < 178) & (cb > 78) & (cb < 128)
+        if int(m.sum()) < 64:
+            return None
+        return np.median(cv2.cvtColor(bgr, cv2.COLOR_BGR2Lab).astype(np.float32)[m], axis=0)
+
+    b_med = _skin_lab_median(body_tex_bgr)
+    try:
+        from avatar_one.sdk.head.loader import load_head_pack
+
+        pack = load_head_pack()
+        if pack.color_png is not None and pack.color_png.is_file():
+            h_bgr = cv2.imread(str(pack.color_png), cv2.IMREAD_COLOR)
+            if h_bgr is not None:
+                h_med = _skin_lab_median(h_bgr)
+                if h_med is not None and b_med is not None:
+                    ycrcb = cv2.cvtColor(h_bgr, cv2.COLOR_BGR2YCrCb)
+                    y, cr, cb = ycrcb[:, :, 0], ycrcb[:, :, 1], ycrcb[:, :, 2]
+                    skin_m = ((y > 55) & (y < 240) & (cr > 128) & (cr < 182) & (cb > 74) & (cb < 132)).astype(np.float32)
+                    skin_w = cv2.GaussianBlur(skin_m, (0, 0), 5.0)[..., None]
+                    delta = np.clip((b_med - h_med) * 0.55, [-20.0, -10.0, -14.0], [20.0, 10.0, 14.0]).astype(np.float32)
+                    h_lab = cv2.cvtColor(h_bgr, cv2.COLOR_BGR2Lab).astype(np.float32)
+                    h_lab = np.clip(h_lab + delta[None, None, :] * skin_w, 0.0, 255.0).astype(np.uint8)
+                    return cv2.cvtColor(h_lab, cv2.COLOR_Lab2BGR)
+                return h_bgr
+    except Exception:
+        pass
+
+    if b_med is not None:
+        lab_patch = np.broadcast_to(np.clip(np.round(b_med), 0, 255).astype(np.uint8), (64, 64, 3)).copy()
+        return cv2.cvtColor(lab_patch, cv2.COLOR_Lab2BGR)
+    return np.full((64, 64, 3), (145, 172, 208), dtype=np.uint8)
+
+
+def _sample_bilinear_bgr(tex_bgr: np.ndarray, uv: np.ndarray) -> np.ndarray:
+    rh, rw = tex_bgr.shape[:2]
+    tx = np.clip(uv[:, 0] * (rw - 1), 0.0, rw - 1.001)
+    ty = np.clip((1.0 - uv[:, 1]) * (rh - 1), 0.0, rh - 1.001)
+    tx0, ty0 = np.floor(tx).astype(np.int32), np.floor(ty).astype(np.int32)
+    fx_t, fy_t = (tx - tx0)[:, None], (ty - ty0)[:, None]
+    c00 = tex_bgr[ty0, tx0].astype(np.float32)
+    c10 = tex_bgr[ty0, tx0 + 1].astype(np.float32)
+    c01 = tex_bgr[ty0 + 1, tx0].astype(np.float32)
+    c11 = tex_bgr[ty0 + 1, tx0 + 1].astype(np.float32)
+    return ((c00 * (1.0 - fx_t) + c10 * fx_t) * (1.0 - fy_t) + (c01 * (1.0 - fx_t) + c11 * fx_t) * fy_t) / 255.0
 
 
 def render_textured_dqs_sequence(
@@ -42,7 +94,6 @@ def render_textured_dqs_sequence(
 
     bone, girth = sanitize_fn(bone, girth)
     mesh, T_v, T_uv = load_rig_fn(rig_path)
-    res_h, res_w = texture_bgr.shape[:2]
 
     T = clip.T
     q_t = torch.tensor(clip.q, dtype=torch.float32)
@@ -54,6 +105,29 @@ def render_textured_dqs_sequence(
 
     with torch.no_grad():
         V_all = mesh.vertices(rr_t, rp_t, q_t, H_t, bone=b_t, girth=g_t).cpu().numpy()
+
+    n_b_raw = getattr(mesh, "n_body", None)
+    has_head_uv = (
+        n_b_raw is not None
+        and 0 < int(n_b_raw) < V_all.shape[1]
+        and len(T_v) > 0
+        and bool((T_v.min(axis=1) >= int(n_b_raw)).any())
+    )
+    is_head_tri = (T_v.min(axis=1) >= int(n_b_raw)) if has_head_uv else None
+    head_tex_bgr = _resolve_head_render_texture(texture_bgr) if has_head_uv else None
+    seam_h_idx: np.ndarray | None = None
+    seam_b_idx: np.ndarray | None = None
+    T_norm = T_v
+    if has_head_uv and T > 0:
+        n_bi = int(n_b_raw)
+        dists, idx_b = cKDTree(V_all[0, :n_bi]).query(V_all[0, n_bi:], k=1)
+        sm = dists < 5e-4
+        if np.any(sm):
+            seam_h_idx = n_bi + np.flatnonzero(sm)
+            seam_b_idx = idx_b[sm]
+            weld_id = np.arange(V_all.shape[1], dtype=np.int32)
+            weld_id[seam_h_idx] = seam_b_idx
+            T_norm = weld_id[T_v]
 
     if M_view is None:
         M_view = np.diag([-1.0, 1.0, -1.0])
@@ -156,10 +230,12 @@ def render_textured_dqs_sequence(
         n_u = n / np.maximum(np.linalg.norm(n, axis=-1, keepdims=True), 1e-8)
 
         v_norm = np.zeros_like(Vt, dtype=np.float32)
-        np.add.at(v_norm, T_v[:, 0], n_u)
-        np.add.at(v_norm, T_v[:, 1], n_u)
-        np.add.at(v_norm, T_v[:, 2], n_u)
+        np.add.at(v_norm, T_norm[:, 0], n_u)
+        np.add.at(v_norm, T_norm[:, 1], n_u)
+        np.add.at(v_norm, T_norm[:, 2], n_u)
         v_norm /= np.maximum(np.linalg.norm(v_norm, axis=-1, keepdims=True), 1e-8)
+        if seam_h_idx is not None and seam_b_idx is not None:
+            v_norm[seam_h_idx] = v_norm[seam_b_idx]
 
         z_tri = (zc[T_v[:, 0]] + zc[T_v[:, 1]] + zc[T_v[:, 2]]) / 3.0
         front = (n_u[:, 2] > 0.0) & (z_tri > 0.3)
@@ -197,18 +273,15 @@ def render_textured_dqs_sequence(
                 + w1[:, None] * T_uv[tids, 1, :]
                 + w2[:, None] * T_uv[tids, 2, :]
             )
-            tx = np.clip(uv_p[:, 0] * (res_w - 1), 0.0, res_w - 1.001)
-            ty = np.clip((1.0 - uv_p[:, 1]) * (res_h - 1), 0.0, res_h - 1.001)
-            tx0, ty0 = np.floor(tx).astype(np.int32), np.floor(ty).astype(np.int32)
-            fx_t, fy_t = (tx - tx0)[:, None], (ty - ty0)[:, None]
-            c00 = texture_bgr[ty0, tx0].astype(np.float32)
-            c10 = texture_bgr[ty0, tx0 + 1].astype(np.float32)
-            c01 = texture_bgr[ty0 + 1, tx0].astype(np.float32)
-            c11 = texture_bgr[ty0 + 1, tx0 + 1].astype(np.float32)
-            col_srgb = (
-                (c00 * (1.0 - fx_t) + c10 * fx_t) * (1.0 - fy_t)
-                + (c01 * (1.0 - fx_t) + c11 * fx_t) * fy_t
-            ) / 255.0
+            if is_head_tri is not None and head_tex_bgr is not None:
+                h_mask = is_head_tri[tids]
+                col_srgb = np.empty((len(tids), 3), dtype=np.float32)
+                if np.any(~h_mask):
+                    col_srgb[~h_mask] = _sample_bilinear_bgr(texture_bgr, uv_p[~h_mask])
+                if np.any(h_mask):
+                    col_srgb[h_mask] = _sample_bilinear_bgr(head_tex_bgr, uv_p[h_mask])
+            else:
+                col_srgb = _sample_bilinear_bgr(texture_bgr, uv_p)
             albedo_lin = np.power(np.clip(col_srgb, 0.0, 1.0), 2.2)
 
             n_p = (

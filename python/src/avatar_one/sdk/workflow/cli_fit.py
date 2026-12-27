@@ -427,13 +427,13 @@ def _cmd_bake_body(args) -> int:
     import cv2
     import numpy as np
     from avatar_one.sdk.fit.texture.body_bake import bake_body_texture, generate_body_bump_map
-    from avatar_one.sdk.runtime.preview import _find_base_rig, resolve_body_shape
+    from avatar_one.sdk.runtime.preview import _find_body_rig, resolve_body_shape
 
     repo = _get_repo()
     tpl = _default_template()
-    rig = _find_base_rig()
+    rig = _find_body_rig()
     if rig is None:
-        emit_event("bake.error", "error", 1.0, "nenalezen base_rig.npz")
+        emit_event("bake.error", "error", 1.0, "nenalezen rig těla (default_body_rig.npz / base_rig.npz)")
         return 1
     npz_path = (
         pathlib.Path(args.arrays)

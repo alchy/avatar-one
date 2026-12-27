@@ -87,11 +87,11 @@ def _cmd_import_video(args) -> int:
 
 def _cmd_export_glb(args) -> int:
     from avatar_one.sdk.export.glb import export_avatar_glb
-    from avatar_one.sdk.runtime.preview import _find_base_rig, resolve_body_shape
+    from avatar_one.sdk.runtime.preview import _find_body_rig, resolve_body_shape
 
-    rig = _find_base_rig()
+    rig = _find_body_rig()
     if rig is None:
-        emit_event("export.glb.error", "error", 1.0, "nenalezen base_rig.npz")
+        emit_event("export.glb.error", "error", 1.0, "nenalezen rig těla (default_body_rig.npz / base_rig.npz)")
         return 1
 
     avatar_id = getattr(args, "avatar_id", "") or ""
@@ -199,7 +199,7 @@ def _cmd_export_video(args) -> int:
     import numpy as np
     import shutil
     from avatar_one.sdk.fit.texture.body_bake import render_textured_dqs_sequence
-    from avatar_one.sdk.runtime.preview import _find_base_rig, _yaw_only_view_matrix, export_clip_preview
+    from avatar_one.sdk.runtime.preview import _find_body_rig, _yaw_only_view_matrix, export_clip_preview
 
     tpl = _default_template()
     ed_dir = REPO / "data" / "derived" / "editor"
@@ -223,7 +223,7 @@ def _cmd_export_video(args) -> int:
 
     # Pokud je zadán arrays nebo yaw != 0, vyrenderujeme čerstvou sekvenci
     clip = _load_clip_from_arrays_npz(npz_path) if (npz_path and npz_path.is_file()) else _make_demo_clip(tpl, n_frames=24)
-    rig_p = _find_base_rig()
+    rig_p = _find_body_rig()
     tmp_dir = ed_dir / "_export_tmp"
     if tmp_dir.exists():
         shutil.rmtree(tmp_dir, ignore_errors=True)

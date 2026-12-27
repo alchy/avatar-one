@@ -201,7 +201,11 @@ def graft_head_to_body(
         Vb, neck_joint_pos=neck_joint_pos, head_joint_pos=head_joint_pos
     )
     y_top_body = float(Vb[:, 1].max())
-    body_head_h = max(y_top_body - y_cut, 0.14)
+    if y_top_body - y_cut < 0.12:
+        y_bot_body = float(Vb[:, 1].min())
+        body_head_h = max((y_cut - y_bot_body) * (0.153 / 0.847), 0.20)
+    else:
+        body_head_h = max(y_top_body - y_cut, 0.14)
 
     # Align detail head: find the true narrowest neck cross-section on Vh (avoids cutting bust shoulders)
     head_y_cut_local = _find_head_neck_cut_y(Vh)

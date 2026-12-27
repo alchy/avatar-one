@@ -61,8 +61,17 @@ def bake_body_texture(
 
     bone, girth = sanitize_fn(bone, girth)
     mesh, T_v, T_uv = load_rig_fn(rig_path)
-    ys, xs, tids, bary = rasterize_fn(T_uv, resolution)
-    tv_tex = T_v[tids]  # (N_tex, 3)
+    n_b = getattr(mesh, "n_body", None)
+    if n_b is not None and int(n_b) > 0 and len(T_v) > 0 and int(T_v.max()) >= int(n_b):
+        mask_b = T_v.max(axis=1) < int(n_b)
+        T_v_body = T_v[mask_b]
+        T_uv_body = T_uv[mask_b]
+    else:
+        T_v_body = T_v
+        T_uv_body = T_uv
+
+    ys, xs, tids, bary = rasterize_fn(T_uv_body, resolution)
+    tv_tex = T_v_body[tids]  # (N_tex, 3)
     n_tex = len(ys)
 
     T = min(clip.T, len(cams), len(frames_bgr))
@@ -97,9 +106,9 @@ def bake_body_texture(
         gt_mask, has_clean_fg_mask = fg_mask_fn(bgr, mesh_hint)
         fg_dist = cv2.distanceTransform((gt_mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
 
-        v0 = V_cam[T_v[:, 0]]
-        v1 = V_cam[T_v[:, 1]]
-        v2 = V_cam[T_v[:, 2]]
+        v0 = V_cam[T_v_body[:, 0]]
+        v1 = V_cam[T_v_body[:, 1]]
+        v2 = V_cam[T_v_body[:, 2]]
         n_tri = np.cross(v1 - v0, v2 - v0)
         n_tri = n_tri / np.maximum(np.linalg.norm(n_tri, axis=-1, keepdims=True), 1e-8)
 

@@ -10,6 +10,7 @@ import warnings
 import cv2
 import numpy as np
 import torch
+from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from avatar_one.sdk.core.motion import MotionClip
@@ -23,6 +24,54 @@ from avatar_one.sdk.head.rig_uv import load_full_rig_and_uv as _default_load_rig
 from .uv_atlas import _resolve_facade_attr, generate_body_bump_map
 
 _LOG = logging.getLogger(__name__)
+
+
+def _compute_seam_welded_normals(V_seq: np.ndarray, T_all: np.ndarray, n_body: int) -> tuple[np.ndarray, np.ndarray]:
+    """Spočte hladké normály `(T, n_body, 3)` a `(T, N - n_body, 3)` svařené přes shodné vrcholy švu krku (`< 0.5 mm`)."""
+    n_tot = V_seq.shape[1]
+    weld_id = np.arange(n_tot, dtype=np.int32)
+    seam_h: np.ndarray | None = None
+    seam_b: np.ndarray | None = None
+    if len(V_seq) > 0 and 0 < n_body < n_tot:
+        dists, idx_b = cKDTree(V_seq[0, :n_body]).query(V_seq[0, n_body:], k=1)
+        sm = dists < 5e-4
+        if np.any(sm):
+            seam_h = n_body + np.flatnonzero(sm)
+            seam_b = idx_b[sm]
+            weld_id[seam_h] = seam_b
+    T_w = weld_id[T_all]
+    wi0, wi1, wi2 = T_w[:, 0], T_w[:, 1], T_w[:, 2]
+    N_all = np.zeros_like(V_seq, dtype=np.float32)
+    for ti in range(len(V_seq)):
+        Vt = V_seq[ti]
+        fn = np.cross(Vt[wi1] - Vt[wi0], Vt[wi2] - Vt[wi0])
+        fn /= np.maximum(np.linalg.norm(fn, axis=-1, keepdims=True), 1e-8)
+        nt = np.zeros_like(Vt, dtype=np.float32)
+        np.add.at(nt, wi0, fn)
+        np.add.at(nt, wi1, fn)
+        np.add.at(nt, wi2, fn)
+        nt /= np.maximum(np.linalg.norm(nt, axis=-1, keepdims=True), 1e-8)
+        if seam_h is not None and seam_b is not None:
+            nt[seam_h] = nt[seam_b]
+        N_all[ti] = nt
+    return N_all[:, :n_body], N_all[:, n_body:]
+
+
+def _is_custom_head_request(head_bank_dir: pathlib.Path | str | None) -> bool:
+    """Rozliší explicitní vlastní hlavu od prázdné / `default_head` banky."""
+    if head_bank_dir is None or not str(head_bank_dir).strip():
+        return False
+    hb = pathlib.Path(head_bank_dir)
+    if (hb / "fitted_head.json").is_file():
+        return True
+    if hb.name == "default_head":
+        return False
+    try:
+        from avatar_one.sdk.head.loader import default_head_bank_dir
+
+        return hb.resolve() != default_head_bank_dir().resolve()
+    except Exception:
+        return True
 
 
 def export_preview_mesh_bin(
@@ -79,15 +128,74 @@ def export_preview_mesh_bin(
     V_v[:, :, 2] -= center_xz[1]
     V_v[:, :, 1] -= min_y
 
-    # Čisté topologické přišití hlavy ze `sdk/head` přes spliny (`fourier:8`) + Hermite C1 pás (`stitch_head_pack_to_body`).
+    # Čisté topologické přišití hlavy ze `sdk/head` nebo přímé oddělení C2-přišité hlavy u `default_body_rig.npz` (`mesh.n_body`).
     bin_p = pathlib.Path(out_bin)
     ed_dir = bin_p.parent
     extra_layer_meta: dict = {}
-    V_body_export = V_v
-    T_v_body = T_v
-    T_uv_body = T_uv
+    n_b_raw = getattr(mesh, "n_body", None)
+    has_embedded_head = (
+        n_b_raw is not None
+        and 0 < int(n_b_raw) < V_v.shape[1]
+        and len(T_v) > 0
+        and bool((T_v.min(axis=1) >= int(n_b_raw)).any())
+    )
+    if has_embedded_head:
+        n_bi = int(n_b_raw)
+        mask_b_rig = T_v.max(axis=1) < n_bi
+        mask_h_rig = T_v.min(axis=1) >= n_bi
+        T_body_rig = T_v[mask_b_rig].astype(np.int32)
+        T_uv_body_rig = T_uv[mask_b_rig]
+        T_head_rig = (T_v[mask_h_rig] - n_bi).astype(np.int32)
+        T_uv_head_rig = T_uv[mask_h_rig]
+        V_body_default = V_v[:, :n_bi]
+        T_v_default = T_body_rig
+        T_uv_default = T_uv_body_rig
+    else:
+        n_bi = 0
+        T_body_rig, T_uv_body_rig = T_v, T_uv
+        T_head_rig, T_uv_head_rig = T_v[:0], T_uv[:0]
+        V_body_default = V_v
+        T_v_default = T_v
+        T_uv_default = T_uv
+
+    V_body_export = V_body_default
+    T_v_body = T_v_default
+    T_uv_body = T_uv_default
     N_body_override: np.ndarray | None = None
-    if "head" in mesh.seg_names:
+
+    if has_embedded_head and not _is_custom_head_request(head_bank_dir):
+        N_body_override, N_head_override = _compute_seam_welded_normals(V_v, T_v, n_bi)
+        head_tex_use = None
+        head_bump_use = None
+        bank_id = "default_head"
+        try:
+            from avatar_one.sdk.head import load_head_pack
+
+            pack_def = load_head_pack(head_bank_dir if (head_bank_dir and str(head_bank_dir).strip()) else None)
+            head_tex_use = pack_def.color_png
+            head_bump_use = pack_def.bump_png
+            bank_id = pack_def.info.id
+        except Exception:
+            pass
+        if head_tex_use is not None and head_tex_use.is_file() and texture_path and pathlib.Path(texture_path).is_file():
+            head_tex_use = match_skin_fn(
+                head_tex_use, pathlib.Path(texture_path), ed_dir / "head_texture_matched.png", blend=0.55
+            )
+        head_bin = ed_dir / "preview_head_mesh.bin"
+        write_ithm_fn(
+            V_v[:, n_bi:],
+            T_head_rig,
+            T_uv_head_rig,
+            head_bin,
+            fps=float(clip.fps),
+            texture_path=head_tex_use,
+            bump_path=head_bump_use,
+            N_override=N_head_override,
+        )
+        extra_layer_meta["head_mesh_bin"] = str(head_bin.resolve())
+        extra_layer_meta["head_bank_id"] = bank_id
+        extra_layer_meta["seam_open_edges"] = 0
+    elif "head" in mesh.seg_names:
         try:
             from avatar_one.sdk.head import (
                 NeckFitParams,
@@ -105,8 +213,7 @@ def export_preview_mesh_bin(
                 if fh_json.is_file():
                     try:
                         fh_doc = json.loads(fh_json.read_text(encoding="utf-8"))
-                        if fh_doc.get("bank_dir"):
-                            resolved_bank_dir = fh_doc["bank_dir"]
+                        resolved_bank_dir = fh_doc.get("bank_dir") or None
                         scale_override_use = float(fh_doc.get("scale_override", 1.0))
                         neck_y_offset_use = float(fh_doc.get("neck_y_offset_mm", 0.0)) * 1e-3
                         nfd = fh_doc.get("params") or {}
@@ -138,13 +245,18 @@ def export_preview_mesh_bin(
             b1 = b_t[:1] if b_t is not None else None
             g1 = g_t[:1] if g_t is not None else None
             with torch.no_grad():
-                V_rest = mesh.vertices(eye1, z1, mesh.q_rest[None], H1, bone=b1, girth=g1)[0].cpu().numpy()
+                V_rest_full = mesh.vertices(eye1, z1, mesh.q_rest[None], H1, bone=b1, girth=g1)[0].cpu().numpy()
                 R_h0_all, P_h0_all, _ = mesh.k.fk(eye1, z1, mesh.q_rest[None], H1, bone=b1)
                 R0_all = R_h0_all[0].cpu().numpy().astype(np.float64)
                 P0_all = P_h0_all[0].cpu().numpy().astype(np.float64)
                 P_h0 = P0_all[h_seg]
                 P_n0 = P0_all[n_seg]
-            W_rig = mesh.W.cpu().numpy().astype(np.float64)
+            W_rig_full = mesh.W.cpu().numpy().astype(np.float64)
+
+            V_rest_stitch = V_rest_full[:n_bi] if has_embedded_head else V_rest_full
+            W_rig_stitch = W_rig_full[:n_bi] if has_embedded_head else W_rig_full
+            T_v_stitch = T_body_rig if has_embedded_head else T_v
+            T_uv_stitch = T_uv_body_rig if has_embedded_head else T_uv
 
             head_scale_rep = None
             if arrays_path is not None and abs(scale_override_use - 1.0) < 1e-4:
@@ -152,7 +264,7 @@ def export_preview_mesh_bin(
                     head_scale_rep = estimate_head_scale_from_video(
                         pack,
                         arrays_path,
-                        body_rest_positions=V_rest,
+                        body_rest_positions=V_rest_stitch,
                         neck_joint_pos=P_n0,
                         head_joint_pos=P_h0,
                         stature_m=float(clip.height),
@@ -163,13 +275,13 @@ def export_preview_mesh_bin(
                     head_scale_rep = None
 
             st = stitch_head_pack_to_body(
-                V_rest,
-                T_v,
-                T_uv,
+                V_rest_stitch,
+                T_v_stitch,
+                T_uv_stitch,
                 pack,
                 neck_joint_pos=P_n0,
                 head_joint_pos=P_h0,
-                body_skin_weights=W_rig,
+                body_skin_weights=W_rig_stitch,
                 head_bone_index=h_seg,
                 target_head_to_stature=None if head_scale_rep is not None else target_head_to_stature,
                 scale_override=scale_override_use,
@@ -262,9 +374,9 @@ def export_preview_mesh_bin(
             )
             _LOG.warning(msg)
             warnings.warn(msg, RuntimeWarning, stacklevel=2)
-            V_body_export = V_v
-            T_v_body = T_v
-            T_uv_body = T_uv
+            V_body_export = V_body_default
+            T_v_body = T_v_default
+            T_uv_body = T_uv_default
             N_body_override = None
             extra_layer_meta = {}
 

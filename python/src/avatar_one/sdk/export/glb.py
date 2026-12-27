@@ -359,6 +359,28 @@ def export_avatar_glb(
     primitives: list[GlbPrimitive] = []
     body_png = _encode_png_bytes(texture_path=texture_path)
 
+    n_b_raw = getattr(mesh, "n_body", None)
+    has_embedded_head = (
+        n_b_raw is not None
+        and 0 < int(n_b_raw) < len(V_body_sdk)
+        and len(T_v) > 0
+        and bool((T_v.min(axis=1) >= int(n_b_raw)).any())
+    )
+    if has_embedded_head:
+        n_bi = int(n_b_raw)
+        mask_b = T_v.max(axis=1) < n_bi
+        mask_h = T_v.min(axis=1) >= n_bi
+        T_body = T_v[mask_b].astype(np.int32)
+        T_uv_body = T_uv[mask_b]
+        T_head_local = (T_v[mask_h] - n_bi).astype(np.int32)
+        T_uv_head = T_uv[mask_h]
+        V_body_only_sdk = V_body_sdk[:n_bi]
+    else:
+        n_bi = 0
+        T_body, T_uv_body = T_v, T_uv
+        T_head_local, T_uv_head = T_v[:0], T_uv[:0]
+        V_body_only_sdk = V_body_sdk
+
     if head_npz is not None and pathlib.Path(head_npz).is_file():
         with np.load(str(head_npz), allow_pickle=False) as hz:
             V_head = np.asarray(hz["positions"], dtype=np.float32)
@@ -370,8 +392,8 @@ def export_avatar_glb(
 
             # Graft in the SAME coordinate frame (SDK +Z front) BEFORE applying M_gl to both
             graft_res = graft_head_to_body(
-                V_body_sdk, T_v, V_head, F_head,
-                body_uv=T_uv, head_uv=UV_head,
+                V_body_only_sdk, T_body, V_head, F_head,
+                body_uv=T_uv_body, head_uv=UV_head,
                 neck_joint_pos=neck_joint_pos,
                 head_joint_pos=head_joint_pos,
             )
@@ -390,10 +412,10 @@ def export_avatar_glb(
                 texture_png_bytes=_encode_png_bytes(texture_path=head_texture_path),
             ))
         else:
-            V_body_gl = V_body_gl_raw - origin_gl[None, :]
+            V_body_gl = (V_body_gl_raw[:n_bi] if has_embedded_head else V_body_gl_raw) - origin_gl[None, :]
             V_head_gl = (V_head @ M_gl.T).astype(np.float32)
             primitives.append(GlbPrimitive(
-                name="Body", positions=V_body_gl, triangles=T_v, uv=T_uv, texture_png_bytes=body_png,
+                name="Body", positions=V_body_gl, triangles=T_body, uv=T_uv_body, texture_png_bytes=body_png,
             ))
             primitives.append(GlbPrimitive(
                 name="Head",
@@ -402,6 +424,49 @@ def export_avatar_glb(
                 uv=UV_head,
                 texture_png_bytes=_encode_png_bytes(texture_path=head_texture_path),
             ))
+    elif has_embedded_head:
+        from scipy.spatial import cKDTree
+
+        V_full_gl = V_body_gl_raw - origin_gl[None, :]
+        weld_id = np.arange(len(V_full_gl), dtype=np.int32)
+        dists, idx_b = cKDTree(V_full_gl[:n_bi]).query(V_full_gl[n_bi:], k=1)
+        sm = dists < 5e-4
+        if np.any(sm):
+            seam_h = n_bi + np.flatnonzero(sm)
+            seam_b = idx_b[sm]
+            weld_id[seam_h] = seam_b
+            N_welded = _compute_smooth_normals(V_full_gl, weld_id[T_v])
+            N_welded[seam_h] = N_welded[seam_b]
+        else:
+            N_welded = _compute_smooth_normals(V_full_gl, T_v)
+
+        head_png = _encode_png_bytes(texture_path=head_texture_path)
+        if head_png is None:
+            try:
+                from avatar_one.sdk.head.loader import load_head_pack
+
+                pack_def = load_head_pack()
+                if pack_def.color_png is not None and pack_def.color_png.is_file():
+                    head_png = _encode_png_bytes(texture_path=pack_def.color_png)
+            except Exception:
+                head_png = None
+
+        primitives.append(GlbPrimitive(
+            name="Body",
+            positions=V_full_gl[:n_bi],
+            triangles=T_body,
+            uv=T_uv_body,
+            normals=N_welded[:n_bi],
+            texture_png_bytes=body_png,
+        ))
+        primitives.append(GlbPrimitive(
+            name="Head",
+            positions=V_full_gl[n_bi:],
+            triangles=T_head_local,
+            uv=T_uv_head,
+            normals=N_welded[n_bi:],
+            texture_png_bytes=head_png,
+        ))
     else:
         V_body_gl = V_body_gl_raw - origin_gl[None, :]
         primitives.append(GlbPrimitive(

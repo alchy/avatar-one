@@ -58,17 +58,22 @@ def compute_volume_prior_scale(
     p_n = np.asarray(neck_joint_pos, dtype=np.float64)
     p_h = np.asarray(head_joint_pos, dtype=np.float64)
 
-    # Originální hlava v tělovém rigu (brada až temeno)
-    orig_front = vb[(vb[:, 1] > p_n[1] + 0.03) & (vb[:, 2] > p_n[2] + 0.055)]
-    orig_chin_y = float(orig_front[:, 1].min()) if len(orig_front) >= 8 else float(p_h[1] - 0.025)
+    # Originální hlava v tělovém rigu (brada až temeno; pokud už byla hlava odříznuta u krku, odhadni z výšky krku)
     orig_crown_y = float(vb[:, 1].max())
-    orig_head = vb[vb[:, 1] >= orig_chin_y]
-    if len(orig_head) < 20:
-        return 1.0, (0.22, 0.16, 0.20)
-
-    h_orig = max(orig_crown_y - orig_chin_y, 0.14)
-    w_orig = max(float(orig_head[:, 0].max() - orig_head[:, 0].min()), 0.11)
-    d_orig = max(float(orig_head[:, 2].max() - orig_head[:, 2].min()), 0.14)
+    if orig_crown_y - float(p_h[1]) < 0.05:
+        stature_est = max((float(p_h[1]) - float(vb[:, 1].min())) / 0.88, 1.50)
+        h_orig = max(0.138 * stature_est, 0.14)
+        w_orig = max(0.72 * h_orig, 0.11)
+        d_orig = max(0.88 * h_orig, 0.14)
+    else:
+        orig_front = vb[(vb[:, 1] > p_n[1] + 0.03) & (vb[:, 2] > p_n[2] + 0.055)]
+        orig_chin_y = float(orig_front[:, 1].min()) if len(orig_front) >= 8 else float(p_h[1] - 0.025)
+        orig_head = vb[vb[:, 1] >= orig_chin_y]
+        if len(orig_head) < 20:
+            return 1.0, (0.22, 0.16, 0.20)
+        h_orig = max(orig_crown_y - orig_chin_y, 0.14)
+        w_orig = max(float(orig_head[:, 0].max() - orig_head[:, 0].min()), 0.11)
+        d_orig = max(float(orig_head[:, 2].max() - orig_head[:, 2].min()), 0.14)
 
     # Surový HeadPack (brada až temeno)
     raw_front = vh[(vh[:, 1] > vh[:, 1].min() + 0.07) & (vh[:, 2] > 0.050)]

@@ -12,7 +12,7 @@ from avatar_one.sdk.contracts import PREVIEW_FORMAT
 from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.core.species import Template
 from avatar_one.sdk.runtime.preview_stages.assets_hash import (
-    _find_base_rig,
+    _find_body_rig,
     _find_video_for_meta,
     compute_pipeline_fingerprint,
     resolve_body_shape,
@@ -194,7 +194,7 @@ def export_clip_preview(
                 body_uv_path = cand_uv
                 break
 
-    rig_p_uv = _find_base_rig()
+    rig_p_uv = _find_body_rig()
     mesh_meta_file = ""
     if rig_p_uv is not None:
         try:

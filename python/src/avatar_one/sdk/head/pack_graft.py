@@ -261,14 +261,30 @@ def stitch_head_pack_to_body(
 
     vb = np.asarray(body_positions, dtype=np.float64)
     tb = np.asarray(body_triangles, dtype=np.int64)
+    b_uv = np.asarray(body_uv, dtype=np.float64)
     vh = np.asarray(head_pack.positions, dtype=np.float64)
     th_tri = np.asarray(head_pack.triangles, dtype=np.int64)
     p_n = np.asarray(neck_joint_pos, dtype=np.float64)
     p_h = np.asarray(head_joint_pos, dtype=np.float64)
 
+    # Svaření shodných 3D vrcholů rozdělených na UV švech (např. u `default_body_rig.npz`), per-corner UV zůstává nedotčeno
+    q_vb = np.round(vb * 20000.0).astype(np.int64)
+    _, first_v, inv_v = np.unique(q_vb, axis=0, return_index=True, return_inverse=True)
+    if len(first_v) < len(vb):
+        vb = vb[first_v]
+        if body_skin_weights is not None:
+            body_skin_weights = np.asarray(body_skin_weights, dtype=np.float64)[first_v]
+        tb_w = inv_v[tb]
+        ok_tb = (tb_w[:, 0] != tb_w[:, 1]) & (tb_w[:, 1] != tb_w[:, 2]) & (tb_w[:, 0] != tb_w[:, 2])
+        tb = tb_w[ok_tb]
+        b_uv = b_uv[ok_tb]
+
     body_y_min = float(vb[:, 1].min())
     body_y_max = float(vb[:, 1].max())
-    stature = max(body_y_max - body_y_min, 0.5)
+    if body_y_max - float(p_h[1]) < 0.05:
+        stature = max((float(p_h[1]) - body_y_min) / 0.88, body_y_max - body_y_min, 0.5)
+    else:
+        stature = max(body_y_max - body_y_min, 0.5)
 
     axis_vec = p_h - p_n
     axis_len = float(np.linalg.norm(axis_vec))
@@ -358,7 +374,7 @@ def stitch_head_pack_to_body(
         window=0.025,
     )
 
-    body_uv_cut = att.cut_body.corner_attr(tb, np.asarray(body_uv, dtype=np.float64)).astype(np.float32)
+    body_uv_cut = att.cut_body.corner_attr(tb, b_uv).astype(np.float32)
     h_uv_src = head_pack.uv_per_corner if head_pack.uv_per_corner is not None else np.zeros((len(th_tri), 3, 2), dtype=np.float32)
     head_uv_cut = att.cut_part.corner_attr(th_tri, np.asarray(h_uv_src, dtype=np.float64)).astype(np.float32)
 
