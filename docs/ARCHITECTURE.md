@@ -20,7 +20,7 @@ Závislosti směřují výhradně shora dolů (`L5 -> L4 -> L3 -> L2 -> L1 -> L0
 
 ```mermaid
 flowchart TD
-    L5["L5 Aplikace: sdk/workflow/ CLI, web/ Studio, ui/ C++ GUI"]
+    L5["L5 Aplikace: sdk/workflow/ (CLI + services/), web/ Studio, ui/ C++ GUI"]
     L4_rt["L4 Runtime: sdk/runtime/ (preview + preview_stages/, behavior)"]
     L4_ex["L4 Export: sdk/export/ (glb)"]
     L3_fit["L3 Fit: sdk/fit/ (spacetime_stages/, body_shape, head/, texture/body_bake_stages/, metrics/)"]
@@ -114,10 +114,11 @@ Real-time běhové prostředí, generování náhledů a export 3D assetů:
   - `glb.py` — export sjednoceného otexturovaného DQS avatara (včetně přišité 3D hlavy) do standardního glTF 2.0 / `.glb`.
 
 #### L5 — `sdk/workflow/`, `web/` a `ui/`
-Tenká aplikační a prezentační vrstva volající služby nižších vrstev:
-- **`sdk/workflow/`:** CLI `python -m avatar_one.sdk.workflow` rozdělené podle domén (`cli_fit.py`, `cli_nn.py`, `cli_head.py`, `cli_export.py`, `cli_runtime.py`, `cli_metrics.py`, `cli_helpers.py`, `project.py`, `editor_api.py`) — příkazy `motion-metrics`, `infer-nn`, `train-nn`, `fit-motion`, `fit-body`, `fit-head`, `bake-body`, `export-preview`, `export-glb`, `run-behavior`, `scan-clips` aj., komunikující přes proud událostí `ithaca-job-events/1`.
-- **`web/`:** HTTP server, správa úloh a Web Studio (`server.py`, `jobs.py`, `data.py`, `ui.py`).
-- **`ui/`:** Nativní C++17 GUI nad `ithaca-lib` (`avatar_one_app`, `head_fit_app`, OpenGL 3D `scene_viewport_3d`, `mesh_clip` ITHM v1 čtečka, `workflow_runner`, `pipeline_hash.cpp`).
+Tenká aplikační a prezentační vrstva volající služby nižších vrstev (bez importů `sdk/workflow -> web`):
+- **`sdk/workflow/services/`:** čisté, typované aplikační služby bez závislosti na `argparse` (`fit_service.py`, `body_service.py`, `export_service.py`, `nn_service.py`, `motion_gen_service.py`, `ServiceResult`) přijímající explicitní datové třídy / parametry a vysílající události `ithaca-job-events/1`.
+- **`sdk/workflow/` CLI adaptéry:** `python -m avatar_one.sdk.workflow` rozdělené na tenké CLI adaptéry (`cli_fit.py`, `cli_nn.py`, `cli_head.py`, `cli_export.py`, `cli_runtime.py`, `cli_metrics.py`, `cli_helpers.py`, `project.py`, `editor_api.py`), které pouze rozbalí argumenty a delegují na `sdk/workflow/services/` a nižší vrstvy.
+- **`web/`:** HTTP server, správa úloh a modulární Web Studio (`server.py`, `jobs.py`, `data.py`, `ui.py`, `ui_styles.py`, `ui_scripts.py`).
+- **`ui/`:** Nativní C++17 GUI nad `ithaca-lib` (`avatar_one_app`, `head_fit_app`, OpenGL 3D `scene_viewport_3d`, `mesh_clip` ITHM v1 čtečka, `workflow_runner`, `pipeline_hash.cpp`), kde každý `.cpp` / `.h` soubor podléhá striktnímu limitu `<= 650` řádků.
 
 ---
 
@@ -152,8 +153,8 @@ flowchart LR
 
 ## 4. Architektonické invarianty (vynucované automatickými testy)
 
-1. **0 cyklických či zpětných importů mezi vrstvami (`test_no_backward_layer_imports`):** žádný modul v `L0..L4` nesmí importovat vyšší vrstvu ani zakázanou sousední doménu (`fit` nesmí importovat `nn`, `nn` nesmí importovat `fit`, `fit/head` a `fit/texture` jsou vzájemně oddělené).
-2. **0 monolitů nad 800 řádků (`test_anti_monolith_line_limits`):** každý Python soubor v `python/src/avatar_one/` podléhá stropu 800 řádků; velké řešiče a exportéry jsou rozděleny do kohezních fázových podbalíků (`spacetime_stages/`, `refine_stages/`, `body_bake_stages/`, `preview_stages/`) za tenkou veřejnou fasádou.
+1. **0 cyklických či zpětných importů mezi vrstvami (`test_no_backward_layer_imports`):** žádný modul v `L0..L4` (ani `sdk/workflow` vůči `web`) nesmí importovat vyšší vrstvu ani zakázanou sousední doménu (`fit` nesmí importovat `nn`, `nn` nesmí importovat `fit`, `fit/head` a `fit/texture` jsou vzájemně oddělené).
+2. **0 monolitů v Pythonu (`<= 800` řádků, L5 `sdk/workflow` & `web` `<= 380` řádků) i C++ UI (`<= 650` řádků):** `test_anti_monolith_line_limits`, `test_cpp_ui_anti_monolith_line_limits` (`MAX_CPP_UI_FILE_LINES = 650`, 0 výjimek v `ui/src`, `ui/include`, `ui/tests`) a `test_workflow_services.py` vynucují kohezní modulární rozklad napříč celým repozitářem.
 3. **0 pevných externích cest mimo `sdk/core/paths.py` (`test_no_hardcoded_external_paths_outside_core_paths`):** žádný jiný modul nesmí v kódu obsahovat absolutní uživatelské cesty (`/Users/`, `/home/`) ani názvy sesterských pracovních složek.
 4. **0 přímých přístupů k `.offset[0]` mimo `sdk/body/kin.py` (`test_p2_no_raw_offset0_outside_kin_py`):** převod mezi pozicí pánve a počátkem kořene kostry probíhá výhradně přes `Kin.pelvis_to_root` a `Kin.root_to_pelvis` (shoda `Kin` vs `Mesh.k` `<= 0.1 mm` v `test_p1_kin_and_mesh_skeleton_match_within_0_1_mm`).
 5. **1:1 bitová shoda Python a C++ `pipeline_hash` (`test_avatar_one_ui` + `compute_pipeline_fingerprint`):** 64bit FNV-1a otisk klíčových fází pipeline, aktivní šablony kostry (`AVATAR_ONE_SKELETON`), aktivního tělového rigu (`AVATAR_ONE_BODY`) a vah `fitnet_teacher.pt` vrací identický 16znakový hex řetězec v Pythonu (`sdk/runtime/preview_stages/assets_hash.py`) i v C++ (`ui/src/pipeline_hash.cpp`).

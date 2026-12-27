@@ -9,6 +9,7 @@ REPO = pathlib.Path(__file__).resolve().parents[2]
 PKG_ROOT = REPO / "python" / "src" / "avatar_one"
 
 MAX_NEW_FILE_LINES = 800
+MAX_CPP_UI_FILE_LINES = 650
 
 # Nulový allowlist monolitů: žádný Python soubor v SDK ani webu nesmí překročit MAX_NEW_FILE_LINES (800).
 MONOLITH_LINE_ALLOWLIST: dict[str, int] = {}
@@ -172,6 +173,12 @@ def test_no_backward_layer_imports() -> None:
                 "avatar_one.web",
             ),
         ),
+        (
+            PKG_ROOT / "sdk" / "workflow",
+            (
+                "avatar_one.web",
+            ),
+        ),
     ]
 
     violations: list[str] = []
@@ -198,6 +205,26 @@ def test_anti_monolith_line_limits() -> None:
             violations.append(f"{rel}: {n_lines} řádků (limit {limit})")
 
     assert not violations, f"Překročen anti-monolit limit řádků: {violations}"
+
+
+def test_cpp_ui_anti_monolith_line_limits() -> None:
+    """Žádný C++ soubor (.cpp, .h) v ui/src, ui/include ani ui/tests nesmí překročit 650 řádků (0 výjimek)."""
+    ui_roots = (REPO / "ui" / "src", REPO / "ui" / "include", REPO / "ui" / "tests")
+    violations: list[str] = []
+    checked = 0
+    for root in ui_roots:
+        if not root.is_dir():
+            continue
+        for fp in sorted(root.rglob("*")):
+            if fp.is_file() and fp.suffix in (".cpp", ".h"):
+                checked += 1
+                rel = fp.relative_to(REPO).as_posix()
+                n_lines = len(fp.read_text(encoding="utf-8").splitlines())
+                if n_lines > MAX_CPP_UI_FILE_LINES:
+                    violations.append(f"{rel}: {n_lines} řádků (limit {MAX_CPP_UI_FILE_LINES})")
+
+    assert checked > 0, "Nebyly nalezeny žádné C++ soubory v ui/"
+    assert not violations, f"Překročen C++ UI anti-monolit limit řádků ({MAX_CPP_UI_FILE_LINES}): {violations}"
 
 
 FORBIDDEN_EXTERNAL_PATH_SUBSTRINGS: tuple[str, ...] = (
