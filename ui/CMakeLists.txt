@@ -33,6 +33,7 @@ add_library(avatar_one_ui_core STATIC
     src/mesh_clip.cpp
     src/pipeline_hash.cpp
     src/preview_data.cpp
+    src/preview_data_loader.cpp
     src/workflow_runner.cpp)
 ithaca_target_defaults(avatar_one_ui_core)
 target_include_directories(avatar_one_ui_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -44,7 +45,11 @@ target_compile_definitions(avatar_one_ui_core PRIVATE
 ithaca_add_executable(avatar-one-gui
     SOURCES
         src/avatar_one_app.cpp
+        src/avatar_one_app_jobs.cpp
+        src/avatar_one_app_monitor.cpp
+        src/avatar_one_app_ui.cpp
         src/editor_panels.cpp
+        src/editor_panels_studio.cpp
         src/head_module.cpp
         src/live_preview_watcher.cpp
         src/preview_3d.cpp
@@ -61,6 +66,8 @@ ithaca_add_executable(avatar-one-gui
 ithaca_add_executable(avatar-fit-head-editor
     SOURCES
         src/head_fit_app.cpp
+        src/head_fit_deform.cpp
+        src/head_fit_panels.cpp
     DEPS
         avatar_one_ui_core
         ithaca::gui

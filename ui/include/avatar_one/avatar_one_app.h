@@ -32,29 +32,42 @@ public:
     void onShutdown() override;
 
 private:
-    void startAction(const std::string& tag, const std::vector<std::string>& args);
+    // Lifecycle, disk reload & image slot management (avatar_one_app.cpp)
+    std::string resolvePath(const std::string& rel) const;
     const char* currentAvatarId() const;
     void cycleAvatar(bool busy);
-    void onJobFinished();
     void reloadOutputsFromDisk();
     void reloadMesh3DFromDisk();
     void clearActivePreview();
-    std::string clipCachePreviewPath(const ClipEntry& entry) const;
-    void selectClipEntry(int idx, bool busy, bool force_rebuild = false);
-    bool isClipCacheFresh(const ClipEntry& c) const;
-    void enqueueStaleClips();
-    void pumpStaleRecomputeQueue();
     void checkDiskAutoReload();
     void applyTabViewDefaults(int tab);
     void openImportDialog();
     void syncOverlayImage();
     void releaseImages();
+
+    // Job runner, per-clip cache queue & control API (avatar_one_app_jobs.cpp)
+    void startAction(const std::string& tag, const std::vector<std::string>& args);
+    void onJobFinished();
+    std::string clipCachePreviewPath(const ClipEntry& entry) const;
+    void selectClipEntry(int idx, bool busy, bool force_rebuild = false);
+    bool isClipCacheFresh(const ClipEntry& c) const;
+    void enqueueStaleClips();
+    void pumpStaleRecomputeQueue();
     void pollControlApi();
     void writeControlState();
+
+    // Topbar, stepper, progress monitor, viewport layout & status bar (avatar_one_app_ui.cpp)
+    void drawHeaderAndStepper(
+        ithaca::view::Ui& ui,
+        ithaca::view::Box hdr,
+        ithaca::view::Box tab_row,
+        const WorkflowState& snap,
+        bool busy);
     void drawClipSelector(ithaca::view::Ui& ui, ithaca::view::Box box, bool busy);
     void drawLiveProgressMonitor(ithaca::view::Ui& ui, ithaca::view::Box box, const WorkflowState& snap, bool busy);
     void drawViewportComputingBadge(ithaca::view::Canvas* ov, ithaca::view::Box vp_box, const WorkflowState& snap, bool busy);
     void drawPlaybackBar(ithaca::view::Ui& ui, ithaca::view::Box box);
+    void drawStatusBar(ithaca::view::Ui& ui, ithaca::view::Box sb, bool busy);
 
     ithaca::gui::AppServices& services_;
     WorkflowConfig config_;
@@ -72,6 +85,7 @@ private:
 
     int selected_tab_ = 0;  // 0=Video, 1=Contours, 2=MotionFit, 3=HeadUV, 4=TrainRL, 5=Studio
     int avatar_index_ = 1;  // 0=avatar_100, 1=avatar_101, 2=avatar_102
+    int copy_id_flash_ = 0;
     double last_time_ = 0.0;
     double job_start_time_ = 0.0;
     double job_done_time_ = -10.0;
