@@ -225,3 +225,87 @@ def test_skeleton_env_switch_and_p5_provenance(monkeypatch: pytest.MonkeyPatch, 
     assert payloads[0]["skeleton_id"] == "human-ragdoll-avatar"
     assert payloads[0]["skeleton_sha8"] == prov_rig["skeleton_sha8"]
     assert "body_rig" in payloads[0]
+
+
+def test_p3_legacy_ragdoll_pelvis_alignment_and_bones_grad(tmp_path: pathlib.Path) -> None:
+    """P3: `_load_clip_sample` zachová 3D světovou polohu pánve (< 1e-5 m) a `train_step_teacher` učí `model.bones`."""
+    from avatar_one.sdk.nn import build_model, train_step_teacher
+    from avatar_one.sdk.nn.train import _load_clip_sample
+
+    kin_rig = Kin(RIG_SPECIES_TEMPLATE, device="cpu")
+    kin_rag = Kin(RAGDOLL_SPECIES_TEMPLATE, device="cpu")
+    assert kin_rig.t.id == "human-ragdoll-avatar"
+    assert kin_rag.t.id == "human-ragdoll"
+
+    rng = np.random.default_rng(20261228)
+    T = 10
+    q_fit = rng.normal(scale=0.1, size=(T, kin_rig.ndof)).astype(np.float32)
+    rp_rag = rng.normal(loc=[0.1, 0.0, 2.8], scale=0.2, size=(T, 3)).astype(np.float32)
+    rr_fit = rng.normal(scale=0.5, size=(T, 3)).astype(np.float32)
+    kp2d = np.full((T, kin_rig.nkp, 2), [960.0, 540.0], dtype=np.float32)
+    kp2d[:, :, 0] += np.linspace(-80.0, 80.0, kin_rig.nkp)[None, :]
+    kp2d[:, :, 1] += np.linspace(-180.0, 180.0, kin_rig.nkp)[None, :]
+    sc = np.ones((T, kin_rig.nkp), dtype=np.float32)
+    R_cw = np.tile(np.diag([-1.0, -1.0, 1.0]).astype(np.float32), (T, 1, 1))
+    t_cw = np.tile(np.array([0.0, 0.9, 3.2], dtype=np.float32), (T, 1))
+
+    legacy_npz = tmp_path / "legacy.arrays.npz"
+    np.savez_compressed(
+        legacy_npz,
+        frame=np.arange(T, dtype=np.int32),
+        fps=np.float32(30.0),
+        q_fit=q_fit,
+        root_pos_fit=rp_rag,
+        root_rot_fit=rr_fit,
+        kp2d_det=kp2d,
+        kp2d_det_score=sc,
+        cam_fx=np.full(T, 1200.0, dtype=np.float32),
+        cam_cx=np.full(T, 960.0, dtype=np.float32),
+        cam_cy=np.full(T, 540.0, dtype=np.float32),
+        R_cw=R_cw,
+        t_cw=t_cw,
+    )
+
+    inp, mc_rig = _load_clip_sample(legacy_npz, kin_rig, is_cnn=False, device="cpu")
+    # `root_pos` muselo být přepočteno z ragdoll na rig, ale 3D pozice pánve `Pw[:, 0]` musí sedět < 1e-5 m
+    assert not np.allclose(mc_rig.root_pos, rp_rag, atol=1e-3)
+    Rt = rotvec_to_R(torch.tensor(rr_fit, dtype=torch.float32))
+    Ht = torch.full((T,), float(mc_rig.height), dtype=torch.float32)
+    qt = torch.tensor(q_fit, dtype=torch.float32)
+    _, Pw_rag, _ = kin_rag.fk(Rt, torch.tensor(rp_rag, dtype=torch.float32), qt, Ht)
+    _, Pw_rig, _ = kin_rig.fk(Rt, torch.tensor(mc_rig.root_pos, dtype=torch.float32), qt, Ht)
+    pel_err_m = float((Pw_rig[:, 0] - Pw_rag[:, 0]).norm(dim=-1).max().item())
+    assert pel_err_m < 1e-5, f"Chyba 3D pánve {pel_err_m:.2e} m >= 1e-5 m"
+
+    # Pokud `.arrays.npz` explicitně deklaruje `skeleton_id == "human-ragdoll-avatar"`, `root_pos_fit` se nemění
+    native_npz = tmp_path / "native_rig.arrays.npz"
+    np.savez_compressed(
+        native_npz,
+        skeleton_id=np.array("human-ragdoll-avatar"),
+        frame=np.arange(T, dtype=np.int32),
+        q_fit=q_fit,
+        root_pos_fit=rp_rag,
+        root_rot_fit=rr_fit,
+        kp2d_det=kp2d,
+        kp2d_det_score=sc,
+    )
+    _, mc_native = _load_clip_sample(native_npz, kin_rig, is_cnn=False, device="cpu")
+    assert np.allclose(mc_native.root_pos, rp_rag, atol=1e-6)
+
+    # Gap B: `train_step_teacher` musí šířit nenulové gradienty do `model.bones` (i při nulovém počátku L2 prioru přes FK)
+    torch.manual_seed(7)
+    model = build_model("gru", "vec")
+    with torch.no_grad():
+        last_lin = model.bones.mlp[-1]
+        last_lin.weight.zero_()
+        last_lin.bias.zero_()
+    opt = torch.optim.Adam(model.parameters(), lr=1e-3)
+    metrics = train_step_teacher(model, opt, inp, mc_rig, kin_rig, w_q=0.35, w_reproj=6.0)
+    assert "bones_prior" in metrics and "reproj_2d" in metrics
+    bones_grad_norm = sum(
+        float(p.grad.detach().abs().sum().item())
+        for p in model.bones.parameters()
+        if p.grad is not None
+    )
+    assert bones_grad_norm > 1e-7, f"Očekáván nenulový gradient v model.bones přes FK, ale norm={bones_grad_norm}"
+

@@ -181,11 +181,7 @@ def mirror_motion_clip(clip: MotionClip, kin: Kin) -> MotionClip:
 
 
 def concat_orig_and_mirror_clip(clip: MotionClip, kin: Kin) -> MotionClip:
-    """Spojí originální klip (`0..T-1`) a jeho zrcadlově otočený protějšek (`T..2T-1`) do jedné sekvence.
-
-    Zrcadlová část má horizontálně vycentrovaný střed `(X, Z)` na stejný střed jako originál, aby
-    obě části při přehrávání v 3D editoru plynule probíhaly středem scény bez odskoku mimo záběr.
-    """
+    """Spojí originální klip (`0..T-1`) a jeho zrcadlově otočený, horizontálně vycentrovaný protějšek (`T..2T-1`)."""
     clip_m = mirror_motion_clip(clip, kin)
     rp_orig = np.asarray(clip.root_pos, dtype=np.float64)
     rp_mir = np.asarray(clip_m.root_pos, dtype=np.float64).copy()
@@ -194,18 +190,12 @@ def concat_orig_and_mirror_clip(clip: MotionClip, kin: Kin) -> MotionClip:
     rp_mir[:, 0] += dx_m
     rp_mir[:, 2] += dz_m
 
-    c_pts = None
-    if clip.contact_pts is not None and clip_m.contact_pts is not None:
-        c_pts = np.concatenate([clip.contact_pts, clip_m.contact_pts], axis=0)
-    c_feet = None
-    if clip.contact_feet is not None and clip_m.contact_feet is not None:
-        c_feet = np.concatenate([clip.contact_feet, clip_m.contact_feet], axis=0)
+    c_pts = np.concatenate([clip.contact_pts, clip_m.contact_pts], axis=0) \
+        if (clip.contact_pts is not None and clip_m.contact_pts is not None) else None
+    c_feet = np.concatenate([clip.contact_feet, clip_m.contact_feet], axis=0) \
+        if (clip.contact_feet is not None and clip_m.contact_feet is not None) else None
 
-    meta = dict(clip.meta)
-    meta["orig_and_mirror"] = True
-    meta["orig_frames"] = int(clip.T)
-    meta["mirror_shift_x"] = dx_m
-    meta["mirror_shift_z"] = dz_m
+    meta = {**clip.meta, "orig_and_mirror": True, "orig_frames": int(clip.T), "mirror_shift_x": dx_m, "mirror_shift_z": dz_m}
     return MotionClip(
         frames=np.concatenate([clip.frames, clip.frames], axis=0),
         fps=float(clip.fps),
@@ -366,6 +356,12 @@ def train_step_teacher(
     loss_dict["teacher_q"] = l_tq
     tot = loss_dict["total"] + l_tq
 
+    b_log = out["bones"][0, :len(FN.BONES)] if "bones" in out else None
+    if b_log is not None:
+        l_bones = 0.10 * b_log.pow(2).mean()
+        loss_dict["bones_prior"] = l_bones
+        tot = tot + l_bones
+
     need_fk = (w_reproj > 0.0 or w_collision > 0.0 or w_footprint > 0.0 or w_balance > 0.0 or w_posture > 0.0)
     if need_fk:
         w_k = torch.softmax(conf[0], dim=-1)
@@ -374,8 +370,11 @@ def train_step_teacher(
         rp_t = torch.as_tensor(np.asarray(clip.root_pos[:T], np.float32), device=dev)
         rr_t = rotvec_to_R(torch.as_tensor(np.asarray(clip.root_rot[:T], np.float32), device=dev))
         Ht = torch.full((T,), float(clip.height), dtype=torch.float32, device=dev)
-        Rw, Pw, sf = kin.fk(rr_t, rp_t, q_hat, Ht)
+        bone_hat = torch.exp(b_log).clamp(0.88, 1.12).unsqueeze(0).expand(T, -1) if b_log is not None else None
+        Rw, Pw, sf = kin.fk(rr_t, rp_t, q_hat, Ht, bone_hat)
         kp3 = kin.keypoints(Rw, Pw, sf, Ht)
+        kp3_p = kin.keypoints(*kin.fk(rr_t, rp_t, q_hat, Ht, bone_hat.detach()), Ht) if bone_hat is not None else kp3
+        has_wr = bool(clip.meta.get("has_world_root", True))
         cf_t = torch.as_tensor(np.asarray(clip.contact_feet[:T], np.float32), device=dev) \
             if clip.contact_feet is not None and len(clip.contact_feet) >= T else None
 
@@ -397,43 +396,46 @@ def train_step_teacher(
                 loss_dict["reproj_2d"] = l_rep
                 tot = tot + float(w_reproj) * l_rep
         if w_collision > 0.0:
-            l_coll = capsule_self_collision_torch(kp3, kin.kp_names, height=float(clip.height))
+            l_coll = capsule_self_collision_torch(kp3_p, kin.kp_names, height=float(clip.height))
             loss_dict["collision"] = l_coll
             tot = tot + phys_f * float(w_collision) * l_coll
-        if w_footprint > 0.0:
-            l_foot = footprint_map_loss_torch(kp3, kin.kp_names, contact_feet=cf_t)
-            l_ka = standing_knee_ankle_loss_torch(kp3, kin.kp_names, fps=float(clip.fps))
+        if w_footprint > 0.0 and has_wr:
+            l_foot = footprint_map_loss_torch(kp3_p, kin.kp_names, contact_feet=cf_t)
+            l_ka = standing_knee_ankle_loss_torch(kp3_p, kin.kp_names, fps=float(clip.fps))
             loss_dict["footprint"] = l_foot
             loss_dict["standing_knee_ankle"] = l_ka
             tot = tot + phys_f * float(w_footprint) * (l_foot + 0.35 * l_ka)
-        if w_balance > 0.0:
+        if w_balance > 0.0 and has_wr:
             ix = {n: i for i, n in enumerate(kin.kp_names)}
             up_ground = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float32, device=dev)
             w_bal = (cf_t[:, 0] * cf_t[:, 1]) if cf_t is not None else None
             dz = 0.04 if w_bal is not None else 0.06
-            l_bal = _vertical_balance_loss(kp3, ix, up_ground, w_bal=w_bal, deadzone_m=dz)
+            l_bal = _vertical_balance_loss(kp3_p, ix, up_ground, w_bal=w_bal, deadzone_m=dz)
             loss_dict["balance"] = l_bal
             tot = tot + phys_f * float(w_balance) * l_bal
         if w_posture > 0.0:
             l_hip, l_arm, l_tw = _posture_prior_losses(q_hat, kin)
-            up_g = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float32, device=dev)
-            l_instab = weighted_wrist_instability_loss_torch(
-                kp3, kin.kp_names, floor_n=up_g, height=float(clip.height), fps=float(clip.fps),
-            )
-            l_couple = head_feet_pelvis_shoulder_coupling_loss_torch(kp3, kin.kp_names, height=float(clip.height))
-            l_otocka = root_rotation_and_pelvis_smoothness_loss_torch(rr_t, rp_t, fps=float(clip.fps))
-            l_grav_fp = gravity_floor_projection_loss_torch(kp3, w_still=None, fps=float(clip.fps))
-            l_com_lat = com_lateral_centering_loss_torch(kp3, kin.kp_names)
-            l_post = (
-                l_hip + 0.25 * l_arm + 0.5 * l_tw + 0.45 * l_instab
-                + 0.60 * l_couple + 0.30 * l_otocka + 0.40 * l_grav_fp + 0.50 * l_com_lat
-            )
+            if has_wr:
+                up_g = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float32, device=dev)
+                l_instab = weighted_wrist_instability_loss_torch(
+                    kp3_p, kin.kp_names, floor_n=up_g, height=float(clip.height), fps=float(clip.fps),
+                )
+                l_couple = head_feet_pelvis_shoulder_coupling_loss_torch(kp3_p, kin.kp_names, height=float(clip.height))
+                l_otocka = root_rotation_and_pelvis_smoothness_loss_torch(rr_t, rp_t, fps=float(clip.fps))
+                l_grav_fp = gravity_floor_projection_loss_torch(kp3_p, w_still=None, fps=float(clip.fps))
+                l_com_lat = com_lateral_centering_loss_torch(kp3_p, kin.kp_names)
+                l_post = (
+                    l_hip + 0.25 * l_arm + 0.5 * l_tw + 0.45 * l_instab
+                    + 0.60 * l_couple + 0.30 * l_otocka + 0.40 * l_grav_fp + 0.50 * l_com_lat
+                )
+                loss_dict["wrist_instab"] = l_instab
+                loss_dict["head_feet_couple"] = l_couple
+                loss_dict["otocka"] = l_otocka
+                loss_dict["grav_floor_proj"] = l_grav_fp
+                loss_dict["com_lat_center"] = l_com_lat
+            else:
+                l_post = l_hip + 0.25 * l_arm + 0.5 * l_tw
             loss_dict["posture"] = l_post
-            loss_dict["wrist_instab"] = l_instab
-            loss_dict["head_feet_couple"] = l_couple
-            loss_dict["otocka"] = l_otocka
-            loss_dict["grav_floor_proj"] = l_grav_fp
-            loss_dict["com_lat_center"] = l_com_lat
             tot = tot + phys_f * float(w_posture) * l_post
         loss_dict["total"] = tot
     else:
@@ -453,34 +455,64 @@ def train_step_teacher(
     return {k: float(v.detach().cpu()) for k, v in loss_dict.items()}
 
 
+_RAG_KIN: Kin | None = None
+
+
+def _ragdoll_kin() -> Kin:
+    """Kešovaná šablona `human-ragdoll` pro 1:1 zarovnání pánve ze starších `.arrays.npz`."""
+    global _RAG_KIN
+    if _RAG_KIN is None:
+        from avatar_one.sdk.core.paths import RAGDOLL_SPECIES_TEMPLATE
+
+        _RAG_KIN = Kin(RAGDOLL_SPECIES_TEMPLATE, device="cpu")
+    return _RAG_KIN
+
+
 def _load_clip_sample(item, kin: Kin, is_cnn: bool, device="cpu") -> tuple[dict[str, torch.Tensor], MotionClip]:
     """Převod jedné položky `clips` (cesta na `.arrays.npz`, dict nebo `(MotionClip, kp2d, score, cam)`) na vstupy + MotionClip."""
     if isinstance(item, (str, os.PathLike)):
         p = pathlib.Path(item)
         z = np.load(p, allow_pickle=False)
-        q_fit = z["q_fit"] if "q_fit" in z.files else z["q_track"]
+        files = set(z.files)
+        q_fit = z["q_fit"] if "q_fit" in files else (z["q_track"] if "q_track" in files else z["q"])
         T = len(q_fit)
-        fr = z["frame"] if "frame" in z.files else np.arange(T, dtype=np.int32)
-        rp = z["root_pos_fit"] if "root_pos_fit" in z.files else np.zeros((T, 3), np.float32)
-        rr = z["root_rot_fit"] if "root_rot_fit" in z.files else np.zeros((T, 3), np.float32)
-        c_pts = z["contact_pts"] if "contact_pts" in z.files else None
-        c_feet = z["contact_feet"] if "contact_feet" in z.files else None
+        fr = z["frame"] if "frame" in files else np.arange(T, dtype=np.int32)
+        rp = z["root_pos_fit"] if "root_pos_fit" in files else (z["root_pos"] if "root_pos" in files else np.zeros((T, 3), np.float32))
+        rr = z["root_rot_fit"] if "root_rot_fit" in files else (z["root_rot"] if "root_rot" in files else np.zeros((T, 3), np.float32))
+        H_clip = float(np.asarray(z["height"]).reshape(-1)[0]) if "height" in files else 1.7
+        sid = ""
+        if "skeleton_id" in files:
+            sv = z["skeleton_id"]
+            sv0 = sv.item() if sv.ndim == 0 else (sv.reshape(-1)[0] if sv.size else "")
+            sid = sv0.decode("utf-8", "ignore") if isinstance(sv0, (bytes, np.bytes_)) else str(sv0)
+        if getattr(kin.t, "id", "") == "human-ragdoll-avatar" and sid != "human-ragdoll-avatar":
+            from scipy.spatial.transform import Rotation as _Rot
+
+            R_fit = _Rot.from_rotvec(np.asarray(rr, dtype=np.float64)).as_matrix()
+            pel_w = _ragdoll_kin().root_to_pelvis(R_fit, np.asarray(rp, dtype=np.float64), H_clip)
+            rp = kin.pelvis_to_root(R_fit, pel_w, H_clip).astype(np.float32)
+        c_pts = z["contact_pts"] if "contact_pts" in files else None
+        c_feet = z["contact_feet"] if "contact_feet" in files else None
         mc = MotionClip(
-            frames=fr, fps=float(z["fps"]) if "fps" in z.files else 30.0,
-            q=q_fit, root_pos=rp, root_rot=rr,
+            frames=fr, fps=float(z["fps"]) if "fps" in files else 30.0,
+            q=q_fit, root_pos=rp, root_rot=rr, height=H_clip,
             contact_pts=c_pts, contact_feet=c_feet, solver="spacetime/1",
+            meta={"has_world_root": ("root_rot_fit" in files or "root_rot" in files)},
         )
-        kp2d = z["kp2d_det"][..., :2] if "kp2d_det" in z.files else z["kp2d"][..., :2]
-        sc = z["kp2d_det_score"] if "kp2d_det_score" in z.files else np.isfinite(kp2d).all(-1).astype(np.float32)
-        f_t = z["cam_fx"] if "cam_fx" in z.files else np.full(T, 1200.0, np.float32)
-        cx_t = z["cam_cx"] if "cam_cx" in z.files else np.full(T, 960.0, np.float32)
-        cy_t = z["cam_cy"] if "cam_cy" in z.files else np.full(T, 540.0, np.float32)
+        kp2d = z["kp2d_det"][..., :2] if "kp2d_det" in files else z["kp2d"][..., :2]
+        sc = z["kp2d_det_score"] if "kp2d_det_score" in files else np.isfinite(kp2d).all(-1).astype(np.float32)
+        f_t = z["cam_fx"] if "cam_fx" in files else np.full(T, 1200.0, np.float32)
+        cx_t = z["cam_cx"] if "cam_cx" in files else np.full(T, 960.0, np.float32)
+        cy_t = z["cam_cy"] if "cam_cy" in files else np.full(T, 540.0, np.float32)
         est_w = max(64.0, float(np.median(cx_t)) * 2.0)
         est_h = max(64.0, float(np.median(cy_t)) * 2.0)
         inp = prepare_clip_inputs(
             kp2d, sc, f_t, cx_t, cy_t, kin, width=est_w, height=est_h, is_cnn=is_cnn, device=device, frames=fr
         )
-        if {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= set(z.files):
+        if {"R_cw", "t_cw"} <= files:
+            inp["R_cw"] = torch.tensor(np.asarray(z["R_cw"], float)[:T], dtype=torch.float32, device=device)
+            inp["t_cw"] = torch.tensor(np.asarray(z["t_cw"], float)[:T], dtype=torch.float32, device=device)
+        elif {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= files:
             from scipy.spatial.transform import Rotation as _Rot
             R_hw = _Rot.from_rotvec(np.asarray(z["head_rot_world"], float)).as_matrix()
             R_hc = _Rot.from_rotvec(np.asarray(z["head_rot_cam"], float)).as_matrix()
@@ -574,6 +606,7 @@ def train_on_clips(
     kin: Kin | None = None,
     w_q: float = 1.0,
     w_contact: float = 0.2,
+    w_reproj: float = 6.0,
     clip_weights: Sequence[float] | None = None,
     clip_ids: Sequence[str] | None = None,
     threads: int = 2,
@@ -586,12 +619,9 @@ def train_on_clips(
     max_streak_per_clip: int = 4,
     rise_tol: float = 0.02,
     physics_warmup_steps: int = 100,
+    backbone_lr_scale: float = 1.0,
 ) -> dict:
-    """Kumulativní učení/doučení FitNet nad seznamem klipů (`.arrays.npz`, dict nebo `(MotionClip, kp2d, score, cam)`).
-
-    Volatelné přímo z CLI akce `train-nn` v `avatar-one-gui`. Pokud existuje `ckpt_in`, naváže na předchozí
-    váhy i kumulativní statistiky (`total_steps`, `trained_clip_ids`, `runs`).
-    """
+    """Kumulativní učení/doučení FitNet nad seznamem klipů (naváže na `ckpt_in` i kumulativní statistiky)."""
     if not clips:
         raise ValueError("train_on_clips vyžaduje alespoň jeden klip")
     torch.set_num_threads(max(1, min(int(threads), 7)))
@@ -646,7 +676,13 @@ def train_on_clips(
         w_arr = np.asarray([s[2] for s in samples], dtype=np.float64)
         probs = w_arr / w_arr.sum()
 
-    opt = torch.optim.Adam(model.parameters(), lr=float(lr))
+    if float(backbone_lr_scale) != 1.0:
+        head_p = [p for n, p in model.named_parameters() if n.startswith(("hyp.", "bones.", "contact."))]
+        core_p = [p for n, p in model.named_parameters() if not n.startswith(("hyp.", "bones.", "contact."))]
+        b_lr = float(lr) * float(backbone_lr_scale)
+        opt = torch.optim.Adam([{"params": head_p, "lr": float(lr), "base_lr": float(lr)}, {"params": core_p, "lr": b_lr, "base_lr": b_lr}])
+    else:
+        opt = torch.optim.Adam(model.parameters(), lr=float(lr))
     rng = np.random.default_rng(int(seed))
 
     from collections import deque
@@ -665,12 +701,12 @@ def train_on_clips(
     for step in range(1, int(steps) + 1):
         scale = 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * (step - 1) / max(1, int(steps) - 1)))
         for pg in opt.param_groups:
-            pg["lr"] = float(lr) * scale
+            pg["lr"] = float(pg.get("base_lr", lr)) * scale
 
         inp, mc, lw_s = samples[cur_idx]
         # Warm-up physics podle skutečně provedených kroků optimizéru (stav Adamu; nový Adam -> od 0)
         metrics = train_step_teacher(
-            model, opt, inp, mc, kin, w_q=w_q, w_contact=w_contact, loss_weight=lw_s,
+            model, opt, inp, mc, kin, w_q=w_q, w_contact=w_contact, w_reproj=w_reproj, loss_weight=lw_s,
             physics_warmup_steps=physics_warmup_steps,
         )
         cur_loss = float(metrics.get("total", 0.0))
