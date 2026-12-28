@@ -17,6 +17,11 @@ from avatar_one.sdk.nn.foot_turn_anchors import (
     boost_swing_foot_weights, compute_depth_scale, resolve_floor_gate, yaw_rate_and_accel_loss,
 )
 from avatar_one.sdk.nn.refine_stages.detections import _estimate_full_hpx, _lower_body_visibility, solve_root_ls
+from avatar_one.sdk.nn.refine_stages.head_eye_seating import (
+    apply_segment_face_weights,
+    cropped_upper_spine_loss,
+    eye_line_2d_loss,
+)
 from avatar_one.sdk.nn.refine_stages.posture_priors import (
     _clamp_dpel, _posture_prior_losses, _torso_twist_loss, _vertical_balance_loss,
 )
@@ -61,6 +66,8 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
     any_cropped = bool(cropped_np.any())
     only_leg_idx = [i for i, d_ in enumerate(kin.t.dofs) if d_.name.startswith(("hip_", "knee_", "ankle_"))]
     lumbar_idx = [i for i, d_ in enumerate(kin.t.dofs) if d_.name.startswith("lumbar_")]
+    thoracic_ub_idx = [i for i, d_ in enumerate(kin.t.dofs) if d_.name in ("thoracic_flexion", "thoracic_bend")]
+    neck_ub_idx = [i for i, d_ in enumerate(kin.t.dofs) if d_.name in ("cervical_flexion", "cervical_bend", "atlanto_nod")]
 
     q_init_np = np.asarray(q_nn, dtype=np.float32).copy()
     # Jemné geodetické předvyhlazení R_nn (lam=5, iters=2 z ithaca-avatar4 f46374d): odstraní 1-2snímkové skoky bez rozmazání otoček
@@ -167,24 +174,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
     both_stance = ((w_y[:, 0] + w_y[:, 2]) > 0) & ((w_y[:, 1] + w_y[:, 3]) > 0)
     w_bal = torch.maximum(standing_t, 0.35 * both_stance.to(torch.float32))
 
-    w_t_eff = w_t.clone()
-    # Zvýšená váha spolehlivých koncových kloubů (lokty 1.6x, zápěstí 2.0x z ithaca-avatar4 f46374d)
-    limb_boost = {
-        "wrist_l": 2.0, "wrist_r": 2.0, "elbow_l": 1.6, "elbow_r": 1.6,
-        "ankle_l": 1.6, "ankle_r": 1.6, "knee_l": 1.45, "knee_r": 1.45,
-        "nose": 1.4, "head_top": 1.6, "shoulder_l": 1.35, "shoulder_r": 1.35,
-    }
-    for kname, mult in limb_boost.items():
-        if kname in ix:
-            ia_ = ix[kname]
-            w_t_eff[:, ia_] = torch.where(w_t[:, ia_] > 0.35, w_t_eff[:, ia_] * float(mult), w_t_eff[:, ia_])
-    if any_cropped:
-        # Na oříznutých záběrech posílit spolehlivé body obličeje a ramen
-        for kname in ("nose", "eye_l", "eye_r", "ear_l", "ear_r", "shoulder_l", "shoulder_r"):
-            if kname in ix:
-                ia_ = ix[kname]
-                boost_c = 1.0 + 0.6 * invis_lower_t
-                w_t_eff[:, ia_] = torch.where(w_t[:, ia_] > 0.35, w_t_eff[:, ia_] * boost_c, w_t_eff[:, ia_])
+    w_t_eff, w_eye_pair = apply_segment_face_weights(w_t, uv_t, hpx_t, ix, any_cropped, invis_lower_t)
     good_fit_gate = max(0.0, min(1.0, (0.08 - init_err_2d) / 0.04))
     if floor_w > 0.2 and good_fit_gate > 0.0:
         for fi_loc, fn_ in enumerate(("heel_l", "heel_r", "toe_l", "toe_r")):
@@ -248,6 +238,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         d2 = (uv - uv_t).norm(dim=-1) / hpx_t
         h2 = torch.where(d2 < 0.015, 0.5 * d2 * d2 / 0.015, d2 - 0.0075)
         L_2d_frame = (w_t_eff * h2).sum(dim=-1) / w_t_eff.sum(dim=-1).clamp(min=1.0)
+        L_2d_frame = L_2d_frame + eye_line_2d_loss(uv, uv_t, hpx_t, w_eye_pair, ix)
         L_2d = exp_frame_aggregate(L_2d_frame)
         L_anc = (
             (w_q_anc_t * (q - qt0).pow(2)).mean()
@@ -303,16 +294,19 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
                 sp_rate = (q[1:, spine_idx] - q[:-1, spine_idx]).abs() * float(fps)
                 L_tilt_rate = L_tilt_rate + 35.0 * torch.relu(sp_rate - lim_rad_s).pow(2).mean()
         w_inst = float(w_bal.mean().item())
-        L_posture = floor_w * (8.0 * L_bal + 6.0 * L_hip_hyp + 0.35 * L_arm + 4.5 * w_inst * L_instab + 3.0 * tw_qw * L_twist_q + 2.5 * L_twist_plan + L_tilt_rate)
+        w_tilt_crop = max(float(floor_w), 0.35 * float(invis_lower_t.mean().item()))
+        L_posture = (
+            floor_w * (8.0 * L_bal + 6.0 * L_hip_hyp + 0.35 * L_arm + 4.5 * w_inst * L_instab + 3.0 * tw_qw * L_twist_q + 2.5 * L_twist_plan)
+            + w_tilt_crop * L_tilt_rate
+        )
 
         L_coll = capsule_self_collision_torch(kp3, kin.kp_names, height=float(H))
         L_rom = (torch.relu(kin.rom_lo - q) + torch.relu(q - kin.rom_hi)).pow(2).mean()
         L_invis = kp3.new_zeros(())
         if any_cropped and only_leg_idx:
-            # Neutrální postoj pro neviditelné dolní končetiny a bedra mimo záběr (brání skládání nohou do trupu)
-            L_invis = 2.0 * (invis_lower_t[:, None] * q[:, only_leg_idx].pow(2)).mean()
-            if lumbar_idx:
-                L_invis = L_invis + 1.0 * (invis_lower_t[:, None] * q[:, lumbar_idx].pow(2)).mean()
+            L_invis = cropped_upper_spine_loss(
+                q, invis_lower_t, only_leg_idx, lumbar_idx, thoracic_ub_idx, neck_ub_idx,
+            )
         loss = 22.0 * L_2d + L_anc + floor_w * L_foot + L_rot + L_sm + 1.5 * L_side + L_posture + L_invis + 8.0 * L_coll + 6.0 * L_rom
         if not torch.isfinite(loss):
             break

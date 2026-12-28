@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from avatar_one.sdk.body.constants import BONE_SEG
 from avatar_one.sdk.core.species import Template
 
 
@@ -70,6 +71,8 @@ class KinematicModel:
         self.kp_off = np.array([k.offset for k in template.keypoints], float)  # (n_kp, 3)
         self.kp_names = [k.name for k in template.keypoints]
         self.kp_idx = {n: i for i, n in enumerate(self.kp_names)}
+        base_names = [s.name[:-2] if s.name.endswith(("_l", "_r")) else s.name for s in template.segments]
+        self.seg_bone = np.array([BONE_SEG.index(n) if n in BONE_SEG else -1 for n in base_names], int)
 
         # Hmotnosti a lokální těžiště segmentů pro CoM
         self.seg_mass = np.array([s.mass_frac for s in template.segments], float)
@@ -116,7 +119,14 @@ class KinematicModel:
         self.cap_b = np.array(cap_b, float)
         self.cap_r = np.array(cap_r, float)
 
-    def fk_batch(self, root_pos: np.ndarray, root_rot: np.ndarray, q: np.ndarray, height: float) -> dict:
+    def fk_batch(
+        self,
+        root_pos: np.ndarray,
+        root_rot: np.ndarray,
+        q: np.ndarray,
+        height: float,
+        bone: np.ndarray | None = None,
+    ) -> dict:
         """Vektorizovaná dopředná kinematika pro T snímků + osy a počátky všech DOF ve světě.
 
         Vrací slovník:
@@ -132,6 +142,11 @@ class KinematicModel:
         O = np.zeros((T, self.n_seg, 3), float)
         dof_origin = np.zeros((T, self.n_dof, 3), float)
         dof_axis = np.zeros((T, self.n_dof, 3), float)
+        sf = np.ones(self.n_seg, float)
+        if bone is not None:
+            b_arr = np.asarray(bone, float).reshape(-1)
+            if len(b_arr) == len(BONE_SEG):
+                sf = np.where(self.seg_bone >= 0, b_arr[np.maximum(self.seg_bone, 0)], 1.0)
 
         R_root = _rotvec_to_mat_batch(root_rot)  # (T, 3, 3)
         for i in range(self.n_seg):
@@ -142,7 +157,7 @@ class KinematicModel:
                 O[:, i] = root_pos + np.einsum("tij,j->ti", R_root, off)
             else:
                 R_cur = R[:, p].copy()
-                O[:, i] = O[:, p] + np.einsum("tij,j->ti", R[:, p], off)
+                O[:, i] = O[:, p] + np.einsum("tij,j->ti", R[:, p], off * sf[p])
             for di in self.seg_dofs[i]:
                 ax_local = self.dof_axes[di]
                 # osa DOF ve světě = aktuální rotace před touto rotací * lokální osa
@@ -155,7 +170,8 @@ class KinematicModel:
         # Klíčové body
         R_kp = R[:, self.kp_seg]  # (T, n_kp, 3, 3)
         O_kp = O[:, self.kp_seg]  # (T, n_kp, 3)
-        K = O_kp + np.einsum("tkij,kj->tki", R_kp, self.kp_off * height)
+        kp_scale = sf[self.kp_seg][:, None]
+        K = O_kp + np.einsum("tkij,kj->tki", R_kp, self.kp_off * height * kp_scale)
 
         # Těžiště
         seg_coms = O + np.einsum("tsij,sj->tsi", R, self.seg_com_local * height)  # (T, n_seg, 3)

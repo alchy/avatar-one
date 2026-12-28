@@ -565,6 +565,7 @@ def silhouette_pose_accept_gate(
             I3 = np.eye(3, dtype=np.float64)
             Z3 = np.zeros(3, dtype=np.float64)
             ib_list, ia_list = [], []
+            over_top_b_list, over_top_a_list = [], []
             for j, ti in enumerate(idx):
                 gt_m = sdf_tensors[j][0, 0].detach().cpu().numpy() < 0.0
                 hm, wm = gt_m.shape[:2]
@@ -582,10 +583,21 @@ def silhouette_pose_accept_gate(
                 if ub > 0 and ua > 0:
                     ib_list.append(float((mb_b & gt_m).sum()) / float(ub))
                     ia_list.append(float((ma_b & gt_m).sum()) / float(ua))
+                if not bool(gt_m[:2, :].any()) and gt_m.any() and mb_b.any() and ma_b.any():
+                    gy0 = float(np.nonzero(gt_m)[0].min())
+                    hp_j = max(float(h_px_list[j]), 24.0)
+                    over_top_b_list.append(max(0.0, (gy0 - float(np.nonzero(mb_b)[0].min())) / hp_j))
+                    over_top_a_list.append(max(0.0, (gy0 - float(np.nonzero(ma_b)[0].min())) / hp_j))
+            crown_gain = (
+                float(np.mean(over_top_b_list) - np.mean(over_top_a_list))
+                if (over_top_b_list and over_top_a_list) else 0.0
+            )
             if ib_list and ia_list:
                 iou_b = float(np.mean(ib_list))
                 iou_a = float(np.mean(ia_list))
-                if iou_a < iou_b - 0.010:
+                if iou_a < iou_b - 0.010 and crown_gain < 0.012:
+                    return _reject()
+                if crown_gain < -0.018 and iou_a < iou_b + 0.025:
                     return _reject()
 
     err_b, err_a = None, None

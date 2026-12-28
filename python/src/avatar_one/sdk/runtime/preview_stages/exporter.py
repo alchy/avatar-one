@@ -106,8 +106,34 @@ def export_clip_preview(
     kp_names = [k.name for k in tpl.keypoints]
     edges = skeleton_edges(tpl)
 
+    vp_resolved = pathlib.Path(video_path) if video_path else None
+    if vp_resolved is None and arrays_npz is not None and arrays_npz.is_file():
+        meta_dir = arrays_npz.parent.parent if arrays_npz.parent.name == "segments" else arrays_npz.parent
+        v_found = _find_video_for_meta(meta_dir, meta_dir.name)
+        if v_found:
+            vp_resolved = pathlib.Path(v_found)
+
+    from avatar_one.sdk.body.constants import sanitize_body_shape
+
+    if bone_shape is None and girth_shape is None and isinstance(clip.meta, dict) and "fitnet_shape" in clip.meta:
+        fs = clip.meta["fitnet_shape"]
+        if isinstance(fs, dict) and "bone_vec" in fs and "girth_vec" in fs:
+            bone_shape = np.asarray(fs["bone_vec"], dtype=np.float32)
+            girth_shape = np.asarray(fs["girth_vec"], dtype=np.float32)
+    if bone_shape is None and girth_shape is None:
+        v_stem_init = vp_resolved.stem if vp_resolved is not None else (
+            (arrays_npz.parent.parent.name if arrays_npz.parent.name == "segments" else arrays_npz.parent.name)
+            if arrays_npz is not None else None
+        )
+        bone_shape, girth_shape, _ = resolve_body_shape(
+            base_dir=out_path.parent,
+            video_stem=v_stem_init,
+            strict_video=bool(v_stem_init),
+        )
+    bone_shape, girth_shape = sanitize_body_shape(bone_shape, girth_shape)
+
     km = KinematicModel(tpl)
-    fk = km.fk_batch(clip.root_pos, clip.root_rot, clip.q, clip.height)
+    fk = km.fk_batch(clip.root_pos, clip.root_rot, clip.q, clip.height, bone=bone_shape)
     pts_world = fk["K"]
 
     R_c = fk["R"][:, km.cap_seg]
@@ -123,12 +149,6 @@ def export_clip_preview(
     render_stats: dict = {"iou": 0.0, "kp_err_px": 0.0, "frame_iou": [], "frame_kp_err": []}
     R_cw_seq: np.ndarray | None = None
     t_cw_seq: np.ndarray | None = None
-    vp_resolved = pathlib.Path(video_path) if video_path else None
-    if vp_resolved is None and arrays_npz is not None and arrays_npz.is_file():
-        meta_dir = arrays_npz.parent.parent if arrays_npz.parent.name == "segments" else arrays_npz.parent
-        v_found = _find_video_for_meta(meta_dir, meta_dir.name)
-        if v_found:
-            vp_resolved = pathlib.Path(v_found)
 
     if vp_resolved is not None and vp_resolved.is_file() and arrays_npz is not None and arrays_npz.is_file():
         from scipy.spatial.transform import Rotation
@@ -146,16 +166,12 @@ def export_clip_preview(
                 elif {"R_cw", "t_cw"} <= files:
                     R_cw_seq = np.asarray(d["R_cw"], float)
                     t_cw_seq = np.asarray(d["t_cw"], float)
-                if bone_shape is None and girth_shape is None:
-                    bone_shape, girth_shape, _ = resolve_body_shape(
-                        base_dir=pathlib.Path(out_path).parent,
-                        video_stem=vp_resolved.stem,
-                        strict_video=True,
-                    )
-                from avatar_one.sdk.fit.body_shape import sanitize_body_shape
-
-                bone_shape, girth_shape = sanitize_body_shape(bone_shape, girth_shape)
-                dqs_V, dqs_F = _compute_dqs_mesh(clip, bone=bone_shape, girth=girth_shape)
+                dqs_res = _compute_dqs_mesh(clip, bone=bone_shape, girth=girth_shape, return_eyes=True)
+                if len(dqs_res) == 3:
+                    dqs_V, dqs_F, eyes_3d_world = dqs_res
+                else:
+                    dqs_V, dqs_F = dqs_res
+                    eyes_3d_world = None
                 parent_dir = pathlib.Path(out_path).parent
                 overlay_paths, textured_paths, aligned_paths, outlines_2d, render_stats = _render_video_overlays(
                     video_path=vp_resolved,
@@ -178,6 +194,8 @@ def export_clip_preview(
                     aligned_dir=parent_dir / "aligned_frames",
                     dqs_V=dqs_V,
                     dqs_F=dqs_F,
+                    kp_names=kp_names,
+                    eyes_3d_world=eyes_3d_world,
                 )
 
     M_view = _yaw_only_view_matrix(R_cw_seq[0] if (R_cw_seq is not None and len(R_cw_seq) > 0) else None)

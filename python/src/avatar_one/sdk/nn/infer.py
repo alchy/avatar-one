@@ -11,6 +11,7 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 
+from avatar_one.sdk.body.constants import sanitize_body_shape
 from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.nn import model as FN
 from avatar_one.sdk.nn.kin import Kin
@@ -113,11 +114,14 @@ def predict_clip(
         ray_nn = ray[0].cpu().numpy()[ar, path]
         z_sel = z_nn * (f_t / np.maximum(f_nn, 1.0))
         pel_sel = np.concatenate([ray_nn * z_nn[:, None], z_sel[:, None]], -1)
-        bone = np.clip(np.exp(out["bones"][0, :len(FN.BONES)].cpu().numpy()), 0.88, 1.12).astype(np.float32)
-        girth = (
+        bone_raw = np.clip(np.exp(out["bones"][0, :len(FN.BONES)].cpu().numpy()), 0.88, 1.12).astype(np.float32)
+        girth_raw = (
             np.clip(np.exp(out["body"][0, :len(FN.BODY)].cpu().numpy()), 0.75, 1.30).astype(np.float32)
             if "body" in out else np.ones(len(FN.BODY), np.float32)
         )
+        b_san, g_san = sanitize_body_shape(bone_raw, girth_raw)
+        bone = b_san if b_san is not None else bone_raw
+        girth = g_san if g_san is not None else girth_raw
         cp_model = torch.sigmoid(out["contact"][0]).cpu().numpy() if "contact" in out else np.full((T, 4), 0.5, np.float32)
 
     if on_progress is not None:
@@ -218,6 +222,7 @@ def predict_clip(
             q_sel, R_sel, pel_sel, bone, girth, fr, f_t, cx_t, cy_t,
             masks=masks, mask_scale=float(mask_scale), mesh=mesh, H=height_m,
             uv_obs=kp_c, w_obs=w_c,
+            floor_n=fn_cv,
             kind=kind,
             steps_shape=int(silhouette_steps),
             steps_pose=int(silhouette_steps),
@@ -426,16 +431,16 @@ def infer_on_arrays(
 
     files = set(z.files)
     R_cw_seq, t_cw_seq = None, None
-    if {"R_cw", "t_cw"} <= files:
-        R_cw_seq = np.asarray(z["R_cw"], float)[:T]
-        t_cw_seq = np.asarray(z["t_cw"], float)[:T]
-    elif {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= files:
+    if {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= files:
         R_hw = Rotation.from_rotvec(np.asarray(z["head_rot_world"], float)).as_matrix()
         R_hc = Rotation.from_rotvec(np.asarray(z["head_rot_cam"], float)).as_matrix()
-        R_cw_seq = np.einsum("tij,tkj->tik", R_hc, R_hw)
-        t_hw = np.asarray(z["head_pos_world"], float)
-        t_hc = np.asarray(z["head_pos_cam"], float)
+        R_cw_seq = np.einsum("tij,tkj->tik", R_hc, R_hw)[:T]
+        t_hw = np.asarray(z["head_pos_world"], float)[:T]
+        t_hc = np.asarray(z["head_pos_cam"], float)[:T]
         t_cw_seq = t_hc - np.einsum("tij,tj->ti", R_cw_seq, t_hw)
+    elif {"R_cw", "t_cw"} <= files:
+        R_cw_seq = np.asarray(z["R_cw"], float)[:T]
+        t_cw_seq = np.asarray(z["t_cw"], float)[:T]
 
     kin = Kin(template=template, device=device)
     if W_vid > 0.0 and H_vid > 0.0:

@@ -18,7 +18,15 @@ import torch
 import torch.nn.functional as F
 from scipy.spatial.transform import Rotation
 
-from avatar_one.sdk.body.constants import BODY, BONES
+from avatar_one.sdk.body.constants import (
+    BODY,
+    BONE_HI,
+    BONE_LO,
+    BONES,
+    GIRTH_HI,
+    GIRTH_LO,
+    sanitize_body_shape,
+)
 from avatar_one.sdk.body.mesh import Mesh
 from avatar_one.sdk.core.camera import Camera
 from avatar_one.sdk.core.motion import MotionClip
@@ -27,40 +35,6 @@ from avatar_one.sdk.physics.contour_slices import (
     part_and_slice_contour_loss_torch,
     vertex_part_indices,
 )
-
-
-# Anatomické meze v lineárním prostoru (1.0 = výchozí šablona) pro zachování lidských proporcí
-# BODY:  [boky, pas, hrudník, krk, hlava, nadloktí, předloktí, stehno, lýtko]
-GIRTH_LO = np.array([0.86, 0.86, 0.86, 0.92, 0.96, 0.88, 0.88, 0.86, 0.86], dtype=np.float32)
-GIRTH_HI = np.array([1.15, 1.14, 1.15, 1.06, 1.04, 1.12, 1.12, 1.15, 1.14], dtype=np.float32)
-# BONES: [pánev, bederní, hrudní, krk, hlava, klíční, nadloktí, předloktí, ruka, stehno, holeň, chodidlo]
-BONE_LO = np.array([0.90, 0.90, 0.90, 0.94, 0.96, 0.90, 0.90, 0.90, 0.92, 0.90, 0.90, 0.92], dtype=np.float32)
-BONE_HI = np.array([1.10, 1.10, 1.10, 1.06, 1.04, 1.10, 1.10, 1.10, 1.08, 1.10, 1.10, 1.08], dtype=np.float32)
-
-
-def sanitize_body_shape(
-    bone: np.ndarray | list[float] | None,
-    girth: np.ndarray | list[float] | None,
-) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Ořízne a zjemní načtený tvar těla do anatomicky realistických mezí (brání deformaci hlavy a paží)."""
-    b_out = None
-    g_out = None
-    if bone is not None:
-        b = np.asarray(bone, dtype=np.float32).reshape(-1)
-        if b.shape[0] == len(BONE_LO):
-            b_out = np.clip(np.where(np.isfinite(b), b, 1.0), BONE_LO, BONE_HI).astype(np.float32)
-    if girth is not None:
-        g = np.asarray(girth, dtype=np.float32).reshape(-1)
-        if g.shape[0] == len(GIRTH_LO):
-            g_out = np.clip(np.where(np.isfinite(g), g, 1.0), GIRTH_LO, GIRTH_HI).astype(np.float32)
-            # Zabrání náhlému zúžení mezi sousedními segmenty končetin a trupu
-            arm_mid = 0.5 * (g_out[5] + g_out[6])
-            g_out[5] = 0.7 * g_out[5] + 0.3 * arm_mid
-            g_out[6] = 0.7 * g_out[6] + 0.3 * arm_mid
-            leg_mid = 0.5 * (g_out[7] + g_out[8])
-            g_out[7] = 0.7 * g_out[7] + 0.3 * leg_mid
-            g_out[8] = 0.7 * g_out[8] + 0.3 * leg_mid
-    return b_out, g_out
 
 
 @dataclass

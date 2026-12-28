@@ -29,6 +29,7 @@ from avatar_one.sdk.runtime.preview_stages import (  # noqa: F401
     export_clip_preview,
     exporter as _exporter,
     render_2d3d as _render_2d3d,
+    render_panels as _render_panels,
     resolve_body_shape,
     scan_available_clips,
     skeleton_edges,
@@ -45,7 +46,7 @@ __all__ = [
     "skeleton_edges",
 ]
 
-_STAGE_MODULES = (_preview_stages, _assets_hash, _render_2d3d, _diagnostics, _exporter)
+_STAGE_MODULES = (_preview_stages, _assets_hash, _render_2d3d, _render_panels, _diagnostics, _exporter)
 
 
 class _PreviewFacade(types.ModuleType):

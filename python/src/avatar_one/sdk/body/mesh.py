@@ -221,6 +221,42 @@ class Mesh:
         return N / N.norm(dim=-1, keepdim=True).clamp(min=1e-9)
 
 
+def extract_mesh_face_vids(
+    mesh: "Mesh",
+    eye_dx_frac: float = 0.200,
+    eye_dy_frac: float = 0.108,
+) -> dict[str, np.ndarray]:
+    """Najde indexy předních vrcholů DQS meshe pro středy zornic (`eye_l`, `eye_r`, IPD ~6.14 cm) a špičku nosu (`nose`)."""
+    seg_names = list(getattr(mesh, "seg_names", ()))
+    if "head" not in seg_names or not hasattr(mesh, "V0") or not hasattr(mesh, "dom"):
+        return {}
+    V0 = mesh.V0.detach().cpu().numpy()
+    dom = mesh.dom.detach().cpu().numpy()
+    hv = np.flatnonzero(dom == seg_names.index("head"))
+    if len(hv) < 24:
+        return {}
+    vh = V0[hv]
+    fhv = hv[vh[:, 2] > float(np.median(vh[:, 2]))]
+    if len(fhv) < 12:
+        fhv = hv
+    fvh = V0[fhv]
+    rx = max(float(vh[:, 0].max() - vh[:, 0].min()), 1e-3)
+    ry = max(float(vh[:, 1].max() - vh[:, 1].min()), 1e-3)
+    nose_pt = fvh[int(np.argmax(fvh[:, 2] - 1.5 * np.abs(fvh[:, 0])))]
+    eye_y = float(nose_pt[1]) + float(eye_dy_frac) * ry
+    eye_dx = float(eye_dx_frac) * rx
+
+    def _top_k(tx: float, ty: float, k: int = 4) -> np.ndarray:
+        d2 = (fvh[:, 0] - tx) ** 2 + (fvh[:, 1] - ty) ** 2
+        return fhv[np.argsort(d2)[: min(k, len(fhv))]].astype(np.int64)
+
+    return {
+        "eye_l": _top_k(+eye_dx, eye_y, k=4),
+        "eye_r": _top_k(-eye_dx, eye_y, k=4),
+        "nose": _top_k(float(nose_pt[0]), float(nose_pt[1]), k=3),
+    }
+
+
 __all__ = [
     "BodyShapeFit",
     "Mesh",
@@ -234,6 +270,7 @@ __all__ = [
     "_resample_polyline",
     "_sample_sdt",
     "dqs",
+    "extract_mesh_face_vids",
     "fit_body_shape_to_silhouette",
     "prepare_silhouette",
     "rim_weight",

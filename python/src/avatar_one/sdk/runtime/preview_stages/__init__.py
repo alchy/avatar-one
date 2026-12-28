@@ -12,6 +12,7 @@ from avatar_one.sdk.runtime.preview_stages.assets_hash import (
     resolve_body_shape,
     scan_available_clips,
 )
+from avatar_one.sdk.runtime.preview_stages import render_panels
 from avatar_one.sdk.runtime.preview_stages.exporter import export_clip_preview
 from avatar_one.sdk.runtime.preview_stages.render_2d3d import (
     SKELETON_EDGE_NAMES,
@@ -37,6 +38,7 @@ __all__ = [
     "_yaw_only_view_matrix",
     "compute_pipeline_fingerprint",
     "export_clip_preview",
+    "render_panels",
     "resolve_body_shape",
     "scan_available_clips",
     "skeleton_edges",
