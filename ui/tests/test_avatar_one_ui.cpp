@@ -388,6 +388,18 @@ TEST_CASE("Milestone 3.5: EditorCtl NDJSON file-tail commands, ViewMode parsing,
     REQUIRE(ctl.writeState(snap));
     REQUIRE(std::filesystem::exists(st_path));
 
+    // seek_to_end=true skips historical commands on app startup and only reads newly appended lines
+    EditorCtl ctl_fresh(ctl_path.string(), st_path.string(), /*seek_to_end=*/true);
+    CHECK(ctl_fresh.pollCommands().empty());
+    {
+        std::ofstream ofs(ctl_path, std::ios::app);
+        ofs << R"({"cmd":"tab","index":1})" << "\n";
+    }
+    const auto cmds_fresh = ctl_fresh.pollCommands();
+    REQUIRE(cmds_fresh.size() == 1);
+    CHECK(cmds_fresh[0].cmd == "tab");
+    CHECK(cmds_fresh[0].tab_index == 1);
+
     std::filesystem::remove(ctl_path, ec);
     std::filesystem::remove(st_path, ec);
 }

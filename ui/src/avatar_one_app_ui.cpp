@@ -118,6 +118,9 @@ void AvatarOneApp::drawPlaybackBar(Ui& ui, Box box) {
     if (scene_vp_.hasMesh()) {
         std::snprintf(vm_status, sizeof(vm_status), "Aktivní pohled: %s  |  3D Mesh OK", kVmNames[active_vm]);
         ui.textFont(Font::Label, vm_status, Ink::Aqua);
+    } else if (scene_vp_.isLoading()) {
+        std::snprintf(vm_status, sizeof(vm_status), "Aktivní pohled: %s  |  Načítám 3D mesh na pozadí...", kVmNames[active_vm]);
+        ui.textFont(Font::Label, vm_status, Ink::Aqua);
     } else {
         std::snprintf(vm_status, sizeof(vm_status), "Aktivní pohled: %s  |  Chybí 3D mesh (panák) — klikni 'Rebuild Fit'", kVmNames[active_vm]);
         ui.textFont(Font::Label, vm_status, Ink::Apricot);

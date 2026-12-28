@@ -164,18 +164,31 @@ void AvatarOneApp::selectClipEntry(int idx, bool busy, bool force_rebuild) {
 
     const std::string cache_json = clipCachePreviewPath(c);
     const std::filesystem::path cache_dir = std::filesystem::path(cache_json).parent_path();
-    preview_json_path_ = cache_json;
-    preview_mesh_bin_path_ = (cache_dir / "preview_mesh.bin").string();
-    preview_mesh_json_path_ = (cache_dir / "preview_mesh.json").string();
+    const std::string cache_bin = (cache_dir / "preview_mesh.bin").string();
+    const std::string cache_mesh_json = (cache_dir / "preview_mesh.json").string();
 
     const bool cache_valid = !force_rebuild && isClipCacheFresh(c);
     if (cache_valid) {
+        if (preview_json_path_ == cache_json && !preview_clip_.empty()) {
+            preview_mesh_bin_path_ = cache_bin;
+            preview_mesh_json_path_ = cache_mesh_json;
+            loading_clip_label_.clear();
+            reloadMesh3DFromDisk();
+            return;
+        }
+        preview_json_path_ = cache_json;
+        preview_mesh_bin_path_ = cache_bin;
+        preview_mesh_json_path_ = cache_mesh_json;
         loading_clip_label_.clear();
         clearActivePreview();
         reloadOutputsFromDisk();
         reloadMesh3DFromDisk();
         return;
     }
+
+    preview_json_path_ = cache_json;
+    preview_mesh_bin_path_ = cache_bin;
+    preview_mesh_json_path_ = cache_mesh_json;
 
     if (!c.arrays_path.empty()) {
         loading_clip_label_ = c.name;
@@ -290,11 +303,22 @@ void AvatarOneApp::writeControlState() {
 void AvatarOneApp::pollControlApi() {
     const auto cmds = ctl_.pollCommands();
     if (cmds.empty()) return;
-    for (const auto& c : cmds) {
+    int last_select_clip_cmd = -1;
+    int last_screenshot_cmd = -1;
+    for (int ci = 0; ci < static_cast<int>(cmds.size()); ++ci) {
+        if (cmds[static_cast<size_t>(ci)].cmd == "select_clip" && !cmds[static_cast<size_t>(ci)].id.empty()) {
+            last_select_clip_cmd = ci;
+        } else if (cmds[static_cast<size_t>(ci)].cmd == "screenshot" && !cmds[static_cast<size_t>(ci)].path.empty()) {
+            last_screenshot_cmd = ci;
+        }
+    }
+    for (int ci = 0; ci < static_cast<int>(cmds.size()); ++ci) {
+        const auto& c = cmds[static_cast<size_t>(ci)];
         ++ctl_commands_processed_;
         if (c.cmd == "tab" && c.tab_index >= 0 && c.tab_index < 6) {
             applyTabViewDefaults(c.tab_index);
         } else if (c.cmd == "select_clip" && !c.id.empty()) {
+            if (ci != last_select_clip_cmd) continue;
             for (int i = 0; i < static_cast<int>(catalog_.clips.size()); ++i) {
                 const auto& entry = catalog_.clips[static_cast<size_t>(i)];
                 if (entry.id == c.id || entry.name == c.id) {
@@ -351,6 +375,7 @@ void AvatarOneApp::pollControlApi() {
             }
             startAction(c.id, args);
         } else if (c.cmd == "screenshot" && !c.path.empty()) {
+            if (ci != last_screenshot_cmd) continue;
             services_.requestScreenshot(c.path);
         } else if (c.cmd == "quit") {
             writeControlState();

@@ -14,7 +14,11 @@
 #include <ithaca/view3d/viewport.h>
 
 #include <array>
+#include <cstdint>
+#include <deque>
+#include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <string>
 #include <vector>
@@ -43,12 +47,24 @@ public:
         bool treadmill_mode = false,
         ViewMode view_mode = ViewMode::Contour);
 
+    void requestReloadFromDisk(
+        const std::string& repo_root,
+        const std::string& mesh_bin_path,
+        const std::string& mesh_json_path);
+
+    bool pumpAsyncLoad(
+        ithaca::gui::AppServices& services,
+        int frame_index,
+        bool treadmill_mode,
+        ViewMode view_mode);
+
     void applySceneModeStyles(ViewMode view_mode);
     void applyCameraPreset(int preset, FaceGestureState& controls);
     void syncCameraSliders(float yaw_deg, float pitch_deg);
     void markStyleDirty() { style_dirty_ = true; }
 
     bool hasMesh() const { return viewport_3d_ && body_mesh_layer_ != 0 && !mesh_clip_.empty(); }
+    bool isLoading() const { return pending_future_.valid(); }
     bool hasBodyUvTexture() const { return body_uv_tex_id_.valid(); }
     int cameraPreset() const { return camera_preset_; }
 
@@ -74,6 +90,29 @@ private:
         std::vector<float> frame_buf;
     };
 
+    struct AsyncLoadResult {
+        uint64_t generation = 0;
+        std::string bin_path;
+        std::filesystem::file_time_type mtime{};
+        bool has_mtime = false;
+        bool ok = false;
+        SceneMeshBundle bundle;
+    };
+
+    bool uploadBundle(
+        ithaca::gui::AppServices& services,
+        SceneMeshBundle&& bundle,
+        int frame_index,
+        bool treadmill_mode,
+        ViewMode view_mode);
+    void updateAnalyticsOverlays(
+        const PreviewClip& preview_clip,
+        const PlaybackState& playback,
+        const FaceGestureState& controls,
+        ViewMode view_mode,
+        int fidx);
+    void reapRetiredFutures(bool wait_all);
+
     ithaca::gui::AppServices* services_ = nullptr;
     std::unique_ptr<ithaca::view3d::Viewport> viewport_3d_;
     ithaca::view3d::OrbitCamera camera_3d_;
@@ -97,6 +136,15 @@ private:
     float last_slider_cam_pitch_ = 0.0f;
     ViewMode applied_style_mode_ = ViewMode::Contour;
     bool style_dirty_ = true;
+    uint64_t load_generation_ = 0;
+    std::string active_bin_path_;
+    std::filesystem::file_time_type active_bin_mtime_{};
+    bool has_active_bin_mtime_ = false;
+    std::string pending_bin_path_;
+    std::filesystem::file_time_type pending_bin_mtime_{};
+    bool has_pending_bin_mtime_ = false;
+    std::future<AsyncLoadResult> pending_future_;
+    std::deque<std::future<AsyncLoadResult>> retired_futures_;
 };
 
 }  // namespace avatar_one::ui

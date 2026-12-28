@@ -245,6 +245,7 @@ int main(int argc, char** argv) {
     spec.title = "Avatar Fit Head Editor — RT Inner Cylinder & Neck Spline Studio";
     spec.width = 1380;
     spec.height = 860;
+    spec.swap_interval = 0;
     return ithaca::gui::runApp(
         spec,
         [repo_root, python_exe](ithaca::gui::AppServices& services) {

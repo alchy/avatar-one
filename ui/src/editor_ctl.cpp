@@ -41,8 +41,18 @@ bool parseViewMode(const std::string& name, ViewMode& out) {
     return false;
 }
 
-EditorCtl::EditorCtl(std::string ctl_ndjson_path, std::string state_json_path)
-    : ctl_path_(std::move(ctl_ndjson_path)), state_path_(std::move(state_json_path)) {}
+EditorCtl::EditorCtl(std::string ctl_ndjson_path, std::string state_json_path, bool seek_to_end)
+    : ctl_path_(std::move(ctl_ndjson_path)), state_path_(std::move(state_json_path)) {
+    if (seek_to_end && !ctl_path_.empty()) {
+        std::error_code ec;
+        if (std::filesystem::exists(ctl_path_, ec)) {
+            const auto fsize = static_cast<std::streamoff>(std::filesystem::file_size(ctl_path_, ec));
+            if (!ec && fsize > 0) {
+                read_offset_ = fsize;
+            }
+        }
+    }
+}
 
 bool EditorCtl::parseCommandLine(const std::string& line, EditorCommand& out) {
     const size_t first = line.find_first_not_of(" \t\r\n");

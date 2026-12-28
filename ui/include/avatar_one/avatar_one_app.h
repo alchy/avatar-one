@@ -101,6 +101,7 @@ private:
     bool has_head_summary_mtime_ = false;
     std::filesystem::file_time_type mesh_bin_mtime_{};
     bool has_mesh_bin_mtime_ = false;
+    float current_max_fps_ = 0.0f;
     int ctl_commands_processed_ = 0;
     bool initial_scan_done_ = false;
     bool was_running_ = false;

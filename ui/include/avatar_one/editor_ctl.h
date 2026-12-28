@@ -74,7 +74,7 @@ struct EditorCtlStateSnapshot {
 
 class EditorCtl {
 public:
-    EditorCtl(std::string ctl_ndjson_path, std::string state_json_path);
+    EditorCtl(std::string ctl_ndjson_path, std::string state_json_path, bool seek_to_end = false);
 
     // Tail new NDJSON lines since last read. Resets offset if file was truncated/recreated.
     std::vector<EditorCommand> pollCommands();

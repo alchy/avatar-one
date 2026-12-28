@@ -45,6 +45,8 @@ HeadFitEditorApp::HeadFitEditorApp(
     : services_(services),
       repo_root_(std::move(repo_root)),
       python_exe_(std::move(python_exe)) {
+    services_.setFramePacing({/*swap_interval=*/0, /*max_fps=*/60.0f});
+    services_.setWindowVisible(true);
     out_dir_ = (std::filesystem::path(repo_root_) / "data" / "derived" / "head_fit_editor").string();
     viewport_ = std::make_unique<Viewport>(services_);
     buildMandrelTopology();

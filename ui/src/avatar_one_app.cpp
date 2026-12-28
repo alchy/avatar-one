@@ -55,8 +55,13 @@ AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig co
       runner_(std::move(config)),
       head_mod_(createHeadModule(config_.repo_root, enable_head)),
       ctl_(joinRepoPath(config_.repo_root, "data/derived/editor/ctl.ndjson"),
-           joinRepoPath(config_.repo_root, "data/derived/editor/ctl_state.json")),
+           joinRepoPath(config_.repo_root, "data/derived/editor/ctl_state.json"),
+           /*seek_to_end=*/true),
       live_preview_(config_.repo_root) {
+    // Never use swap_interval=1 on macOS OpenGL: occluded windows deadlock inside CGLFlushDrawable!
+    current_max_fps_ = 60.0f;
+    services_.setFramePacing({/*swap_interval=*/0, /*max_fps=*/current_max_fps_});
+    services_.setWindowVisible(true);
     clips_index_path_ = resolvePath("data/derived/editor/clips_index.json");
     preview_json_path_ = resolvePath("data/derived/editor/preview_frames.json");
     gestures_json_path_ = resolvePath("data/derived/editor/body/gestures.json");
@@ -93,13 +98,25 @@ AvatarOneApp::AvatarOneApp(ithaca::gui::AppServices& services, WorkflowConfig co
 
     scene_vp_.init(services_);
 
-    reloadOutputsFromDisk();
-    reloadMesh3DFromDisk();
     // Default UX: start with 1:1 camera alignment when Video Compare is active
     controls_.cam_yaw_deg = 0.0f;
     controls_.cam_pitch_deg = 0.0f;
     controls_.treadmill_mode = false;
     scene_vp_.syncCameraSliders(controls_.cam_yaw_deg, controls_.cam_pitch_deg);
+
+    if (std::filesystem::exists(clips_index_path_) && catalog_.loadFromFile(clips_index_path_) &&
+        !catalog_.clips.empty()) {
+        // Clips index already exists on disk: open the selected clip immediately without blanking
+        // the viewport on a redundant startup `scan-clips` subprocess!
+        initial_scan_done_ = true;
+        enqueueStaleClips();
+        if (const ClipEntry* sel = catalog_.selected(); sel != nullptr && isClipCacheFresh(*sel)) {
+            selectClipEntry(catalog_.selected_index, /*busy=*/false);
+        }
+    } else {
+        reloadOutputsFromDisk();
+        reloadMesh3DFromDisk();
+    }
     writeControlState();
 }
 
@@ -129,14 +146,10 @@ void AvatarOneApp::reloadMesh3DFromDisk() {
         mesh_bin_mtime_ = mt;
         has_mesh_bin_mtime_ = true;
     }
-    (void)scene_vp_.reloadFromDisk(
-        services_,
+    scene_vp_.requestReloadFromDisk(
         config_.repo_root,
         preview_mesh_bin_path_,
-        preview_mesh_json_path_,
-        playback_.frame_index,
-        controls_.treadmill_mode,
-        view_mode_);
+        preview_mesh_json_path_);
 }
 
 void AvatarOneApp::clearActivePreview() {
@@ -309,6 +322,16 @@ void AvatarOneApp::onFrameBegin(const FrameInfo& frame) {
         playback_.tick(dt_s, preview_clip_, controls_.walk_speed);
     }
     last_time_ = frame.time;
+
+    (void)scene_vp_.pumpAsyncLoad(services_, playback_.frame_index, controls_.treadmill_mode, view_mode_);
+
+    const bool active_loop = services_.systemState().window_focused || playback_.playing ||
+                             runner_.running() || scene_vp_.isLoading();
+    const float want_fps = active_loop ? 60.0f : 20.0f;
+    if (want_fps != current_max_fps_) {
+        current_max_fps_ = want_fps;
+        services_.setFramePacing({/*swap_interval=*/0, /*max_fps=*/current_max_fps_});
+    }
 
     if (!initial_scan_done_ && !runner_.running()) {
         initial_scan_done_ = true;

@@ -3,6 +3,9 @@
 // @depends   io, core
 #pragma once
 
+#include <ithaca/io/image.h>
+
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -77,5 +80,28 @@ private:
     std::vector<float> rot_seq_;  // n_frames * 9 (row-major 3x3)
     std::vector<float> deltas_;   // n_shapes * n_verts * 3
 };
+
+struct DecodedTexturePair {
+    ithaca::io::Image color;
+    bool has_color = false;
+    ithaca::io::Image bump;
+    bool has_bump = false;
+};
+
+struct SceneMeshBundle {
+    MeshClip body_clip;
+    DecodedTexturePair body_tex;
+    std::array<MeshClip, 4> aux_clips{};
+    std::array<bool, 4> has_aux{};
+    std::array<DecodedTexturePair, 4> aux_tex{};
+    HeadExprBlendshapes head_expr;
+};
+
+// Pure CPU/disk loader for body + auxiliary 3D meshes + 4K RGBA textures (safe on worker threads).
+bool loadSceneMeshBundle(
+    const std::string& repo_root,
+    const std::string& mesh_bin_path,
+    const std::string& mesh_json_path,
+    SceneMeshBundle& out);
 
 }  // namespace avatar_one::ui

@@ -28,6 +28,7 @@ int main(int argc, char** argv) {
     spec.title = enable_head ? "Avatar One - Unified SDK GUI" : "Avatar One - Body & Motion Editor (--no-head)";
     spec.width = 1280;
     spec.height = 800;
+    spec.swap_interval = 0;  // Avoid macOS CGLFlushDrawable deadlock on occluded OpenGL windows; paced via FramePacing
     return ithaca::gui::runApp(
         spec,
         [cfg, enable_head](ithaca::gui::AppServices& services) {

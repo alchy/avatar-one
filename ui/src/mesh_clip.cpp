@@ -275,4 +275,88 @@ void HeadExprBlendshapes::apply(int frame_idx, float w_jaw, float w_smile, float
     }
 }
 
+namespace {
+
+std::string resolveBundlePath(const std::string& repo_root, const std::string& p) {
+    if (p.empty()) return {};
+    if (std::filesystem::path(p).is_absolute() || repo_root.empty()) return p;
+    return (std::filesystem::path(repo_root) / p).string();
+}
+
+bool decodeRgbaFile(const std::string& path, bool force_opaque, ithaca::io::Image& out) {
+    std::error_code ec;
+    if (path.empty() || !std::filesystem::is_regular_file(path, ec)) return false;
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
+    if (!ifs) return false;
+    const auto sz = ifs.tellg();
+    if (sz <= 0) return false;
+    std::vector<uint8_t> bytes(static_cast<size_t>(sz));
+    ifs.seekg(0);
+    if (!ifs.read(reinterpret_cast<char*>(bytes.data()), sz)) return false;
+    auto dec = ithaca::io::decodeImage(bytes.data(), bytes.size(), ithaca::io::PixelFormat::Rgba8);
+    if (!dec.ok()) return false;
+    out = std::move(dec.value());
+    if (force_opaque) {
+        for (size_t i = 3; i < out.pixels.size(); i += 4) {
+            out.pixels[i] = 255;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool loadSceneMeshBundle(
+    const std::string& repo_root,
+    const std::string& mesh_bin_path,
+    const std::string& mesh_json_path,
+    SceneMeshBundle& out) {
+    out = SceneMeshBundle{};
+    std::error_code ec;
+    if (mesh_bin_path.empty() || !std::filesystem::exists(mesh_bin_path, ec)) return false;
+    if (!out.body_clip.load(mesh_bin_path, mesh_json_path)) return false;
+
+    std::string tex_path = out.body_clip.texturePath();
+    if (tex_path.empty()) {
+        tex_path = resolveBundlePath(repo_root, "data/derived/editor/body_texture_uv.png");
+    } else {
+        tex_path = resolveBundlePath(repo_root, tex_path);
+    }
+    out.body_tex.has_color = decodeRgbaFile(tex_path, /*force_opaque=*/true, out.body_tex.color);
+
+    std::string bump_path = out.body_clip.bumpTexturePath();
+    if (bump_path.empty() && !tex_path.empty()) {
+        const std::filesystem::path tp(tex_path);
+        const auto cand = tp.parent_path() / (tp.stem().string() + "_bump.png");
+        if (std::filesystem::exists(cand, ec)) bump_path = cand.string();
+    } else {
+        bump_path = resolveBundlePath(repo_root, bump_path);
+    }
+    out.body_tex.has_bump = decodeRgbaFile(bump_path, /*force_opaque=*/false, out.body_tex.bump);
+
+    const std::array<std::string, 4> aux_bins = {
+        resolveBundlePath(repo_root, out.body_clip.headMeshBin()),
+        resolveBundlePath(repo_root, out.body_clip.eyesMeshBin()),
+        resolveBundlePath(repo_root, out.body_clip.corneaMeshBin()),
+        resolveBundlePath(repo_root, out.body_clip.hairMeshBin()),
+    };
+    for (size_t li = 0; li < aux_bins.size(); ++li) {
+        if (aux_bins[li].empty() || !std::filesystem::exists(aux_bins[li], ec)) continue;
+        if (!out.aux_clips[li].load(aux_bins[li])) continue;
+        out.has_aux[li] = true;
+        if (li != 2) {
+            const std::string atex = resolveBundlePath(repo_root, out.aux_clips[li].texturePath());
+            const std::string abump = resolveBundlePath(repo_root, out.aux_clips[li].bumpTexturePath());
+            out.aux_tex[li].has_color = decodeRgbaFile(atex, /*force_opaque=*/true, out.aux_tex[li].color);
+            out.aux_tex[li].has_bump = decodeRgbaFile(abump, /*force_opaque=*/false, out.aux_tex[li].bump);
+        }
+    }
+
+    const std::string head_expr_path = resolveBundlePath(repo_root, out.body_clip.headExprBin());
+    if (!head_expr_path.empty() && std::filesystem::exists(head_expr_path, ec)) {
+        (void)out.head_expr.load(head_expr_path);
+    }
+    return true;
+}
+
 }  // namespace avatar_one::ui

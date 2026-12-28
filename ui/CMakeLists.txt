@@ -54,6 +54,7 @@ ithaca_add_executable(avatar-one-gui
         src/live_preview_watcher.cpp
         src/preview_3d.cpp
         src/scene_viewport_3d.cpp
+        src/scene_viewport_3d_overlays.cpp
         src/main.cpp
     DEPS
         avatar_one_ui_core
