@@ -15,6 +15,7 @@ from avatar_one.sdk.runtime.preview_stages.assets_hash import (
     _find_body_rig,
     _find_video_for_meta,
     compute_pipeline_fingerprint,
+    prune_preview_cache,
     resolve_body_shape,
 )
 from avatar_one.sdk.runtime.preview_stages.diagnostics import (
@@ -310,4 +311,6 @@ def export_clip_preview(
     tmp_p.replace(p)
 
     _register_fit_in_index(p, fit_id, label, clip.solver, T, payload, mesh_meta_file)
+    if p.parent.parent.name == "cache":
+        prune_preview_cache(p.parent.parent, keep_dir=p.parent)
     return payload

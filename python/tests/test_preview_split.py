@@ -148,3 +148,30 @@ def test_preview_setattr_forwards_monkeypatch_to_stages(
     assert exporter._find_body_rig is orig_body
     assert render_2d3d._find_body_rig is orig_body
     assert exporter.compute_pipeline_fingerprint is orig_hash
+
+
+def test_prune_preview_cache_enforces_lru_budget(tmp_path: pathlib.Path) -> None:
+    """Ověří LRU limit velikosti adresáře editor/cache/ a ochranu aktivního klipu."""
+    import os
+    from avatar_one.sdk.runtime.preview_stages.assets_hash import prune_preview_cache
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    dirs = []
+    for i in range(4):
+        d = cache / f"clip_{i}"
+        d.mkdir()
+        (d / "preview_mesh.bin").write_bytes(b"\x00" * (600 * 1024))  # 0.6 MB
+        pj = d / "preview.json"
+        pj.write_text("{}", encoding="utf-8")
+        ts = 1_700_000_000.0 + i * 60.0
+        os.utime(pj, (ts, ts))
+        dirs.append(d)
+
+    # Celkem ~2.4 MB; rozpočet 1.25 MB nechá nejvýše 2 adresáře (nejnovější clip_3 + keep_dir clip_0)
+    removed = prune_preview_cache(cache, max_mb=1.25, keep_dir=dirs[0])
+    assert removed == 2
+    assert dirs[0].is_dir()
+    assert dirs[3].is_dir()
+    assert not dirs[1].exists()
+    assert not dirs[2].exists()

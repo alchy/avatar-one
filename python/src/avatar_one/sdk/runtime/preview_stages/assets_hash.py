@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 
 import numpy as np
 
@@ -234,3 +235,66 @@ def scan_available_clips(search_roots: list[pathlib.Path]) -> dict:
         "count": len(clips),
         "clips": clips,
     }
+
+
+DEFAULT_PREVIEW_CACHE_MAX_MB = 1024
+
+
+def prune_preview_cache(
+    cache_root: pathlib.Path,
+    max_mb: float | None = None,
+    keep_dir: pathlib.Path | None = None,
+) -> int:
+    """Udrží adresář `editor/cache/` pod limitem `max_mb` (výchozí `AVATAR_ONE_CACHE_MAX_MB` = 1024 MB).
+
+    Maže nejstarší podadresáře klipů podle mtime `preview.json` (resp. adresáře), nikdy nemaže `keep_dir`.
+    Vrací počet smazaných podadresářů. `max_mb <= 0` vypne limit.
+    """
+    if not cache_root.is_dir():
+        return 0
+    if max_mb is None:
+        raw = os.environ.get("AVATAR_ONE_CACHE_MAX_MB", "").strip()
+        try:
+            budget_mb = float(raw) if raw else float(DEFAULT_PREVIEW_CACHE_MAX_MB)
+        except ValueError:
+            budget_mb = float(DEFAULT_PREVIEW_CACHE_MAX_MB)
+    else:
+        budget_mb = float(max_mb)
+    if budget_mb <= 0.0:
+        return 0
+    budget_bytes = int(budget_mb * 1024 * 1024)
+    keep_resolved = keep_dir.resolve() if keep_dir is not None else None
+
+    entries: list[tuple[float, int, pathlib.Path]] = []
+    total_bytes = 0
+    for child in cache_root.iterdir():
+        if not child.is_dir():
+            continue
+        size_b = 0
+        for fp in child.rglob("*"):
+            if fp.is_file():
+                try:
+                    size_b += fp.stat().st_size
+                except OSError:
+                    pass
+        total_bytes += size_b
+        pj = child / "preview.json"
+        try:
+            mtime = pj.stat().st_mtime if pj.is_file() else child.stat().st_mtime
+        except OSError:
+            mtime = 0.0
+        entries.append((mtime, size_b, child))
+
+    if total_bytes <= budget_bytes:
+        return 0
+
+    removed = 0
+    for _mtime, size_b, child in sorted(entries, key=lambda x: x[0]):
+        if total_bytes <= budget_bytes:
+            break
+        if keep_resolved is not None and child.resolve() == keep_resolved:
+            continue
+        shutil.rmtree(child, ignore_errors=True)
+        total_bytes -= size_b
+        removed += 1
+    return removed

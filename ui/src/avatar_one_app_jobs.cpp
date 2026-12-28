@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -110,11 +111,23 @@ void AvatarOneApp::enqueueStaleClips() {
         loading_clip_label_ = catalog_.clips[static_cast<size_t>(sel)].name;
         clearActivePreview();
     }
-    for (int i = 0; i < n; ++i) {
+    // On-demand by default so opening the GUI does not dump 69 x ~200 MB into editor/cache/.
+    // Set AVATAR_ONE_BG_PREWARM=<N> (or "all") to prewarm background clips up to N.
+    int max_bg = 0;
+    if (const char* env_pw = std::getenv("AVATAR_ONE_BG_PREWARM")) {
+        if (std::string(env_pw) == "all") {
+            max_bg = n;
+        } else {
+            max_bg = std::max(0, std::atoi(env_pw));
+        }
+    }
+    int added_bg = 0;
+    for (int i = 0; i < n && added_bg < max_bg; ++i) {
         if (i == sel) continue;
         const auto& c = catalog_.clips[static_cast<size_t>(i)];
         if (!c.arrays_path.empty() && !isClipCacheFresh(c)) {
             stale_recompute_queue_.push_back(i);
+            ++added_bg;
         }
     }
 }
