@@ -19,6 +19,68 @@ def extract_mesh_face_vids_torch(mesh, device: torch.device) -> dict[str, torch.
     return {k: torch.as_tensor(v, dtype=torch.long, device=device) for k, v in raw.items()}
 
 
+def hair_neck_zone_mask(mesh, device: torch.device) -> torch.Tensor:
+    """Vrátí bool masku `(N_v,)` vrcholů hlavy, krku a horní hrany ramen/trapézů, kde vlasy ve videu
+    často přesahují holý krk našeho meshe (zakázáno vtahovat ramena/hlavu dovnitř vlasové siluety)."""
+    n_v = int(mesh.V0.shape[0])
+    seg_names = list(getattr(mesh, "seg_names", ()))
+    h0 = max(float(getattr(mesh, "h0", 1.68)), 0.5)
+    top_band = (mesh.V0[:, 1] >= 0.78 * h0).to(device=device)
+    if not seg_names or not hasattr(mesh, "dom"):
+        return top_band
+    hair_segs = {i for i, nm in enumerate(seg_names) if nm in ("head", "neck", "clavicle_l", "clavicle_r")}
+    if not hair_segs:
+        return top_band
+    dom = mesh.dom.to(device=device)
+    seg_m = torch.zeros(n_v, dtype=torch.bool, device=device)
+    for si in hair_segs:
+        seg_m |= dom == si
+    return seg_m | top_band
+
+
+def neck_clavicle_preserve_loss(q: torch.Tensor, kin) -> torch.Tensor:
+    """Anatomická ochrana krku a klíčních kostí (aktivní na všech klipech vč. oříznutých):
+    1) Zabraňuje S-prohnutí krku ('želví krk': `cervical_flexion > 0` + `atlanto_nod < 0`), které opticky schová krk pod bradu.
+    2) Zabraňuje umělému krčení/hrbení ramen (`sternoclavicular_elevation` a `sternoclavicular_protraction`) do siluety vlasů.
+    """
+    dix = {d.name: i for i, d in enumerate(kin.t.dofs)}
+    loss = q.new_zeros(())
+
+    icf = dix.get("cervical_flexion")
+    ian = dix.get("atlanto_nod")
+    if icf is not None and ian is not None:
+        q_cf = q[:, icf]
+        q_an = q[:, ian]
+        # Protisměrné S-zalomení (krk dopředu + lebka dozadu) zkracuje viditelný krk bez změny pohledu
+        anti_s = F.relu(-q_cf * q_an) + 0.45 * (0.50 * q_cf - q_an).pow(2)
+        loss = loss + 2.2 * anti_s.mean()
+    if icf is not None:
+        loss = loss + 0.85 * F.relu(q[:, icf].abs() - math.radians(7.0)).pow(2).mean()
+    if ian is not None:
+        loss = loss + 0.65 * F.relu(q[:, ian].abs() - math.radians(7.0)).pow(2).mean()
+
+    for s in ("l", "r"):
+        iel = dix.get(f"sternoclavicular_elevation_{s}")
+        ipr = dix.get(f"sternoclavicular_protraction_{s}")
+        isf = dix.get(f"shoulder_flexion_{s}")
+        isa = dix.get(f"shoulder_abduction_{s}")
+        # Přirozený zdvih klíční kosti povolíme jen při skutečně zvednuté paži nad rameno (> 55°)
+        arm_up = q.new_zeros(len(q))
+        if isf is not None:
+            arm_up = torch.maximum(arm_up, q[:, isf])
+        if isa is not None:
+            arm_up = torch.maximum(arm_up, q[:, isa])
+        allow_elev = math.radians(3.5) + 0.22 * F.relu(arm_up - math.radians(55.0))
+        if iel is not None:
+            shrug_up = F.relu(q[:, iel] - allow_elev)
+            shrug_dn = F.relu(-q[:, iel] - math.radians(6.0))
+            loss = loss + 2.4 * (shrug_up.pow(2) + 0.5 * shrug_dn.pow(2)).mean()
+        if ipr is not None:
+            hunch = F.relu(q[:, ipr].abs() - math.radians(5.0))
+            loss = loss + 2.0 * hunch.pow(2).mean()
+    return loss
+
+
 def _suppress_coco_shoulder_neck(
     w_eff: torch.Tensor,
     w_raw: torch.Tensor,
@@ -279,9 +341,12 @@ def precompute_silhouette_targets(
         w_mask_list.append(float(wm))
         h_mask_list.append(float(hm))
         if len(ys_m) >= 32:
+            ok_in = np.ones(len(ys_m), dtype=bool)
+            # Vynechat horní pásmo hlavy a krku (kde rozpuštěné vlasy rozšiřují GT masku kolem holého krku našeho meshe)
+            y_hair_cut = float(ys_m.min()) + 0.25 * float(h_mask)
+            ok_in &= ys_m >= y_hair_cut
             if is_crop:
                 bm_px = max(4, int(round(0.03 * min(hm, wm))))
-                ok_in = np.ones(len(ys_m), dtype=bool)
                 if touch_t:
                     ok_in &= ys_m >= bm_px
                 if touch_b:
@@ -290,9 +355,7 @@ def precompute_silhouette_targets(
                     ok_in &= xs_m >= bm_px
                 if touch_r:
                     ok_in &= xs_m < wm - bm_px
-                ys_use, xs_use = (ys_m[ok_in], xs_m[ok_in]) if int(ok_in.sum()) >= 32 else (ys_m, xs_m)
-            else:
-                ys_use, xs_use = ys_m, xs_m
+            ys_use, xs_use = (ys_m[ok_in], xs_m[ok_in]) if int(ok_in.sum()) >= 32 else (ys_m, xs_m)
             take = rng.choice(len(ys_use), size=min(120, len(ys_use)), replace=False)
             pts = np.stack([xs_use[take].astype(np.float32), ys_use[take].astype(np.float32)], axis=-1)
             inner_pts.append(torch.as_tensor(pts, dtype=torch.float32, device=dev))

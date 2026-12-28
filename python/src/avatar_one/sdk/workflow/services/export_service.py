@@ -183,9 +183,13 @@ def run_export_glb(cfg: ExportGlbConfig | None = None, /, **overrides: Any) -> S
         if tex is None and (ed_dir / "body_texture_uv.png").is_file():
             tex = ed_dir / "body_texture_uv.png"
 
-        bone, girth, _ = resolve_body_shape(
-            base_dir=ed_dir, explicit_path=str(explicit_shape) if explicit_shape is not None else None, strict_video=False,
-        )
+        if explicit_shape is not None and explicit_shape.is_file():
+            bone, girth, _ = resolve_body_shape(
+                base_dir=ed_dir, explicit_path=str(explicit_shape), strict_video=False,
+            )
+        else:
+            # Výchozí GLB export nedeformuje mesh avatara po kostech/obvodech (pouze celková uniformní škála)
+            bone, girth = None, None
         head_npz, head_tex = explicit_head_npz, explicit_head_tex
         if head_npz is None and c.graft_head and (ed_dir / "head_deformed.npz").is_file():
             head_npz = ed_dir / "head_deformed.npz"

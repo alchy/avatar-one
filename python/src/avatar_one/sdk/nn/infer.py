@@ -42,7 +42,7 @@ def predict_clip(
     mask_scale: float = 1.0,
     mesh=None,
     silhouette_steps: int = 18,
-    lock_shape: bool = False,
+    lock_shape: bool = True,
     on_progress=None,
     progress_every: int = 10,
     video_path: str | os.PathLike | None = None,
@@ -114,14 +114,20 @@ def predict_clip(
         ray_nn = ray[0].cpu().numpy()[ar, path]
         z_sel = z_nn * (f_t / np.maximum(f_nn, 1.0))
         pel_sel = np.concatenate([ray_nn * z_nn[:, None], z_sel[:, None]], -1)
-        bone_raw = np.clip(np.exp(out["bones"][0, :len(FN.BONES)].cpu().numpy()), 0.88, 1.12).astype(np.float32)
-        girth_raw = (
-            np.clip(np.exp(out["body"][0, :len(FN.BODY)].cpu().numpy()), 0.75, 1.30).astype(np.float32)
-            if "body" in out else np.ones(len(FN.BODY), np.float32)
-        )
-        b_san, g_san = sanitize_body_shape(bone_raw, girth_raw)
-        bone = b_san if b_san is not None else bone_raw
-        girth = g_san if g_san is not None else girth_raw
+        nonuniform_env = os.environ.get("AVATAR_ONE_NONUNIFORM_SHAPE", "").strip().lower() in ("1", "true", "yes", "on")
+        if bool(lock_shape) and not nonuniform_env:
+            # Kanonický mesh avatara se nedeformuje po jednotlivých kostech ani obvodech (pouze celková uniformní škála)
+            bone = np.ones(len(FN.BONES), dtype=np.float32)
+            girth = np.ones(len(FN.BODY), dtype=np.float32)
+        else:
+            bone_raw = np.clip(np.exp(out["bones"][0, :len(FN.BONES)].cpu().numpy()), 0.88, 1.12).astype(np.float32)
+            girth_raw = (
+                np.clip(np.exp(out["body"][0, :len(FN.BODY)].cpu().numpy()), 0.75, 1.30).astype(np.float32)
+                if "body" in out else np.ones(len(FN.BODY), np.float32)
+            )
+            b_san, g_san = sanitize_body_shape(bone_raw, girth_raw)
+            bone = b_san if b_san is not None else bone_raw
+            girth = g_san if g_san is not None else girth_raw
         cp_model = torch.sigmoid(out["contact"][0]).cpu().numpy() if "contact" in out else np.full((T, 4), 0.5, np.float32)
 
     if on_progress is not None:
@@ -349,6 +355,7 @@ def infer_on_arrays(
     device: str = "cpu",
     auto_ckpt: bool = True,
     silhouette_steps: int = 18,
+    lock_shape: bool = True,
     video_stem: str | None = None,
     cache_dir: str | os.PathLike | None = None,
     video_path: str | os.PathLike | None = None,
@@ -548,6 +555,7 @@ def infer_on_arrays(
         viterbi_r=viterbi_r, refine_steps=refine_steps, R_cw=R_cw_seq, t_cw=t_cw_seq,
         masks=sil_masks, mask_scale=sil_scale, mesh=sil_mesh,
         silhouette_steps=int(silhouette_steps),
+        lock_shape=bool(lock_shape),
         on_progress=progress_cb,
         progress_every=int(progress_every),
         video_path=video_path,

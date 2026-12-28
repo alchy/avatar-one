@@ -11,10 +11,13 @@ import avatar_one.sdk.fit.body_shape as fit_body_shape
 from avatar_one.sdk.body.kin import Kin
 from avatar_one.sdk.body.kinematic_model import KinematicModel
 from avatar_one.sdk.body.mesh import Mesh, extract_mesh_face_vids
-from avatar_one.sdk.nn.infer import _find_coarse_rig
+from avatar_one.sdk.nn.infer import _find_coarse_rig, predict_clip
+from avatar_one.sdk.nn.model import build_model
 from avatar_one.sdk.nn.refine_stages.head_eye_seating import (
     apply_segment_face_weights,
     crown_top_seating_loss,
+    hair_neck_zone_mask,
+    neck_clavicle_preserve_loss,
 )
 
 
@@ -119,3 +122,51 @@ def test_crown_top_seating_loss_pushes_overhanging_head_down() -> None:
     v_seated = torch.linspace(64.0, 320.0, 64)
     loss_seated = crown_top_seating_loss(v_seated, z, y_top_gt=63.0, h_px_j=300.0, top_cropped=False, upper_body_mask=ub)
     assert float(loss_seated.item()) == pytest.approx(0.0, abs=1e-4)
+
+
+def test_predict_clip_defaults_to_uniform_scale_only() -> None:
+    """Výchozí `predict_clip` zachová jednotkové `bone_vec == 1` a `girth_vec == 1` (žádná neuniformní deformace meshe)."""
+    kin = Kin(device="cpu")
+    model = build_model().eval()
+    T, K = 6, len(kin.kp_names)
+    kp2d = np.full((T, K, 2), 320.0, dtype=np.float32)
+    sc = np.full((T, K), 0.85, dtype=np.float32)
+    f = np.full(T, 600.0, dtype=np.float32)
+    cx = np.full(T, 320.0, dtype=np.float32)
+    cy = np.full(T, 180.0, dtype=np.float32)
+
+    mc = predict_clip(kp2d, sc, f, cx, cy, model, kin=kin, refine_steps=4)
+    fs = mc.meta["fitnet_shape"]
+    assert np.allclose(fs["bone_vec"], 1.0, atol=1e-6)
+    assert np.allclose(fs["girth_vec"], 1.0, atol=1e-6)
+
+
+def test_neck_clavicle_preserve_loss_penalizes_turtle_neck_and_shrug() -> None:
+    """Protisměrné S-prohnutí krku (`cervical_flexion > 0, atlanto_nod < 0`) a krčení ramen mají kladný postih."""
+    kin = Kin(device="cpu")
+    dix = {d.name: i for i, d in enumerate(kin.t.dofs)}
+    q_neutral = torch.zeros((4, len(kin.t.dofs)), dtype=torch.float32)
+    assert float(neck_clavicle_preserve_loss(q_neutral, kin).item()) == pytest.approx(0.0, abs=1e-6)
+
+    q_turtle = q_neutral.clone()
+    q_turtle[:, dix["cervical_flexion"]] = np.radians(16.0)
+    q_turtle[:, dix["atlanto_nod"]] = np.radians(-12.0)
+    assert float(neck_clavicle_preserve_loss(q_turtle, kin).item()) > 0.10
+
+    q_shrug = q_neutral.clone()
+    q_shrug[:, dix["sternoclavicular_elevation_l"]] = np.radians(18.0)
+    q_shrug[:, dix["sternoclavicular_protraction_r"]] = np.radians(18.0)
+    assert float(neck_clavicle_preserve_loss(q_shrug, kin).item()) > 0.15
+
+
+def test_hair_neck_zone_mask_covers_head_and_neck() -> None:
+    """Maska vlasové zóny pokrývá vrcholy hlavy a krku, ale ne dolní končetiny."""
+    rig_p = _find_coarse_rig()
+    if rig_p is None:
+        pytest.skip("body rig není k dispozici")
+    m = Mesh.from_rig(rig_p, coarse=True, device="cpu")
+    hz = hair_neck_zone_mask(m, torch.device("cpu"))
+    dom = m.dom
+    assert bool(hz[dom == m.seg_names.index("neck")].all())
+    assert bool(hz[dom == m.seg_names.index("head")].all())
+    assert not bool(hz[dom == m.seg_names.index("shank_l")].any())

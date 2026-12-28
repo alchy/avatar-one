@@ -209,25 +209,21 @@ def run_infer_nn(cfg: InferNnConfig | None = None, /, **overrides: Any) -> Servi
         extra_dirs.extend([meta_dir, npz_path.parent])
 
     explicit_bs_path = _opt_path(c.body_shape)
-    bone_shape, girth_shape, bs_p = resolve_body_shape(
-        base_dir=out_p.parent, video_stem=video_stem,
-        explicit_path=str(explicit_bs_path) if explicit_bs_path is not None else None,
-        extra_dirs=extra_dirs, strict_video=True,
-    )
-    bs_src = bs_p.name if bs_p is not None else "default"
     explicit_bs = explicit_bs_path is not None
-    if bone_shape is not None and not explicit_bs and bs_p is not None and bs_p.is_file():
-        try:
-            bs_meta = json.loads(bs_p.read_text(encoding="utf-8"))
-            if float(bs_meta.get("iou_after", 1.0)) < 0.65:
-                bone_shape, girth_shape, bs_src = None, None, "fitnet"
-        except Exception:
-            pass
-    if (bone_shape is None or (not explicit_bs and clip.meta.get("silhouette_refined"))) and isinstance(clip.meta, dict) and "fitnet_shape" in clip.meta:
+    if explicit_bs:
+        bone_shape, girth_shape, bs_p = resolve_body_shape(
+            base_dir=out_p.parent, video_stem=video_stem,
+            explicit_path=str(explicit_bs_path),
+            extra_dirs=extra_dirs, strict_video=True,
+        )
+        bs_src = bs_p.name if bs_p is not None else "explicit"
+    elif isinstance(clip.meta, dict) and "fitnet_shape" in clip.meta:
         fs = clip.meta["fitnet_shape"]
         bone_shape = np.asarray(fs["bone_vec"], dtype=np.float32)
         girth_shape = np.asarray(fs["girth_vec"], dtype=np.float32)
-        bs_src = "fitnet+sil" if clip.meta.get("silhouette_refined") else "fitnet"
+        bs_src = "uniform_1" if (np.allclose(bone_shape, 1.0) and np.allclose(girth_shape, 1.0)) else "fitnet"
+    else:
+        bone_shape, girth_shape, bs_src = None, None, "uniform_1"
 
     emit_event("nn.infer", "running", 0.96, f"Export 3D mesh & video overlay ({live_label})...")
     payload = export_clip_preview(

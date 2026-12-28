@@ -120,16 +120,7 @@ def export_clip_preview(
         if isinstance(fs, dict) and "bone_vec" in fs and "girth_vec" in fs:
             bone_shape = np.asarray(fs["bone_vec"], dtype=np.float32)
             girth_shape = np.asarray(fs["girth_vec"], dtype=np.float32)
-    if bone_shape is None and girth_shape is None:
-        v_stem_init = vp_resolved.stem if vp_resolved is not None else (
-            (arrays_npz.parent.parent.name if arrays_npz.parent.name == "segments" else arrays_npz.parent.name)
-            if arrays_npz is not None else None
-        )
-        bone_shape, girth_shape, _ = resolve_body_shape(
-            base_dir=out_path.parent,
-            video_stem=v_stem_init,
-            strict_video=bool(v_stem_init),
-        )
+    # Bez explicitního bone_shape/girth_shape zachováme kanonické proporce avatara (pouze celková uniformní škála clip.height)
     bone_shape, girth_shape = sanitize_body_shape(bone_shape, girth_shape)
 
     km = KinematicModel(tpl)
@@ -225,18 +216,7 @@ def export_clip_preview(
                 render_textured_dqs_sequence,
             )
 
-            b_sh, g_sh = bone_shape, girth_shape
-            if b_sh is None and g_sh is None:
-                v_stem_uv = vp_resolved.stem if vp_resolved is not None else (
-                    (arrays_npz.parent.parent.name if arrays_npz.parent.name == "segments" else arrays_npz.parent.name)
-                    if arrays_npz is not None else None
-                )
-                b_sh, g_sh, _ = resolve_body_shape(
-                    base_dir=out_dir_p,
-                    video_stem=v_stem_uv,
-                    strict_video=bool(v_stem_uv),
-                )
-            b_sh, g_sh = sanitize_body_shape(b_sh, g_sh)
+            b_sh, g_sh = sanitize_body_shape(bone_shape, girth_shape)
             if body_uv_path.is_file():
                 tex_bgr = cv2.imread(str(body_uv_path), cv2.IMREAD_COLOR)
                 if tex_bgr is not None:

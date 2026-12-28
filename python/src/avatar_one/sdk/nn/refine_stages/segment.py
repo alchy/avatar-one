@@ -21,6 +21,7 @@ from avatar_one.sdk.nn.refine_stages.head_eye_seating import (
     apply_segment_face_weights,
     cropped_upper_spine_loss,
     eye_line_2d_loss,
+    neck_clavicle_preserve_loss,
 )
 from avatar_one.sdk.nn.refine_stages.posture_priors import (
     _clamp_dpel, _posture_prior_losses, _torso_twist_loss, _vertical_balance_loss,
@@ -302,12 +303,13 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
 
         L_coll = capsule_self_collision_torch(kp3, kin.kp_names, height=float(H))
         L_rom = (torch.relu(kin.rom_lo - q) + torch.relu(q - kin.rom_hi)).pow(2).mean()
+        L_neck = neck_clavicle_preserve_loss(q, kin)
         L_invis = kp3.new_zeros(())
         if any_cropped and only_leg_idx:
             L_invis = cropped_upper_spine_loss(
                 q, invis_lower_t, only_leg_idx, lumbar_idx, thoracic_ub_idx, neck_ub_idx,
             )
-        loss = 22.0 * L_2d + L_anc + floor_w * L_foot + L_rot + L_sm + 1.5 * L_side + L_posture + L_invis + 8.0 * L_coll + 6.0 * L_rom
+        loss = 22.0 * L_2d + L_anc + floor_w * L_foot + L_rot + L_sm + 1.5 * L_side + L_posture + L_neck + L_invis + 8.0 * L_coll + 6.0 * L_rom
         if not torch.isfinite(loss):
             break
         opt.zero_grad()

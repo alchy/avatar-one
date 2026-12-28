@@ -17,7 +17,9 @@ from avatar_one.sdk.nn.refine_stages.head_eye_seating import (
     apply_silhouette_face_weights,
     crown_top_seating_loss,
     extract_mesh_face_vids_torch,
+    hair_neck_zone_mask,
     mesh_face_2d_loss,
+    neck_clavicle_preserve_loss,
     precompute_silhouette_targets,
 )
 from avatar_one.sdk.nn.refine_stages.posture_priors import (
@@ -102,6 +104,7 @@ def refine_shape_silhouette(
 
     part_idx = vertex_part_indices(mesh).to(dev)
     upper_body_mask = part_idx <= 2  # hlava, trup, nadlokti
+    hair_zone = hair_neck_zone_mask(mesh, dev)
     face_vids = extract_mesh_face_vids_torch(mesh, dev)
     ix = {nm: i for i, nm in enumerate(mesh.k.kp_names)}
     dof_ix = {d.name: i for i, d in enumerate(mesh.k.t.dofs)}
@@ -135,6 +138,10 @@ def refine_shape_silhouette(
             sdf_val = F.grid_sample(
                 sdf_tensors[j], grid, mode="bilinear", padding_mode="border", align_corners=False
             )[0, 0, 0]
+            # Asymetrický SDF v oblasti hlavy, krku a horních ramen: náš mesh má vždy holý anatomický krk,
+            # takže pokud předloha ve videu zakrývá krk vlasy (sdf_val < 0), netrestáme krk za to, že je užší než vlasy;
+            # přečnívání meshe VEN ze siluety (sdf_val > 0) zůstává plně penalizováno.
+            sdf_rim = torch.where(hair_zone & (sdf_val < 0.0), sdf_val.clamp(min=-1.0) * 0.12, sdf_val)
             w_rim = torch.exp(-(Nr[j, :, 2] / 0.25) ** 2)
             if is_cropped_list[j]:
                 ct, cb, cl, cr = crop_borders_list[j]
@@ -152,9 +159,9 @@ def refine_shape_silhouette(
                 if cb:
                     w_fr = w_fr * torch.sigmoid(((hm_j - m_crop) - v_det) / s_px)
                 w_rim_eff = w_rim * w_fr
-                loss_rim = (w_rim_eff * (sdf_val ** 2)).sum() / w_rim_eff.sum().clamp(min=1.0)
+                loss_rim = (w_rim_eff * (sdf_rim ** 2)).sum() / w_rim_eff.sum().clamp(min=1.0)
                 ps = part_and_slice_contour_loss_torch(
-                    u_v[j], v_v[j], sdf_val, w_rim, part_idx=part_idx, n_horiz=24, n_vert=12,
+                    u_v[j], v_v[j], sdf_rim, w_rim, part_idx=part_idx, n_horiz=24, n_vert=12,
                     slice_thr_pct=1.5, vertex_weight=w_fr, under_weight=0.10,
                 )
                 loss_out = (w_fr * (F.relu(sdf_val) ** 2)).sum() / w_fr.sum().clamp(min=1.0)
@@ -169,9 +176,9 @@ def refine_shape_silhouette(
                         loss_in = (F.relu(d_in - 1.5) ** 2).mean()
                 ls.append(0.05 * (loss_rim + 0.45 * ps["casti_exp"] + 0.45 * ps["rezy_exp"] + 0.35 * loss_out + loss_crown + 0.20 * loss_in))
             else:
-                loss_rim = (w_rim * (sdf_val ** 2)).sum() / w_rim.sum().clamp(min=1.0)
+                loss_rim = (w_rim * (sdf_rim ** 2)).sum() / w_rim.sum().clamp(min=1.0)
                 ps = part_and_slice_contour_loss_torch(
-                    u_v[j], v_v[j], sdf_val, w_rim, part_idx=part_idx, n_horiz=24, n_vert=12,
+                    u_v[j], v_v[j], sdf_rim, w_rim, part_idx=part_idx, n_horiz=24, n_vert=12,
                     slice_thr_pct=1.5,
                 )
                 loss_out = (F.relu(sdf_val) ** 2).mean()
@@ -332,11 +339,14 @@ def refine_shape_silhouette(
             hpx_sub = torch.as_tensor(h_px_list, dtype=torch.float32, device=dev)[:, None]
             w_sub = apply_silhouette_face_weights(w_sub_raw, uv_sub, hpx_sub, ix)
 
-        # Širší rozsah dotažení na pažích (±0.50 rad ≈ 29°), konzervativnější na krku/hlavě (±0.14 rad ≈ 8°) proti naklánění do vlasů
+        # Širší rozsah na pažích (±0.50 rad), pevná ochrana klíčních kostí (±0.06 rad) a krku (±0.10 rad) proti krčení do vlasů
         arm_dof_lim = torch.tensor(
             [
-                0.50 if d_.name.startswith(("shoulder_", "elbow_", "sternoclavicular_"))
-                else (0.14 if d_.name.startswith(("cervical_", "atlanto_")) else 0.25)
+                0.50 if d_.name.startswith(("shoulder_", "elbow_"))
+                else (
+                    0.06 if d_.name.startswith("sternoclavicular_")
+                    else (0.10 if d_.name.startswith(("cervical_", "atlanto_")) else 0.25)
+                )
                 for d_ in mesh.k.t.dofs
             ],
             dtype=torch.float32, device=dev,
@@ -376,6 +386,7 @@ def refine_shape_silhouette(
                 L_2d_a = (w_sub * h2_k).sum() / w_sub.sum().clamp(min=1.0)
 
             L_face_b = mesh_face_2d_loss(Vt, face_vids, fa, ca, da, uv_sub, w_sub_raw, hpx_sub, ix)
+            L_neck_b = neck_clavicle_preserve_loss(q_cur, mesh.k)
             L_coll_a = capsule_self_collision_torch(kp_b, mesh.k.kp_names, height=float(H))
             L_rom_a = (torch.relu(mesh.k.rom_lo - (qt + dq_s)) + torch.relu((qt + dq_s) - mesh.k.rom_hi)).pow(2).mean()
             L_tw_a = _torso_twist_loss(kp_b, ix, fn_t, deadzone_deg=10.0)
@@ -401,6 +412,7 @@ def refine_shape_silhouette(
                 sil_b
                 + 15.0 * L_2d_a
                 + 16.0 * L_face_b
+                + 1.5 * L_neck_b
                 + 5.0 * L_coll_a
                 + 12.0 * L_rom_a
                 + floor_w_s * (1.2 * L_tw_a + L_bal_a + L_fl_a)
