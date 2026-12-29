@@ -12,6 +12,17 @@ from dataclasses import dataclass
 import numpy as np
 
 from avatar_one.sdk.head.basis import wendland_c2
+from avatar_one.sdk.head.openxr_expr import (
+    ARKIT_52_NAMES,
+    FaceExpressionState,
+    MAX_GAZE_PITCH_RAD,
+    MAX_GAZE_YAW_RAD,
+    OPENXR_FB_FACE2_NAMES,
+    arkit52_to_face_state,
+    face_state_to_arkit52,
+    face_state_to_openxr68,
+    openxr68_to_face_state,
+)
 
 
 @dataclass
@@ -130,8 +141,17 @@ def apply_head_expression(positions: np.ndarray, params: HeadExpressionParams) -
 
 
 __all__ = [
+    "ARKIT_52_NAMES",
+    "FaceExpressionState",
     "HeadExpressionParams",
+    "MAX_GAZE_PITCH_RAD",
+    "MAX_GAZE_YAW_RAD",
+    "OPENXR_FB_FACE2_NAMES",
     "_estimate_eye_centers",
     "apply_head_expression",
+    "arkit52_to_face_state",
     "estimate_eye_centers",
+    "face_state_to_arkit52",
+    "face_state_to_openxr68",
+    "openxr68_to_face_state",
 ]

@@ -22,6 +22,13 @@ from avatar_one.sdk.head.expression import (
     estimate_eye_centers,
 )
 from avatar_one.sdk.head.fourier_graft import GraftResult, graft_head_to_body
+from avatar_one.sdk.head.hair_layer import (
+    CranialHairGroom,
+    export_hair_layer_ithm,
+    extract_cranial_scalp_zones,
+    generate_cranial_hair_ribbons,
+    simulate_hair_ftlx_sequence,
+)
 from avatar_one.sdk.head.ithm import compute_smooth_vertex_normals, match_head_skin_to_body, write_ithm_v1
 from avatar_one.sdk.head.loader import (
     DEFAULT_AVATAR_BANKS_ROOT,
@@ -71,6 +78,7 @@ __all__ = [
     "BandRemesh",
     "BandSurface",
     "Basis",
+    "CranialHairGroom",
     "Cut",
     "DEFAULT_AVATAR_BANKS_ROOT",
     "DEFAULT_HEAD_SCALE_CORRECTION",
@@ -107,7 +115,10 @@ __all__ = [
     "estimate_eye_centers",
     "estimate_head_ratio_from_masks",
     "estimate_head_scale_from_video",
+    "export_hair_layer_ithm",
+    "extract_cranial_scalp_zones",
     "find_gt_masks_for_arrays",
+    "generate_cranial_hair_ribbons",
     "graft_head_pack_to_body",
     "graft_head_to_body",
     "inspect_head_bank",
@@ -116,6 +127,7 @@ __all__ = [
     "match_head_skin_to_body",
     "remesh_band",
     "seam_metrics",
+    "simulate_hair_ftlx_sequence",
     "stitch_head_pack_to_body",
     "triangle_normals_unnorm",
     "wendland_c2",

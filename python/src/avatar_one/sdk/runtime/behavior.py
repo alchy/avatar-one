@@ -19,6 +19,12 @@ from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.core.species import Template
 from avatar_one.sdk.events import AvatarIntent
 from avatar_one.sdk.runtime import AvatarRuntime, RuntimeFrame
+from avatar_one.sdk.runtime.hand_gestures import (
+    GESTURE_CATALOG,
+    apply_hand_gesture,
+    eval_hand_gesture_delta,
+    upper_body_dof_indices,
+)
 
 BEHAVIOR_FORMAT = "ithaca-behavior/1"
 GESTURE_LIB_FORMAT = "ithaca-gesture-lib/1"
@@ -30,25 +36,38 @@ class BehaviorCue:
 
     t_s: float
     duration_s: float = 1.0
-    kind: str = "gesture"  # speak | gesture | expression | gaze | pause
+    kind: str = "gesture"  # speak | gesture | hand_gesture | expression | gaze | pause
     spoken_text: str = ""
-    gesture: str = "none"  # nod | shake | shrug | tilt | open_hands | <vlastní gesto>
+    gesture: str = "none"  # nod | shake | shrug | tilt | open_hands | <hand_gesture>
     gaze_hint: str = "user"
     polarity: str | None = None
     mood: dict[str, float] = field(default_factory=dict)
     visemes: list[dict] = field(default_factory=list)
+    hand_gesture: str | None = None
+    side: str = "both"
+    weight: float = 1.0
+
+    def resolved_hand_gesture(self) -> str | None:
+        if self.hand_gesture and self.hand_gesture in GESTURE_CATALOG:
+            return self.hand_gesture
+        if self.gesture in GESTURE_CATALOG:
+            return self.gesture
+        return None
 
     def to_intent(self, turn_id: int) -> AvatarIntent:
         mood = dict(self.mood)
         if self.duration_s > 0 and "phrase_end_t_s" not in mood:
             mood["phrase_end_t_s"] = self.duration_s
+        hg = self.resolved_hand_gesture()
+        if hg is not None:
+            mood.setdefault("hand_gesture", hg)
         return AvatarIntent(
             turn_id=turn_id,
             ts_s=self.t_s,
             phase="speaking" if self.kind == "speak" else "idle",
             spoken_text=self.spoken_text,
             polarity=self.polarity,
-            gesture_hint=self.gesture,
+            gesture_hint=hg if (self.kind == "hand_gesture" and hg is not None) else self.gesture,
             gaze_hint=self.gaze_hint,
             visemes=list(self.visemes),
             mood=mood,
@@ -105,17 +124,50 @@ class BehaviorProgram:
             return 1.0
         return max(c.t_s + max(c.duration_s, 0.2) for c in self.cues)
 
+    def apply_to_clip(self, template: Template, clip: MotionClip) -> MotionClip:
+        """Aplikuje všechny `hand_gesture` akce scénáře plynule na `MotionClip` bez změny opory nohou."""
+        out = clip
+        for cue in self.cues:
+            hg = cue.resolved_hand_gesture()
+            if hg is not None:
+                dur = cue.duration_s if cue.duration_s > 0 else GESTURE_CATALOG[hg].default_duration_s
+                out = apply_hand_gesture(
+                    template, out, hg, side=cue.side, start_s=cue.t_s, duration_s=dur, weight=cue.weight
+                )
+        return out
+
     def execute(self, runtime: AvatarRuntime, fps: float = 30.0) -> list[RuntimeFrame]:
         """Provede celý scénář krok po kroku nad `AvatarRuntime` a vrátí seznam `RuntimeFrame`."""
         dt = 1.0 / max(fps, 1.0)
         n_frames = max(1, int(np.ceil(self.duration_s() * fps)))
+        upper_idx = upper_body_dof_indices(runtime.t)
+        hg_cues = [(c, c.resolved_hand_gesture()) for c in self.cues if c.resolved_hand_gesture() is not None]
         cue_idx = 0
         out: list[RuntimeFrame] = []
         for _ in range(n_frames):
             while cue_idx < len(self.cues) and self.cues[cue_idx].t_s <= runtime.t_s + 1e-6:
                 runtime.apply_intent(self.cues[cue_idx].to_intent(turn_id=cue_idx + 1))
                 cue_idx += 1
-            out.append(runtime.step(dt))
+            frame = runtime.step(dt)
+            if hg_cues:
+                t_now = runtime.t_s
+                q_mod = frame.pose.q.copy()
+                active_hg: str | None = None
+                for cue, hg in hg_cues:
+                    dur = cue.duration_s if cue.duration_s > 0 else GESTURE_CATALOG[hg].default_duration_s
+                    el = t_now - cue.t_s
+                    if 0.0 < el < dur:
+                        q_mod += eval_hand_gesture_delta(
+                            runtime.t, hg, el, dur, side=cue.side, weight=cue.weight
+                        )
+                        if cue.kind == "hand_gesture":
+                            active_hg = hg
+                if upper_idx:
+                    q_mod[upper_idx] = np.clip(q_mod[upper_idx], runtime.lo[upper_idx], runtime.hi[upper_idx])
+                frame.pose = Pose(frame.pose.root_pos, frame.pose.root_rot, q_mod, frame.pose.height)
+                if active_hg is not None:
+                    frame.perception.active_action = f"hand_gesture:{active_hg}"
+            out.append(frame)
         return out
 
 

@@ -15,6 +15,11 @@ import torch
 
 from avatar_one.sdk.body.constants import BODY_SEG
 from avatar_one.sdk.body.kin import Kin
+from avatar_one.sdk.body.swing_twist import (
+    SwingTwistRig,
+    build_swing_twist_rig,
+    swing_twist_dqs,
+)
 from avatar_one.sdk.body.mesh_silhouette import (
     BodyShapeFit,
     N_SIL_SLICES,
@@ -187,7 +192,25 @@ class Mesh:
     def from_arrays(cls, V0, W, F, q_rest, height: float, kin: Kin, device=None) -> "Mesh":
         return cls(V0, W, F, q_rest, height, kin, device=device)
 
-    def vertices(self, root_R, root_p, q, H, bone=None, girth=None):
+    def swing_twist_rig(self, falloff: str = "linear") -> SwingTwistRig:
+        """Lazy-cached procedural limb swing-twist rig precomputed on rest pose `(V0, W, P0)`."""
+        cache = getattr(self, "_swing_twist_cache", None)
+        if cache is None:
+            cache = {}
+            self._swing_twist_cache = cache
+        rig = cache.get(falloff)
+        if rig is None:
+            eye = torch.eye(3, device=self.dev, dtype=self.V0.dtype).unsqueeze(0)
+            zero = torch.zeros(1, 3, device=self.dev, dtype=self.V0.dtype)
+            h0 = torch.tensor([self.h0], device=self.dev, dtype=self.V0.dtype)
+            _, P0_rest, _ = self.k.fk(eye, zero, self.q_rest.unsqueeze(0), h0)
+            rig = build_swing_twist_rig(
+                self.V0, self.W, P0_rest[0], self.seg_names, self.k.parent, falloff=falloff,
+            )
+            cache[falloff] = rig
+        return rig
+
+    def vertices(self, root_R, root_p, q, H, bone=None, girth=None, swing_twist: bool = False):
         """Póza a tvar → vrcholy (N,n,3). `bone` (N,12) a `girth` (N,9) jsou lineární násobky."""
         N = q.shape[0]
         eye = torch.eye(3, device=q.device).expand(N, 3, 3)
@@ -214,6 +237,8 @@ class Mesh:
         Rp, Pp, _ = self.k.fk(root_R, root_p, q, H, bone)
         Rg = Rp @ R0.transpose(-1, -2)
         tg = Pp - (Rg @ P0[..., None])[..., 0]
+        if swing_twist:
+            return swing_twist_dqs(V, self.swing_twist_rig(), Rg, tg, P0)
         return dqs(V, self.W, Rg, tg, self.dom)
 
     def normals(self, V):

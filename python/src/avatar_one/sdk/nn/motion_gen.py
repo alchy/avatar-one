@@ -28,6 +28,11 @@ from scipy.spatial.transform import Rotation
 from avatar_one.sdk.body.kin import Kin, rotvec_to_R
 from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.nn import model as FN
+from avatar_one.sdk.nn.motion_constraints import (
+    KinematicConstraintSet,
+    evaluate_constraint_following,
+    project_kinematic_constraints,
+)
 from avatar_one.sdk.physics.losses import (
     capsule_self_collision_np,
     capsule_self_collision_torch,
@@ -533,6 +538,9 @@ def generate_controlled_clip(
     height: float | None = None,
     polish_steps: int = 15,
     device: str = "cpu",
+    constraints: KinematicConstraintSet | None = None,
+    constraint_ik_steps: int = 20,
+    constraint_lr: float = 0.04,
 ) -> MotionClip:
     """Vygeneruje bezkolizní 3D `MotionClip/1` z ovládacích parametrů `(walk_speed, turn_rate, arm_l, arm_r)`.
 
@@ -680,4 +688,34 @@ def generate_controlled_clip(
             "n_footprints": len(footprints),
         },
     )
+    if constraints is not None:
+        mc = project_kinematic_constraints(
+            mc,
+            constraints,
+            kin=kin,
+            ik_steps=constraint_ik_steps,
+            lr=constraint_lr,
+        )
+        c_metrics = evaluate_constraint_following(mc, constraints, kin=kin)
+        with torch.no_grad():
+            rr_c = rotvec_to_R(torch.as_tensor(np.asarray(mc.root_rot, np.float32), device=dev))
+            rp_c = torch.as_tensor(np.asarray(mc.root_pos, np.float32), device=dev)
+            q_c = torch.as_tensor(np.asarray(mc.q, np.float32), device=dev)
+            Rw, Pw, sf = kin.fk(rr_c, rp_c, q_c, Ht)
+            kp3_c = kin.keypoints(Rw, Pw, sf, Ht).cpu().numpy()
+        _, coll_c = capsule_self_collision_np(kp3_c, kin.kp_names, height=float(height))
+        _, fps_c, foot_c = extract_footprints_and_loss_np(
+            kp3_c,
+            kin.kp_names,
+            contact_feet=mc.contact_feet if (mc.contact_feet is not None and int(mc.contact_feet.sum()) >= 4) else None,
+            fps=fps,
+        )
+        mc.meta = {
+            **mc.meta,
+            "collision_mm": coll_c["max_pen_mm"],
+            "footprint_err_mm": foot_c["slip_mm"],
+            "walk_map_score": foot_c["walk_map_score"],
+            "n_footprints": len(fps_c),
+            "constraints": c_metrics,
+        }
     return mc

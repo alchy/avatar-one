@@ -24,6 +24,15 @@ from avatar_one.sdk.body.mesh import (
     rim_weight,
     silhouette_frame_loss,
 )
+from avatar_one.sdk.body.swing_twist import (
+    DEFAULT_LIMB_TWIST_PAIRS,
+    DEFAULT_TWIST_FRACTIONS,
+    SwingTwistRig,
+    build_swing_twist_rig,
+    compute_limb_twists,
+    extract_axial_twist,
+    swing_twist_dqs,
+)
 
 __all__ = [
     "BODY",
@@ -31,14 +40,20 @@ __all__ = [
     "BONES",
     "BONE_SEG",
     "BodyShapeFit",
+    "DEFAULT_LIMB_TWIST_PAIRS",
     "DEFAULT_TEMPLATE",
+    "DEFAULT_TWIST_FRACTIONS",
     "Kin",
     "KinematicModel",
     "Mesh",
     "N_COARSE",
     "N_SIL_SLICES",
     "SECTIONS",
+    "SwingTwistRig",
+    "build_swing_twist_rig",
+    "compute_limb_twists",
     "dqs",
+    "extract_axial_twist",
     "find_base_rig",
     "find_body_rig",
     "find_final_body_meshes",
@@ -50,4 +65,5 @@ __all__ = [
     "rot6d_to_R",
     "rotvec_to_R",
     "silhouette_frame_loss",
+    "swing_twist_dqs",
 ]
