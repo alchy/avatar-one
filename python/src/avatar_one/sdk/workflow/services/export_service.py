@@ -89,7 +89,7 @@ def run_import_video(cfg: ImportVideoConfig | None = None, /, **overrides: Any) 
     v_abs = str(vp.resolve())
     extracted: dict[str, Any] | None = None
     if c.extract:
-        from avatar_one.sdk.extract.video import extract_video_segment
+        from avatar_one.sdk.perception.video import extract_video_segment
 
         emit_event("import.extract", "running", 0.3, f"extrakce 2D bodů a kamery z {vp.name}…")
         extracted = extract_video_segment(

@@ -19,7 +19,7 @@ import numpy as np
 import torch
 
 from avatar_one.sdk.core.bspline import _smooth_1d_tridiag
-from avatar_one.sdk.nn.kin import rotvec_to_R as _rotvec_to_R
+from avatar_one.sdk.body.kin import rotvec_to_R as _rotvec_to_R
 
 YAW_RATE_LIMIT_DEG_S = 260.0
 _LOCO_TOKENS = ("walk", "catwalk", "runway", "run", "jog", "gait")

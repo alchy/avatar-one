@@ -388,7 +388,7 @@ def export_avatar_glb(
             UV_head = np.asarray(hz["uv"], dtype=np.float32) if "uv" in hz else None
 
         if graft_head:
-            from avatar_one.sdk.fit.head.graft import graft_head_to_body
+            from avatar_one.sdk.head.fourier_graft import graft_head_to_body
 
             # Graft in the SAME coordinate frame (SDK +Z front) BEFORE applying M_gl to both
             graft_res = graft_head_to_body(

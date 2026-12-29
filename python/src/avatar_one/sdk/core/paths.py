@@ -143,14 +143,22 @@ def _explicit_or_env_file(explicit: str | os.PathLike | None, env_var: str) -> p
 def find_fitnet_checkpoint(
     ckpt_path: str | os.PathLike | None = None, *, repo_root: str | os.PathLike | None = None
 ) -> pathlib.Path | None:
-    """Dohledá FitNet checkpoint: explicitní cesta -> `AVATAR_ONE_FITNET_CKPT` -> lokální modely -> sibling fallback."""
+    """Dohledá FitNet checkpoint: explicitní cesta/název -> `AVATAR_ONE_FITNET_CKPT` -> lokální modely -> fallback."""
     direct = _explicit_or_env_file(ckpt_path, "AVATAR_ONE_FITNET_CKPT")
     if direct is not None:
         return direct
     d_dir, m_dir = derived_dir(repo_root), models_dir(repo_root)
-    cands: list[pathlib.Path] = [d_dir / "editor" / "fitnet_teacher.pt", m_dir / "fitnet_teacher.pt"]
     a4_dirs = _sibling_workspace_dirs("ithaca-avatar4", repo_root)
-    for name in ("m2s.pt", "m2r.pt"):
+    raw_req = (str(ckpt_path).strip() if ckpt_path is not None and str(ckpt_path).strip()
+               else os.environ.get("AVATAR_ONE_FITNET_CKPT", "").strip())
+    if raw_req:
+        stem_name = raw_req if raw_req.endswith(".pt") else f"{raw_req}.pt"
+        named_cands = [d_dir / "editor" / stem_name, m_dir / stem_name, *(ws / "data" / "nn" / "ckpt" / stem_name for ws in a4_dirs)]
+        hit = next((c for c in _dedup_paths(named_cands) if c.is_file()), None)
+        if hit is not None:
+            return hit
+    cands: list[pathlib.Path] = [d_dir / "editor" / "fitnet_teacher.pt", m_dir / "fitnet_teacher.pt"]
+    for name in ("m9_gen3_m2_core_anat.pt", "m2s.pt", "m2r.pt"):
         cands.append(m_dir / name)
         cands.extend(ws / "data" / "nn" / "ckpt" / name for ws in a4_dirs)
     return next((c for c in _dedup_paths(cands) if c.is_file()), None)

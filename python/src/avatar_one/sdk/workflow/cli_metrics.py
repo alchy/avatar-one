@@ -38,7 +38,7 @@ def _load_cached_gt_masks_for_clip(
 ) -> tuple[dict[int, "object"] | None, float]:
     """Načte předpočítané masky ze stávající keše pouze pro čtení (bez zápisu do `data/`)."""
     import numpy as np
-    from avatar_one.sdk.nn.masks import filter_disconnected_by_pose, find_mask_cache
+    from avatar_one.sdk.perception.masks import filter_disconnected_by_pose, find_mask_cache
 
     mp = find_mask_cache(video_stem)
     if mp is None or not mp.is_file():
@@ -82,7 +82,8 @@ def _compute_dqs_vertices_for_clip(clip) -> tuple["object | None", "object | Non
     import numpy as np
     import torch
     from scipy.spatial.transform import Rotation
-    from avatar_one.sdk.nn.mesh import Mesh
+    from avatar_one.sdk.body.constants import allow_nonuniform_body_shape
+    from avatar_one.sdk.body.mesh import Mesh
 
     mesh = Mesh.default(coarse=True, device="cpu")
     if mesh is None:
@@ -97,7 +98,7 @@ def _compute_dqs_vertices_for_clip(clip) -> tuple["object | None", "object | Non
 
     bone_t = None
     girth_t = None
-    fs = (clip.meta or {}).get("fitnet_shape") if isinstance(clip.meta, dict) else None
+    fs = (clip.meta or {}).get("fitnet_shape") if (allow_nonuniform_body_shape() and isinstance(clip.meta, dict)) else None
     if isinstance(fs, dict) and "bone_vec" in fs and "girth_vec" in fs:
         bone_t = torch.as_tensor(np.asarray(fs["bone_vec"], dtype=np.float32), device=dev)[None].expand(T, -1)
         girth_t = torch.as_tensor(np.asarray(fs["girth_vec"], dtype=np.float32), device=dev)[None].expand(T, -1)

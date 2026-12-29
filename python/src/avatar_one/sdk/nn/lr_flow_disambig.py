@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from avatar_one.sdk.nn.kin import Kin
+from avatar_one.sdk.body.kin import Kin
 
 
 _LEG_DOF_BASES: tuple[str, ...] = (

@@ -159,7 +159,7 @@ def _cmd_export_preview(args) -> int:
     npz_path = pathlib.Path(args.arrays) if args.arrays else None
     clip = _load_clip_from_arrays_npz(npz_path) if (npz_path and npz_path.is_file()) else _make_demo_clip(tpl, n_frames=24)
     if getattr(args, "with_mirror", False):
-        from avatar_one.sdk.nn.kin import Kin
+        from avatar_one.sdk.body.kin import Kin
         from avatar_one.sdk.nn.train import concat_orig_and_mirror_clip
         clip = concat_orig_and_mirror_clip(clip, Kin(tpl))
     gestures = extract_gestures_from_clip(tpl, clip)["gestures"]
@@ -170,10 +170,12 @@ def _cmd_export_preview(args) -> int:
     project = None
     bone_shape, girth_shape = None, None
     if avatar_id:
+        from avatar_one.sdk.body.constants import allow_nonuniform_body_shape
         from avatar_one.sdk.workflow.project import get_project
 
         project = get_project(repo, avatar_id)
-        bone_shape, girth_shape = project.load_body_shape()
+        if allow_nonuniform_body_shape():
+            bone_shape, girth_shape = project.load_body_shape()
 
     av = getattr(args, "avatar", "")
     if av:

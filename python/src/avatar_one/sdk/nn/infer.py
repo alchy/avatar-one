@@ -11,10 +11,11 @@ import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 
-from avatar_one.sdk.body.constants import sanitize_body_shape
+from avatar_one.sdk.body.constants import allow_nonuniform_body_shape, sanitize_body_shape
+from avatar_one.sdk.body.kin import Kin
 from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.nn import model as FN
-from avatar_one.sdk.nn.kin import Kin
+from avatar_one.sdk.nn.model_sttr import build_cnn_mask_crops
 from avatar_one.sdk.nn.refine import clean_detections, refine_segment, refine_shape_silhouette
 
 
@@ -94,9 +95,14 @@ def predict_clip(
     stab[:, 2] = (cy_t - cy_t[0]) / max(height, 1.0)
     cam_in = torch.tensor(np.concatenate([np.repeat(cam0[None], T, 0), stab], -1)[None], dtype=torch.float32, device=dev)
     shape_in = torch.zeros(1, len(FN.SHAPE_IN), dtype=torch.float32, device=dev)
-    is_cnn = str(getattr(model, "variant", {}).get("img", "vec")) == "cnn"
-    im_in = torch.zeros(1, T, len(FN.IMG_CH), *FN.CROP, dtype=torch.float32, device=dev) if is_cnn \
-        else torch.zeros(1, T, FN.D_VEC_IMG, dtype=torch.float32, device=dev)
+    variant = getattr(model, "variant", {})
+    is_cnn = str(variant.get("img", "vec")) == "cnn"
+    is_adaptive = bool(getattr(model, "adaptive_pool", False)) or str(variant.get("core", "")) == "sttr"
+    if is_cnn:
+        crop_hw = (128, 128) if is_adaptive else FN.CROP
+        im_in = build_cnn_mask_crops(fr, rays, w_c, f_nn, cx_t, cy_t, masks, mask_scale, crop_hw=crop_hw, device=dev)
+    else:
+        im_in = torch.zeros(1, T, FN.D_VEC_IMG, dtype=torch.float32, device=dev)
 
     model.eval()
     with torch.no_grad():
@@ -114,8 +120,7 @@ def predict_clip(
         ray_nn = ray[0].cpu().numpy()[ar, path]
         z_sel = z_nn * (f_t / np.maximum(f_nn, 1.0))
         pel_sel = np.concatenate([ray_nn * z_nn[:, None], z_sel[:, None]], -1)
-        nonuniform_env = os.environ.get("AVATAR_ONE_NONUNIFORM_SHAPE", "").strip().lower() in ("1", "true", "yes", "on")
-        if bool(lock_shape) and not nonuniform_env:
+        if bool(lock_shape) and not allow_nonuniform_body_shape():
             # Kanonický mesh avatara se nedeformuje po jednotlivých kostech ani obvodech (pouze celková uniformní škála)
             bone = np.ones(len(FN.BONES), dtype=np.float32)
             girth = np.ones(len(FN.BODY), dtype=np.float32)
@@ -392,7 +397,7 @@ def infer_on_arrays(
             pass
     if W_vid <= 0.0 or H_vid <= 0.0:
         try:
-            from avatar_one.sdk.nn.masks import find_mask_cache
+            from avatar_one.sdk.perception.masks import find_mask_cache
             mp_dim = find_mask_cache(stem, cache_dir=cache_dir)
             if mp_dim is not None:
                 with np.load(mp_dim, allow_pickle=False) as mz:
@@ -462,8 +467,8 @@ def infer_on_arrays(
     sil_mesh = None
     if refine_steps > 0 and silhouette_steps > 0:
         try:
-            from avatar_one.sdk.nn.masks import extract_foreground_masks, filter_disconnected_by_pose, find_mask_cache
-            from avatar_one.sdk.nn.mesh import Mesh
+            from avatar_one.sdk.body.mesh import Mesh
+            from avatar_one.sdk.perception.masks import extract_foreground_masks, filter_disconnected_by_pose, find_mask_cache
 
             mp = find_mask_cache(stem, cache_dir=cache_dir)
             rig_p = _find_coarse_rig()
@@ -521,7 +526,7 @@ def infer_on_arrays(
             if viz_mesh is None:
                 rig_p = _find_coarse_rig()
                 if rig_p is not None:
-                    from avatar_one.sdk.nn.mesh import Mesh
+                    from avatar_one.sdk.body.mesh import Mesh
 
                     viz_mesh = Mesh.from_rig(rig_p, coarse=True, device=device)
             viz = LiveIterVisualizer(

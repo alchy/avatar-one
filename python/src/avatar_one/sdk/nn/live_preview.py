@@ -146,7 +146,7 @@ class LiveIterVisualizer:
         self.W = self.tile_W * self.grid_cols
         self.H = self.tile_H * self.grid_rows
 
-        from avatar_one.sdk.nn.masks import complete_mask_missing_limbs
+        from avatar_one.sdk.perception.masks import complete_mask_missing_limbs
 
         ix = {nm: i for i, nm in enumerate(self.kin.kp_names)}
         self.edges = [(ix[a], ix[b]) for a, b in _SKEL_PAIRS if a in ix and b in ix]

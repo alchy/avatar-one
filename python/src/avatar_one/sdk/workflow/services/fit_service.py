@@ -47,7 +47,7 @@ def run_fit_motion(cfg: FitMotionConfig | None = None, /, **overrides: Any) -> S
     from scipy.spatial.transform import Rotation as _Rot
     from avatar_one.sdk.core import MotionClip
     from avatar_one.sdk.core.motion import load_a4_warm_start
-    from avatar_one.sdk.fit.physics_losses import refine_clip_physics
+    from avatar_one.sdk.fit.physics_refine import refine_clip_physics
     from avatar_one.sdk.fit.spacetime import KinematicModel, SpaceTimeConfig, solve_spacetime
     from avatar_one.sdk.runtime.preview import export_clip_preview
 
@@ -95,7 +95,7 @@ def run_fit_motion(cfg: FitMotionConfig | None = None, /, **overrides: Any) -> S
                     grays = g_list
                     emit_event("fit.video", "running", 0.35, f"načteno {len(grays)} snímků videa pro DIS optický tok")
             try:
-                from avatar_one.sdk.nn.masks import extract_foreground_masks
+                from avatar_one.sdk.perception.masks import extract_foreground_masks
                 fg = extract_foreground_masks(v_found, [int(fn) for fn in clip.frames])
                 m_list = [fg.masks.get(int(fn)) for fn in clip.frames]
                 if all(m is not None for m in m_list):

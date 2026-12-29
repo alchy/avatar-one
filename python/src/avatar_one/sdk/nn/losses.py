@@ -6,8 +6,8 @@ import numpy as np
 import torch
 import torch.nn.functional as Fn
 
+from avatar_one.sdk.body.kin import Kin
 from avatar_one.sdk.nn import model as FN
-from avatar_one.sdk.nn.kin import Kin
 
 NB, NG = len(FN.BONES), len(FN.BODY)
 

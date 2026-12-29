@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 BONES = (
@@ -53,6 +55,11 @@ def sanitize_body_shape(
     return b_out, g_out
 
 
+def allow_nonuniform_body_shape() -> bool:
+    """Vrací True pouze pokud je explicitně povolena neuniformní deformace (`AVATAR_ONE_NONUNIFORM_SHAPE=1`)."""
+    return os.environ.get("AVATAR_ONE_NONUNIFORM_SHAPE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 __all__ = [
     "BODY",
     "BODY_SEG",
@@ -62,5 +69,6 @@ __all__ = [
     "BONE_SEG",
     "GIRTH_HI",
     "GIRTH_LO",
+    "allow_nonuniform_body_shape",
     "sanitize_body_shape",
 ]

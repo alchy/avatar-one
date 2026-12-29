@@ -324,3 +324,54 @@ def test_body_and_physics_layer_shims_backward_compat() -> None:
     assert callable(fit_losses.refine_clip_physics)
     assert callable(fit_losses.smooth_clip_3d_joint_splines)
     assert callable(fit_losses.fit_adaptive_3d_joint_splines)
+
+
+LEGACY_SHIM_MODULES: frozenset[str] = frozenset({
+    "avatar_one.sdk.nn.kin",
+    "avatar_one.sdk.nn.mesh",
+    "avatar_one.sdk.nn.masks",
+    "avatar_one.sdk.fit.contour_slices",
+    "avatar_one.sdk.fit.physics_flow",
+    "avatar_one.sdk.fit.physics_geometry",
+    "avatar_one.sdk.fit.physics_losses",
+    "avatar_one.sdk.fit.head.basis",
+    "avatar_one.sdk.fit.head.expression",
+    "avatar_one.sdk.fit.head.graft",
+    "avatar_one.sdk.fit.texture.direct_bake",
+    "avatar_one.sdk.head_bridge.contract",
+    "avatar_one.sdk.head_bridge.graft",
+    "avatar_one.sdk.head_bridge.loader",
+    "avatar_one.sdk.head_bridge.scale_fit",
+    "avatar_one.sdk.head_bridge.spline_stitch",
+    "avatar_one.sdk.extract",
+    "avatar_one.sdk.extract.video",
+})
+
+
+def test_no_internal_shim_imports_in_production_code() -> None:
+    """Produkční moduly uvnitř `python/src/avatar_one/` nesmí samy importovat legacy re-export shimy."""
+    shim_rel_paths = {
+        m.removeprefix("avatar_one.").replace(".", "/") + ".py"
+        for m in LEGACY_SHIM_MODULES
+        if m != "avatar_one.sdk.extract"
+    } | {"sdk/extract/__init__.py"}
+    violations: list[str] = []
+    for fp in sorted(PKG_ROOT.rglob("*.py")):
+        rel = fp.relative_to(PKG_ROOT).as_posix()
+        if rel in shim_rel_paths:
+            continue
+        tree = ast.parse(fp.read_text(encoding="utf-8"), filename=str(fp))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in LEGACY_SHIM_MODULES:
+                        violations.append(f"{rel}:{node.lineno} import {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module in LEGACY_SHIM_MODULES:
+                    violations.append(f"{rel}:{node.lineno} from {node.module} import ...")
+                else:
+                    for alias in node.names:
+                        cand = f"{node.module}.{alias.name}"
+                        if cand in LEGACY_SHIM_MODULES:
+                            violations.append(f"{rel}:{node.lineno} from {node.module} import {alias.name}")
+    assert not violations, f"Produkční kód stále importuje legacy shimy: {violations}"

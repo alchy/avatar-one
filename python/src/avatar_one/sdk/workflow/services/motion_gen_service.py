@@ -129,7 +129,7 @@ def run_gen_motion(cfg: GenMotionConfig | None = None, /, **overrides: Any) -> S
 
 def run_train_muscle_rl(cfg: TrainMuscleRlConfig | None = None, /, **overrides: Any) -> ServiceResult:
     """Spustí RL optimalizaci fyzikální chůze s 20 pseudo-svaly a uloží náhled."""
-    from avatar_one.sdk.nn.kin import Kin
+    from avatar_one.sdk.body.kin import Kin
     from avatar_one.sdk.nn.muscle_rl import train_muscle_walk_rl
     from avatar_one.sdk.runtime.behavior import extract_gestures_from_clip
     from avatar_one.sdk.runtime.preview import export_clip_preview

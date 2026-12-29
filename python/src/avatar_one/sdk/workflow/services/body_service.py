@@ -43,13 +43,15 @@ class BakeBodyConfig:
 
 
 def run_fit_body(cfg: FitBodyConfig | None = None, /, **overrides: Any) -> ServiceResult:
-    """Optimalizuje proporce těla, extrahuje gesta a případně nafituje DQS tvar na obrys videa."""
+    """Optimalizuje celkovou uniformní škálu (resp. tvar při `AVATAR_ONE_NONUNIFORM_SHAPE=1`) a extrahuje gesta."""
     import numpy as np
+    from avatar_one.sdk.body.constants import allow_nonuniform_body_shape
     from avatar_one.sdk.fit.spacetime import PROP_GROUPS, optimize_clip_proportions
     from avatar_one.sdk.runtime.behavior import extract_gestures_from_clip
     from avatar_one.sdk.runtime.preview import _find_body_rig, export_clip_preview
 
     c = dataclasses.replace(cfg or FitBodyConfig(), **overrides) if overrides else (cfg or FitBodyConfig())
+    nonuniform = allow_nonuniform_body_shape()
     repo = pathlib.Path(c.repo)
     tpl = _default_template()
     npz_path = _opt_path(c.arrays)
@@ -63,7 +65,7 @@ def run_fit_body(cfg: FitBodyConfig | None = None, /, **overrides: Any) -> Servi
     kp_w = np.where(sc > 0.25, sc, 0.0)
 
     proportions = {g[0]: 1.0 for g in PROP_GROUPS}
-    if clip.T >= 4 and np.any(kp_w > 0):
+    if nonuniform and clip.T >= 4 and np.any(kp_w > 0):
         _, proportions = optimize_clip_proportions(
             tpl, clip.root_pos, clip.root_rot, clip.q, kp2d, kp_w, person_h, cams, clip.height,
         )
@@ -96,8 +98,8 @@ def run_fit_body(cfg: FitBodyConfig | None = None, /, **overrides: Any) -> Servi
         v_found = find_video_for_meta(meta_dir, meta_dir.name, repo_root=repo)
     if rig_p is not None and v_found and pathlib.Path(v_found).is_file():
         import cv2
+        from avatar_one.sdk.body.mesh import Mesh
         from avatar_one.sdk.fit.body_shape import fit_dqs_body_shape
-        from avatar_one.sdk.nn.mesh import Mesh
 
         emit_event("body.shape", "running", 0.72, "fituji 3D tvar DQS meshe proti přesnému obrysu videa...")
         cap = cv2.VideoCapture(v_found)
@@ -117,15 +119,20 @@ def run_fit_body(cfg: FitBodyConfig | None = None, /, **overrides: Any) -> Servi
         if len(frames_bgr) == clip.T:
             fg_masks = None
             try:
-                from avatar_one.sdk.nn.masks import extract_foreground_masks
+                from avatar_one.sdk.perception.masks import extract_foreground_masks
                 fg_res = extract_foreground_masks(v_found, [int(f) for f in clip.frames], max_width=480, threads=2)
                 if fg_res.source != "opencv_fallback":
                     fg_masks = [fg_res.masks.get(int(f)) for f in clip.frames]
             except Exception:
                 pass
             mesh = Mesh.from_rig(rig_p, coarse=True, device="cpu")
-            bs_res = fit_dqs_body_shape(mesh, clip, cams, frames_bgr, n_views=6, steps=35, masks=fg_masks)
-            bone_opt, girth_opt = bs_res.bone, bs_res.girth
+            bs_res = fit_dqs_body_shape(
+                mesh, clip, cams, frames_bgr, n_views=6, steps=35, masks=fg_masks, lock_shape=not nonuniform,
+            )
+            if nonuniform:
+                bone_opt, girth_opt = bs_res.bone, bs_res.girth
+            else:
+                clip.height = float(clip.height) * float(bs_res.scale)
             v_stem = pathlib.Path(v_found).stem
             bs_json = json.dumps({"video": v_stem, **bs_res.to_dict()}, ensure_ascii=False, indent=2)
             if project is not None:
@@ -184,6 +191,7 @@ def run_bake_body(cfg: BakeBodyConfig | None = None, /, **overrides: Any) -> Ser
     """Zapeče 360° UV texturu (a bump mapu) celého 3D těla ze segmentů videa."""
     import cv2
     import numpy as np
+    from avatar_one.sdk.body.constants import allow_nonuniform_body_shape
     from avatar_one.sdk.core import MotionClip
     from avatar_one.sdk.fit.texture.body_bake import bake_body_texture, generate_body_bump_map
     from avatar_one.sdk.runtime.preview import _find_body_rig, resolve_body_shape
@@ -235,12 +243,14 @@ def run_bake_body(cfg: BakeBodyConfig | None = None, /, **overrides: Any) -> Ser
 
     avatar_id = (c.avatar_id or "").strip()
     project = None
+    bone, girth = None, None
     if avatar_id:
         from avatar_one.sdk.workflow.project import get_project
 
         project = get_project(repo, avatar_id)
-        bone, girth = project.load_body_shape()
-    else:
+        if allow_nonuniform_body_shape():
+            bone, girth = project.load_body_shape()
+    elif allow_nonuniform_body_shape():
         bone, girth, _ = resolve_body_shape(
             base_dir=repo / "data" / "derived" / "editor",
             video_stem=pathlib.Path(v_found).stem,

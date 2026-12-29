@@ -48,10 +48,12 @@ class BodyShapeResult:
     outline_err_before_px: float
     outline_err_after_px: float
     views_used: int
+    scale: float = 1.0            # celková uniformní škála avatara (při lock_shape=True)
 
     def to_dict(self) -> dict:
         return {
             "format": "ithaca-body-shape/1",
+            "scale": round(float(self.scale), 4),
             "bone": {name: round(float(v), 4) for name, v in zip(BONES, self.bone)},
             "girth": {name: round(float(v), 4) for name, v in zip(BODY, self.girth)},
             "bone_vec": [round(float(v), 4) for v in self.bone],
@@ -392,6 +394,7 @@ def fit_dqs_body_shape(
     kp2d_det: np.ndarray | None = None,
     kp2d_score: np.ndarray | None = None,
     w_kp2d: float = 2.0,
+    lock_shape: bool = False,
 ) -> BodyShapeResult:
     """Diferencovatelná optimalizace 9 obvodů (`girth`) + 12 délek kostí (`bone`) DQS meshe proti Přesnému obrysu.
 
@@ -503,22 +506,26 @@ def fit_dqs_body_shape(
     b_hi = torch.tensor(np.log(BONE_HI), dtype=torch.float32)
     g_reg_w = torch.tensor([1.5, 1.8, 1.5, 6.0, 10.0, 2.5, 2.5, 1.5, 1.5], dtype=torch.float32)
     b_reg_w = torch.tensor([1.5, 1.5, 1.5, 5.0, 10.0, 1.5, 1.8, 1.8, 3.0, 1.5, 1.5, 3.0], dtype=torch.float32)
-    log_girth = torch.zeros(len(BODY), dtype=torch.float32, requires_grad=True)
-    log_bone = torch.zeros(len(BONES), dtype=torch.float32, requires_grad=True)
-    opt = torch.optim.Adam([log_girth, log_bone], lr=lr)
+    log_girth = torch.zeros(len(BODY), dtype=torch.float32, requires_grad=not bool(lock_shape))
+    log_bone = torch.zeros(len(BONES), dtype=torch.float32, requires_grad=not bool(lock_shape))
+    log_scale = torch.zeros((), dtype=torch.float32, requires_grad=bool(lock_shape))
+    s_lo, s_hi = float(np.log(0.82)), float(np.log(1.22))
+    opt = torch.optim.Adam([log_scale] if lock_shape else [log_girth, log_bone], lr=lr)
     part_idx = vertex_part_indices(mesh)
 
     for _ in range(steps):
         opt.zero_grad()
         girth = torch.exp(torch.clamp(log_girth, min=g_lo, max=g_hi))[None].expand(K, -1)
         bone = torch.exp(torch.clamp(log_bone, min=b_lo, max=b_hi))[None].expand(K, -1)
-        V = mesh.vertices(rr_s, rp_s, q_s, H_s, bone=bone, girth=girth)
+        eff_scale = torch.exp(torch.clamp(log_scale, min=s_lo, max=s_hi))
+        H_eff = H_s * eff_scale
+        V = mesh.vertices(rr_s, rp_s, q_s, H_eff, bone=bone, girth=girth)
         N = mesh.normals(V)  # (K, N_v, 3)
 
         kp3_b = None
         if use_kp2d:
-            Rw_b, Pw_b, sf_b = mesh.k.fk(rr_s, rp_s, q_s, H_s, bone)
-            kp3_b = mesh.k.keypoints(Rw_b, Pw_b, sf_b, H_s)
+            Rw_b, Pw_b, sf_b = mesh.k.fk(rr_s, rp_s, q_s, H_eff, bone)
+            kp3_b = mesh.k.keypoints(Rw_b, Pw_b, sf_b, H_eff)
 
         view_losses: list[torch.Tensor] = []
         for k_i in range(K):
@@ -575,27 +582,30 @@ def fit_dqs_body_shape(
         # Exponenciální agregace přes pohledy/snímky (místo prostého průměru)
         loss = exp_frame_aggregate(torch.stack(view_losses)) * float(K)
 
-        # Regularizace k anatomickým proporcím + hladkost mezi sousedními segmenty (v %^2 škále)
-        smooth_g = (
-            (log_girth[0] - log_girth[1]) ** 2
-            + (log_girth[1] - log_girth[2]) ** 2
-            + (log_girth[5] - log_girth[6]) ** 2
-            + (log_girth[7] - log_girth[8]) ** 2
-        )
-        loss = (
-            loss / K
-            + 1.8 * (g_reg_w * (log_girth ** 2)).mean()
-            + 3.6 * (b_reg_w * (log_bone ** 2)).mean()
-            + 1.2 * smooth_g
-        )
+        if lock_shape:
+            loss = loss / K + 1.5 * (log_scale ** 2)
+        else:
+            smooth_g = (
+                (log_girth[0] - log_girth[1]) ** 2
+                + (log_girth[1] - log_girth[2]) ** 2
+                + (log_girth[5] - log_girth[6]) ** 2
+                + (log_girth[7] - log_girth[8]) ** 2
+            )
+            loss = (
+                loss / K
+                + 1.8 * (g_reg_w * (log_girth ** 2)).mean()
+                + 3.6 * (b_reg_w * (log_bone ** 2)).mean()
+                + 1.2 * smooth_g
+            )
         loss.backward()
         opt.step()
 
     with torch.no_grad():
         girth_opt = torch.exp(torch.clamp(log_girth, min=g_lo, max=g_hi))
         bone_opt = torch.exp(torch.clamp(log_bone, min=b_lo, max=b_hi))
+        scale_opt = float(torch.exp(torch.clamp(log_scale, min=s_lo, max=s_hi)).item()) if lock_shape else 1.0
         V_after = mesh.vertices(
-            rr_s, rp_s, q_s, H_s,
+            rr_s, rp_s, q_s, H_s * scale_opt,
             bone=bone_opt[None].expand(K, -1),
             girth=girth_opt[None].expand(K, -1),
         ).cpu().numpy()
@@ -618,6 +628,7 @@ def fit_dqs_body_shape(
             iou_before=iou_b, iou_after=iou_b,
             outline_err_before_px=err_b, outline_err_after_px=err_b,
             views_used=K,
+            scale=1.0,
         )
 
     return BodyShapeResult(
@@ -628,4 +639,5 @@ def fit_dqs_body_shape(
         outline_err_before_px=err_b,
         outline_err_after_px=err_a,
         views_used=K,
+        scale=scale_opt,
     )
