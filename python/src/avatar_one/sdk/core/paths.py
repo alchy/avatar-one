@@ -144,13 +144,14 @@ _FITNET_CKPT_ALIASES: dict[str, str] = {
     "gen3": "m9_gen3_m1_sttr-cnn-d0.25-fy0.3.pt",
     "gen3_m1": "m9_gen3_m1_sttr-cnn-d0.25-fy0.3.pt",
     "gen3_m2": "m9_gen3_m2_core_anat.pt",
+    "teacher": "fitnet_teacher.pt",
 }
 
 
 def find_fitnet_checkpoint(
     ckpt_path: str | os.PathLike | None = None, *, repo_root: str | os.PathLike | None = None
 ) -> pathlib.Path | None:
-    """Dohledá FitNet checkpoint: explicitní cesta/alias -> `AVATAR_ONE_FITNET_CKPT` -> lokální modely -> fallback."""
+    """Dohledá FitNet checkpoint: explicitní cesta/alias -> `AVATAR_ONE_FITNET_CKPT` -> Gen 3 / lokální modely."""
     d_dir, m_dir = derived_dir(repo_root), models_dir(repo_root)
     a4_dirs = _sibling_workspace_dirs("ithaca-avatar4", repo_root)
     req_list = [
@@ -168,10 +169,18 @@ def find_fitnet_checkpoint(
         hit = next((c for c in _dedup_paths(named_cands) if c.is_file()), None)
         if hit is not None:
             return hit
-    cands: list[pathlib.Path] = [d_dir / "editor" / "fitnet_teacher.pt", m_dir / "fitnet_teacher.pt"]
-    for name in ("m9_gen3_m1_sttr-cnn-d0.25-fy0.3.pt", "m9_gen3_m2_core_anat.pt", "m2s.pt", "m2r.pt"):
-        cands.append(m_dir / name)
-        cands.extend(ws / "data" / "nn" / "ckpt" / name for ws in a4_dirs)
+    pref = os.environ.get("AVATAR_ONE_PREFER_GEN3", "").strip().lower()
+    gen3_first = (repo_root is None and pref not in ("0", "false", "no", "off")) or pref in ("1", "true", "yes", "on")
+    teacher_cands = [d_dir / "editor" / "fitnet_teacher.pt", m_dir / "fitnet_teacher.pt"]
+    gen3_cands = [
+        c for name in ("m9_gen3_m1_sttr-cnn-d0.25-fy0.3.pt", "m9_gen3_m2_core_anat.pt")
+        for c in (d_dir / "editor" / name, m_dir / name, *(ws / "data" / "nn" / "ckpt" / name for ws in a4_dirs))
+    ]
+    legacy_cands = [
+        c for name in ("m2s.pt", "m2r.pt")
+        for c in (m_dir / name, *(ws / "data" / "nn" / "ckpt" / name for ws in a4_dirs))
+    ]
+    cands = (gen3_cands + teacher_cands if gen3_first else teacher_cands + gen3_cands) + legacy_cands
     return next((c for c in _dedup_paths(cands) if c.is_file()), None)
 
 
@@ -226,6 +235,7 @@ def clip_meta_search_roots(repo_root: str | os.PathLike | None = None) -> list[p
     """Kořenové složky pro vyhledávání `.arrays.npz` klipů (lokální `derived/` + env + sibling fallback)."""
     roots: list[pathlib.Path] = [derived_dir(repo_root), *env_path_list("AVATAR_ONE_EXTERNAL_META_DIRS")]
     roots.extend(ws / "data/derived/avatar/meta" for ws in _sibling_workspace_dirs("ithaca-avatar3", repo_root))
+    roots.extend(ws / "data/ext/avatar/meta" for ws in _sibling_workspace_dirs("ithaca-avatar4", repo_root))
     return _dedup_paths(roots)
 
 
@@ -236,6 +246,7 @@ def find_clip_arrays(clip_rel: str | os.PathLike, *, repo_root: str | os.PathLik
     for ext_dir in env_path_list("AVATAR_ONE_EXTERNAL_META_DIRS"):
         cands.extend([ext_dir / rel, ext_dir / "meta" / rel, ext_dir / "avatar" / "meta" / rel])
     cands.extend(ws / "data/derived/avatar/meta" / rel for ws in _sibling_workspace_dirs("ithaca-avatar3", repo_root))
+    cands.extend(ws / "data/ext/avatar/meta" / rel for ws in _sibling_workspace_dirs("ithaca-avatar4", repo_root))
     return next((c for c in _dedup_paths(cands) if c.is_file()), cands[0])
 
 

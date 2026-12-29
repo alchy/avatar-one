@@ -12,7 +12,7 @@ import torch
 from scipy.spatial.transform import Rotation
 
 from avatar_one.sdk.body.constants import allow_nonuniform_body_shape, sanitize_body_shape
-from avatar_one.sdk.body.kin import Kin
+from avatar_one.sdk.body.kin import Kin, rotvec_to_R
 from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.nn import model as FN
 from avatar_one.sdk.nn.refine import refine_segment, refine_shape_silhouette
@@ -80,6 +80,64 @@ def _load_clip_masks_from_cache(
         return None, 1.0
 
 
+def _pin_stance_feet_guarded(
+    mc: MotionClip, kp2d: np.ndarray, score: np.ndarray, kp_c: np.ndarray, w_c: np.ndarray,
+    f_t: np.ndarray, cx_t: np.ndarray, cy_t: np.ndarray, bone: np.ndarray, kin: Kin, ix: dict[str, int],
+    *, width: float, height: float, R_cw: np.ndarray | None = None, t_cw: np.ndarray | None = None,
+) -> bool:
+    """2D-guarded post-refine stance pin cutting foot skate & standing yaw spin with <=0.75 px 2D gate."""
+    req = ("ankle_l", "heel_l", "toe_l", "ankle_r", "heel_r", "toe_r")
+    T, cf = mc.T, mc.contact_feet
+    if T < 4 or cf is None or len(cf) != T or not all(n in ix for n in req):
+        return False
+    y_lim, w_lim = (0.965 * float(height) if float(height) > 0.0 else float("inf")), (float(width) if float(width) > 0.0 else float("inf"))
+    vk = {n: np.isfinite(kp2d[:, ix[n]]).all(-1) & (score[:, ix[n]] > 0.35) & (w_c[:, ix[n]] > 0.20)
+          & (kp2d[:, ix[n], 0] >= 0.0) & (kp2d[:, ix[n], 0] <= w_lim) & (kp2d[:, ix[n], 1] >= 0.0) & (kp2d[:, ix[n], 1] < y_lim) for n in req}
+    vis_side = (vk["ankle_l"] & (vk["heel_l"] | vk["toe_l"]), vk["ankle_r"] & (vk["heel_r"] | vk["toe_r"]))
+    fr, dev = np.asarray(mc.frames, dtype=np.int64), kin.offset.device
+    dfr = np.diff(fr)
+    cont = dfr <= max(2, 2 * (max(1, int(round(float(np.median(dfr[dfr > 0]))))) if (dfr > 0).any() else 1))
+    rr_t = rotvec_to_R(torch.as_tensor(mc.root_rot, dtype=torch.float32, device=dev))
+    Ht, bt = torch.full((T,), float(mc.height), dtype=torch.float32, device=dev), torch.as_tensor(bone, dtype=torch.float32, device=dev)[None].expand(T, -1)
+    R_cw_a, t_cw_a = (np.asarray(R_cw, float), np.asarray(t_cw, float)) if (R_cw is not None and t_cw is not None) else (None, None)
+    Rg, sh_off = np.asarray(mc.ground_R, float), np.asarray(mc.ground_shift, float) - np.array([0.0, float(mc.ground_d), 0.0])
+    v2_hi = (w_c > 0.35) & (score > 0.35) & np.isfinite(kp_c).all(-1)
+    vis_2d = v2_hi if v2_hi.any() else ((w_c > 0.0) & np.isfinite(kp_c).all(-1))
+    def _fk_err(q_a: np.ndarray, rp_a: np.ndarray) -> tuple[np.ndarray, float]:
+        with torch.no_grad():
+            km = kin.keypoints(*kin.fk(rr_t, torch.as_tensor(rp_a, dtype=torch.float32, device=dev), torch.as_tensor(q_a, dtype=torch.float32, device=dev), Ht, bt), Ht).cpu().numpy().astype(np.float64)
+        kc = (np.einsum("tij,tkj->tki", R_cw_a, km) + t_cw_a[:, None, :]) if R_cw_a is not None else (((km + sh_off) @ Rg) * np.array([-1.0, -1.0, 1.0]))
+        z, m2 = kc[..., 2], vis_2d & (kc[..., 2] > 0.1)
+        if not m2.any():
+            return km, float("nan")
+        uv = np.stack([f_t[:, None] * kc[..., 0] / np.maximum(z, 1e-3) + cx_t[:, None], f_t[:, None] * kc[..., 1] / np.maximum(z, 1e-3) + cy_t[:, None]], -1)
+        return km, float(np.median(np.linalg.norm(uv[m2] - kp_c[m2], axis=-1)))
+    kp0, err0 = _fk_err(mc.q, mc.root_pos)
+    if not np.isfinite(err0):
+        return False
+    from avatar_one.sdk.nn.motion_constraints import FootPinSpan, KinematicConstraintSet, project_kinematic_constraints
+    fp, spans, sidx = ((ix["heel_l"], ix["toe_l"]), (ix["heel_r"], ix["toe_r"])), [], []
+    for side, fname in ((0, "left"), (1, "right")):
+        m, (hi, ti) = (np.asarray(cf[:, side], bool) & vis_side[side]), fp[side]
+        link = m[:-1] & m[1:] & cont
+        for s, e in zip(np.flatnonzero(m & np.concatenate(([True], ~link))), np.flatnonzero(m & np.concatenate((~link, [True])))):
+            if int(e - s) + 1 >= 3:
+                spans.append(FootPinSpan(fname, int(fr[s]), int(fr[e]), floor_y=float(np.median(0.5 * (kp0[s:e + 1, hi, 1] + kp0[s:e + 1, ti, 1])))))
+                sidx.append((side, int(s), int(e)))
+    if not spans:
+        return False
+    fps_u = max(float(mc.fps), 1.0)
+    _slip = lambda km: float(np.mean(np.concatenate([0.5 * (np.linalg.norm(np.diff(km[s:e + 1, fp[sd][0]][:, [0, 2]], axis=0), axis=-1) + np.linalg.norm(np.diff(km[s:e + 1, fp[sd][1]][:, [0, 2]], axis=0), axis=-1)) / (np.maximum(np.diff(fr[s:e + 1]).astype(np.float64), 1.0) / fps_u) for sd, s, e in sidx])))
+    slip0, pin = _slip(kp0), project_kinematic_constraints(mc, KinematicConstraintSet(foot_pins=spans, auto_pin_contacts=False), kin=kin, ik_steps=12, lr=0.025)
+    for alpha, use_rp in ((1.0, True), (1.0, False), (0.5, True), (0.5, False)):
+        q_c, rp_c = (1.0 - alpha) * mc.q + alpha * pin.q, (((1.0 - alpha) * mc.root_pos + alpha * pin.root_pos) if use_rp else mc.root_pos)
+        kp1, err1 = _fk_err(q_c, rp_c)
+        if np.isfinite(err1) and (err1 <= err0 + 0.75) and (_slip(kp1) < slip0 - 1e-4):
+            mc.q, mc.root_pos = q_c, rp_c
+            return True
+    return False
+
+
 def predict_clip(
     kp2d: np.ndarray,
     score: np.ndarray,
@@ -111,6 +169,7 @@ def predict_clip(
     disambig_lr_flow: bool = True,
     balloon_init: bool = True,
     kind: str = "",
+    pin_stance_feet: bool = True,
 ) -> MotionClip:
     """Spustí FitNet + Viterbi (w_r) + volitelné `refine_segment` a vrátí kanonický `MotionClip/1`.
 
@@ -335,6 +394,10 @@ def predict_clip(
         cp_can = (cp_prob > 0.5).astype(np.uint8)
     mc.contact_pts = cp_can
     mc.contact_feet = np.stack([cp_can[:, 0] | cp_can[:, 1], cp_can[:, 2] | cp_can[:, 3]], -1).astype(np.uint8)
+    mc.meta["stance_pinned"] = bool(
+        pin_stance_feet and refine_steps > 0 and T >= 4
+        and _pin_stance_feet_guarded(mc, kp2d, score, kp_c, w_c, f_t, cx_t, cy_t, bone, kin, ix, width=width, height=height, R_cw=R_cw, t_cw=t_cw)
+    )
     mc.meta["fitnet_shape"] = {
         "bone_vec": [round(float(x), 4) for x in bone],
         "girth_vec": [round(float(x), 4) for x in girth],
@@ -408,6 +471,7 @@ def infer_on_arrays(
     progress_every: int = 10,
     live_dir: str | os.PathLike | None = None,
     live_label: str = "",
+    pin_stance_feet: bool = True,
 ) -> MotionClip:
     """Načte `.arrays.npz`, spustí FitNet + `refine_segment` a vrátí kanonický `MotionClip/1`."""
     torch.set_num_threads(max(1, min(int(threads), 7)))
@@ -619,6 +683,7 @@ def infer_on_arrays(
         progress_every=int(progress_every),
         video_path=video_path,
         kind=stem,
+        pin_stance_feet=bool(pin_stance_feet),
     )
     if src_ground is not None:
         mc.meta["source_ground"] = src_ground
