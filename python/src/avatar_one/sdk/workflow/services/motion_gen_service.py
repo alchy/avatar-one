@@ -37,6 +37,31 @@ class GenMotionConfig:
     out: pathlib.Path | str | None = None
     threads: int = 2
     repo: pathlib.Path = REPO_ROOT
+    waypoints: tuple[tuple[int, float, float], ...] | list[tuple[int, float, float]] = ()
+    auto_pin_contacts: bool = False
+    hand_gesture: str = ""
+    gesture_side: str = "both"
+    gesture_weight: float = 1.0
+
+
+def _build_kinematic_constraints(waypoints: Sequence[Any], auto_pin_contacts: bool) -> Any | None:
+    """Sestaví `KinematicConstraintSet` z `(frame, x_m, z_m)` waypointů a `auto_pin_contacts`."""
+    from avatar_one.sdk.nn.motion_constraints import KinematicConstraintSet, Waypoint2D
+
+    wps = tuple(
+        wp
+        if isinstance(wp, Waypoint2D)
+        else Waypoint2D(
+            frame=int(wp[0]),
+            x=float(wp[1]),
+            z=float(wp[2]),
+            yaw_rad=(float(wp[3]) if len(wp) >= 4 and wp[3] is not None else None),
+        )
+        for wp in (waypoints or ())
+    )
+    if not wps and not auto_pin_contacts:
+        return None
+    return KinematicConstraintSet(waypoints=wps, auto_pin_contacts=bool(auto_pin_contacts))
 
 
 @dataclass(frozen=True)
@@ -62,7 +87,9 @@ def run_gen_motion(cfg: GenMotionConfig | None = None, /, **overrides: Any) -> S
         load_motion_control_net,
         train_motion_control_net,
     )
+    from avatar_one.sdk.physics.joint_effort import REGIONS, compute_clip_joint_effort
     from avatar_one.sdk.runtime.behavior import extract_gestures_from_clip
+    from avatar_one.sdk.runtime.hand_gestures import apply_hand_gesture
     from avatar_one.sdk.runtime.preview import export_clip_preview
 
     c = dataclasses.replace(cfg or GenMotionConfig(), **overrides) if overrides else (cfg or GenMotionConfig())
@@ -100,6 +127,7 @@ def run_gen_motion(cfg: GenMotionConfig | None = None, /, **overrides: Any) -> S
     else:
         net = MotionControlNet(n_dof=kin.rom_lo.shape[0]).eval()
 
+    constraints = _build_kinematic_constraints(c.waypoints, bool(c.auto_pin_contacts))
     emit_event("motion_gen.gen", "running", 0.7,
                f"generování {c.frames} snímků (walk={c.walk_speed:.2f} m/s, turn={c.turn_rate:.2f} rad/s, arm={c.arm_l:.2f}/{c.arm_r:.2f})")
     clip = generate_controlled_clip(
@@ -107,7 +135,26 @@ def run_gen_motion(cfg: GenMotionConfig | None = None, /, **overrides: Any) -> S
         walk_speed=float(c.walk_speed), turn_rate=float(c.turn_rate),
         arm_l=float(c.arm_l), arm_r=float(c.arm_r),
         polish_steps=int(c.polish),
+        constraints=constraints,
     )
+    gesture_name = str(c.hand_gesture or "").strip()
+    if gesture_name:
+        clip = apply_hand_gesture(
+            tpl,
+            clip,
+            gesture_name,
+            side=str(c.gesture_side or "both"),
+            weight=float(c.gesture_weight),
+        )
+    try:
+        effort_summary = compute_clip_joint_effort(tpl, clip)["summary"]
+    except Exception:
+        effort_summary = {
+            "mean_power_w": 0.0,
+            "peak_torque_nm": 0.0,
+            "peak_joint": "none",
+            "region_mean_effort": {r: 0.0 for r in REGIONS},
+        }
     gestures = extract_gestures_from_clip(tpl, clip)["gestures"]
     explicit_out = _opt_path(c.out)
     out_p = explicit_out if explicit_out is not None else (repo / "data" / "derived" / "editor" / "preview_frames.json")
@@ -117,12 +164,21 @@ def run_gen_motion(cfg: GenMotionConfig | None = None, /, **overrides: Any) -> S
     )
     meta = clip.meta or {}
     detail = f"vygenerováno {clip.T} snímků (coll={meta.get('collision_mm', 0):.1f}mm, foot={meta.get('footprint_err_mm', 0):.1f}mm) -> {out_p.name}"
-    metrics = {
+    metrics: dict[str, Any] = {
         "preview_file": str(out_p), "frames": int(clip.T),
         "collision_mm": meta.get("collision_mm", 0.0),
         "footprint_err_mm": meta.get("footprint_err_mm", 0.0),
         "walk_map_score": meta.get("walk_map_score", 100.0),
+        "biomechanics": effort_summary,
+        "mean_power_w": float(effort_summary.get("mean_power_w", 0.0)),
+        "peak_torque_nm": float(effort_summary.get("peak_torque_nm", 0.0)),
     }
+    if isinstance(meta.get("constraints"), dict):
+        metrics["constraints"] = dict(meta["constraints"])
+    if gesture_name:
+        metrics["hand_gesture"] = gesture_name
+        metrics["gesture_side"] = str(c.gesture_side or "both")
+        metrics["gesture_weight"] = float(c.gesture_weight)
     emit_event("motion_gen.done", "ok", 1.0, detail, metrics)
     return ServiceResult(exit_code=0, stage="motion_gen.done", detail=detail, out_path=out_p, metrics=metrics)
 

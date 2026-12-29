@@ -193,6 +193,7 @@ def run_motion_metrics(cfg: MotionMetricsConfig | None = None, /, **overrides: A
     """Vyhodnotí pohybové i siluetové metriky nad `.arrays.npz` (FitNet infer nebo uložený klip)."""
     from avatar_one.sdk.fit.metrics import evaluate_motion_clip, motion_metrics_provenance
     from avatar_one.sdk.nn import find_default_checkpoint, infer_on_arrays
+    from avatar_one.sdk.physics.joint_effort import REGIONS, compute_clip_joint_effort
 
     c = dataclasses.replace(cfg or MotionMetricsConfig(), **overrides) if overrides else (cfg or MotionMetricsConfig())
     repo = pathlib.Path(c.repo)
@@ -266,6 +267,19 @@ def run_motion_metrics(cfg: MotionMetricsConfig | None = None, /, **overrides: A
         kp2d_score=kp2d_score if npz_path is not None else None,
     )
 
+    try:
+        bio_summary = compute_clip_joint_effort(tpl, clip_eval)["summary"]
+    except Exception as exc:
+        _LOG.warning("Joint effort evaluation fallback for %s: %s", clip_label, exc)
+        bio_summary = {
+            "mean_power_w": 0.0,
+            "peak_torque_nm": 0.0,
+            "peak_joint": "none",
+            "region_mean_effort": {r: 0.0 for r in REGIONS},
+        }
+    metrics["mean_power_w"] = float(bio_summary.get("mean_power_w", 0.0))
+    metrics["peak_torque_nm"] = float(bio_summary.get("peak_torque_nm", 0.0))
+
     prov = motion_metrics_provenance(tpl, body_rig_path=rig_used or None)
     payload: dict[str, Any] = {
         "format": "ithaca-motion-metrics/1",
@@ -276,6 +290,7 @@ def run_motion_metrics(cfg: MotionMetricsConfig | None = None, /, **overrides: A
         "skeleton_sha8": prov["skeleton_sha8"],
         "body_rig": prov["body_rig"],
         "metrics": metrics,
+        "biomechanics": bio_summary,
     }
     out_p = _opt_path(c.out)
     if out_p is not None:

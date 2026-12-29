@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import pathlib
 import warnings
 
@@ -16,6 +17,11 @@ from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.core.paths import DERIVED_DIR
 from avatar_one.sdk.fit.body_shape import sanitize_body_shape as _default_sanitize_body_shape
 from avatar_one.sdk.fit.texture.preview_layers import write_head_expression_bin
+from avatar_one.sdk.head.hair_layer import (
+    export_hair_layer_ithm,
+    generate_cranial_hair_ribbons,
+    simulate_hair_ftlx_sequence,
+)
 from avatar_one.sdk.head.ithm import (
     compute_smooth_vertex_normals,
     match_head_skin_to_body as _default_match_skin,
@@ -51,6 +57,44 @@ def _is_custom_head_request(head_bank_dir: pathlib.Path | str | None) -> bool:
         return True
 
 
+def _mesh_vertices(
+    mesh, rr: torch.Tensor, rp: torch.Tensor, q: torch.Tensor, H: torch.Tensor,
+    bone: torch.Tensor | None = None, girth: torch.Tensor | None = None, swing_twist: bool = True,
+) -> torch.Tensor:
+    """Volá `mesh.vertices(...)` se swing-twist DQS a bezpečným fallbackem pro mock rigy bez `swing_twist`."""
+    try:
+        return mesh.vertices(rr, rp, q, H, bone=bone, girth=girth, swing_twist=bool(swing_twist))
+    except TypeError:
+        return mesh.vertices(rr, rp, q, H, bone=bone, girth=girth)
+
+
+def _maybe_export_hair_layer(
+    hair_style: str | None,
+    head_ctx: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None,
+    out_dir: pathlib.Path,
+    fps: float,
+    include_normals: bool,
+    extra_layer_meta: dict,
+) -> None:
+    """Volitelně vygeneruje a FTL-XPBD nasimuluje 3D vrstvu kraniálních vlasů (`preview_hair_mesh.bin`)."""
+    raw = os.environ.get("AVATAR_ONE_HAIR_STYLE", "") if hair_style is None else str(hair_style)
+    style = raw.strip().lower()
+    if not style or style in ("none", "off") or head_ctx is None:
+        return
+    vh_local, fh, head_R_view, head_P_view = head_ctx
+    if len(vh_local) < 4 or len(fh) < 1:
+        return
+    try:
+        groom = generate_cranial_hair_ribbons(vh_local, fh, style=style)
+        v_hair = simulate_hair_ftlx_sequence(groom, head_R_view, head_P_view, fps=fps)
+        hair_bin = out_dir / "preview_hair_mesh.bin"
+        export_hair_layer_ithm(v_hair, groom, hair_bin, fps=fps, include_normals=include_normals)
+        extra_layer_meta["hair_mesh_bin"] = str(hair_bin.resolve())
+        extra_layer_meta["hair_style"] = style
+    except Exception as exc:
+        _LOG.warning("Failed to export preview_hair_mesh.bin (%s): %s", style, exc)
+
+
 def export_preview_mesh_bin(
     rig_path: pathlib.Path | str,
     clip: MotionClip,
@@ -63,6 +107,8 @@ def export_preview_mesh_bin(
     target_head_to_stature: float | None = None,
     arrays_path: pathlib.Path | str | None = None,
     include_normals: bool = True,
+    swing_twist: bool = True,
+    hair_style: str | None = None,
 ) -> dict:
     """Vyexportuje 3D animovaný UV mesh v binárním formátu `ITHM` v1 pro přímý real-time OpenGL render v C++ editoru.
 
@@ -92,7 +138,7 @@ def export_preview_mesh_bin(
     g_t = torch.tensor(np.asarray(girth, np.float32))[None].expand(T, -1) if girth is not None else None
 
     with torch.no_grad():
-        V_all = mesh.vertices(rr_t, rp_t, q_t, H_t, bone=b_t, girth=g_t).cpu().numpy()
+        V_all = _mesh_vertices(mesh, rr_t, rp_t, q_t, H_t, bone=b_t, girth=g_t, swing_twist=swing_twist).cpu().numpy()
         Rp_all, Pp_all, _ = mesh.k.fk(rr_t, rp_t, q_t, H_t, bone=b_t)
         Rp_np = Rp_all.cpu().numpy()
         Pp_np = Pp_all.cpu().numpy()
@@ -102,6 +148,7 @@ def export_preview_mesh_bin(
     V_v = np.einsum("ij,tvj->tvi", M_view, V_all).astype(np.float32)
     center_xz = V_v[:, :, [0, 2]].mean(axis=(0, 1))
     min_y = float(np.nanmin(V_v[:, :, 1]))
+    view_shift = np.array([-center_xz[0], -min_y, -center_xz[1]], dtype=np.float64)
     V_v[:, :, 0] -= center_xz[0]
     V_v[:, :, 2] -= center_xz[1]
     V_v[:, :, 1] -= min_y
@@ -110,6 +157,7 @@ def export_preview_mesh_bin(
     bin_p = pathlib.Path(out_bin)
     ed_dir = bin_p.parent
     extra_layer_meta: dict = {}
+    hair_head_ctx: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
     n_b_raw = getattr(mesh, "n_body", None)
     has_embedded_head = (
         n_b_raw is not None
@@ -184,11 +232,16 @@ def export_preview_mesh_bin(
                 g1 = g_t[:1] if g_t is not None else None
                 with torch.no_grad():
                     vh_rest = mesh.vertices(eye1, z1, mesh.q_rest[None], H1, bone=b1, girth=g1)[0, n_bi:].cpu().numpy()
-                    r0_h = mesh.k.fk(eye1, z1, mesh.q_rest[None], H1, bone=b1)[0][0, h_seg].cpu().numpy()
-                r_head_view = np.einsum("ij,tjk,lk->til", M_view, Rp_np[:, h_seg].astype(np.float64), r0_h.astype(np.float64))
+                    r0_all_e, p0_all_e, _ = mesh.k.fk(eye1, z1, mesh.q_rest[None], H1, bone=b1)
+                r0_h = r0_all_e[0, h_seg].cpu().numpy().astype(np.float64)
+                p0_h = p0_all_e[0, h_seg].cpu().numpy().astype(np.float64)
+                r_head_view = np.einsum("ij,tjk,lk->til", M_view, Rp_np[:, h_seg].astype(np.float64), r0_h)
+                p_head_view = np.einsum("ij,tj->ti", M_view, Pp_np[:, h_seg].astype(np.float64)) + view_shift[None, :]
+                hair_head_ctx = (vh_rest.astype(np.float64) - p0_h[None, :], T_head_rig, r_head_view, p_head_view)
             else:
                 vh_rest = V_all[0, n_bi:].astype(np.float64)
                 r_head_view = np.broadcast_to(np.asarray(M_view, dtype=np.float64)[None], (T, 3, 3))
+                hair_head_ctx = (vh_rest, T_head_rig, r_head_view, np.broadcast_to(view_shift[None], (T, 3)))
             expr_bin = ed_dir / "preview_head_expr.bin"
             write_head_expression_bin(vh_rest, T_head_rig, T_uv_head_rig, r_head_view, expr_bin)
             extra_layer_meta["head_expr_bin"] = str(expr_bin.resolve())
@@ -359,6 +412,8 @@ def export_preview_mesh_bin(
                 fh_compact = inv_hv.reshape(-1, 3).astype(np.int32)
                 vh_rest_st = att.V[used_hv].astype(np.float64)
                 r_head_view_st = np.einsum("ij,tjk->tik", M_view, M_R[:, h_seg])
+                p_head_view_st = np.einsum("ij,tj->ti", M_view, Pt_all[:, h_seg]) + view_shift[None, :]
+                hair_head_ctx = (vh_rest_st - P0_all[h_seg][None, :], fh_compact, r_head_view_st, p_head_view_st)
                 expr_bin = ed_dir / "preview_head_expr.bin"
                 write_head_expression_bin(vh_rest_st, fh_compact, T_uv_head, r_head_view_st, expr_bin)
                 extra_layer_meta["head_expr_bin"] = str(expr_bin.resolve())
@@ -380,6 +435,9 @@ def export_preview_mesh_bin(
             T_uv_body = T_uv_default
             N_body_override = None
             extra_layer_meta = {}
+            hair_head_ctx = None
+
+    _maybe_export_hair_layer(hair_style, hair_head_ctx, ed_dir, float(clip.fps), include_normals, extra_layer_meta)
 
     tex_resolved = str(pathlib.Path(texture_path).resolve()) if texture_path else ""
     bump_resolved = ""
