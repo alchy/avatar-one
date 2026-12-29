@@ -12,6 +12,12 @@ Kořenovým adresářem sestavení je vždy **`build/ui`** v kořeni repozitář
 cmake -S ui -B build/ui -G Ninja && cmake --build build/ui && ctest --test-dir build/ui --output-on-failure
 ```
 
+Křížový překlad všech C++ cílů (`avatar-one-gui.exe`, `avatar-fit-head-editor.exe`, `test_avatar_one_ui.exe`, `test_avatar_one_embedded.exe`) pro **Windows x86_64** přes `MinGW-w64` a hostitelský `ithaca_font_embed_host`:
+
+```bash
+./run-gui.sh --cross-windows
+```
+
 ### Dohledání `ithaca-lib` (`ui/cmake/FindIthacaLibDir.cmake`)
 CMake modul automaticky vyhledá platný zdrojový strom `ithaca-lib` (`CMakeLists.txt` + `include/ithaca/core/version.h`) v tomto pořadí:
 1. `-DITHACA_LIB_DIR=<cesta>` předaná do `cmake`,
@@ -21,8 +27,9 @@ CMake modul automaticky vyhledá platný zdrojový strom `ithaca-lib` (`CMakeLis
 
 ### Linkované cíle `ithaca-lib`
 - Headless jádro `avatar_one_ui_core`: `ithaca::core`, `ithaca::io`, `ithaca::process`.
-- Okenní aplikace: `ithaca::gui`, `ithaca::view`, `ithaca::view3d`.
-- Testy: `ithaca::3p_doctest`.
+- Sdílená vrstva pohledů `avatar_one_ui_views` (`AvatarOneApp`, `HeadFitEditorApp`): `ithaca::gui_core`, `ithaca::view`, `ithaca::view3d_core`, `ithaca::render_api` (**0 symbolů SDL3 / OpenGL** — připraveno pro hostování jak v okně, tak přes `ithaca::gui::EmbeddedView` nad Metal / Direct3D 11).
+- Samostatné okenní spouštěče (`avatar-one-gui`, `avatar-fit-head-editor`): `avatar_one_ui_views`, `ithaca::gui`, `ithaca::view3d`.
+- Testy (`test_avatar_one_ui`, `test_avatar_one_embedded`): `ithaca::3p_doctest`, `ithaca::gui_embedded`.
 
 ---
 
@@ -64,8 +71,10 @@ CMake modul automaticky vyhledá platný zdrojový strom `ithaca-lib` (`CMakeLis
 
 ---
 
-## Testovací sada CTest / doctest (18 `TEST_CASE`)
+## Testovací sada CTest / doctest (20 `TEST_CASE` ve 2 binárkách)
 
-Spouštěcí binárka `build/ui/test_avatar_one_ui` spojuje dva testovací moduly (celkem **18 `TEST_CASE`**):
-- **`ui/tests/test_avatar_one_ui.cpp` (14 `TEST_CASE`):** parsování `ithaca-job-events/1` a `ithaca-avatar-intent/1`, živé volání `WorkflowRunner` (`--version`, `runtime-demo`, `list-actions`, `run-behavior`, `scan-clips` + `export-preview`), animace `FaceGestureState` a export `ithaca-behavior/1`, filtry katalogu klipů a 0.45s motion blending, `EditorCtl` tailing, čtení `ITHM` v1 v `MeshClip`, validace schémat a křížová shoda C++ vs. Python `pipeline_hash` vč. >128KB chunkingu checkpointu.
-- **`ui/tests/test_avatar_one_ui_extra.cpp` (4 `TEST_CASE`):** bufferování neúplných NDJSON řádků v `EditorCtl`, discovery a priorita bank v `HeadBankRegistry` (`AVATAR_ONE_HEAD_BANKS_DIR` -> `AVATAR_BANKS_DIR`, `status="final"`, `fitted_heads`), citlivost a C++/Python parita `pipeline_hash` na `AVATAR_ONE_NONUNIFORM_SHAPE` a `AVATAR_ONE_FITNET_CKPT`, a kontrola konstant kontraktů v `contracts.h`.
+1. **`build/ui/test_avatar_one_ui` (18 `TEST_CASE`, headless jádro):**
+   - **`ui/tests/test_avatar_one_ui.cpp` (14 `TEST_CASE`):** parsování `ithaca-job-events/1` a `ithaca-avatar-intent/1`, živé volání `WorkflowRunner` (`--version`, `runtime-demo`, `list-actions`, `run-behavior`, `scan-clips` + `export-preview`), animace `FaceGestureState` a export `ithaca-behavior/1`, filtry katalogu klipů a 0.45s motion blending, `EditorCtl` tailing, čtení `ITHM` v1 v `MeshClip`, validace schémat a křížová shoda C++ vs. Python `pipeline_hash` vč. >128KB chunkingu checkpointu.
+   - **`ui/tests/test_avatar_one_ui_extra.cpp` (4 `TEST_CASE`):** bufferování neúplných NDJSON řádků v `EditorCtl`, discovery a priorita bank v `HeadBankRegistry` (`AVATAR_ONE_HEAD_BANKS_DIR` -> `AVATAR_BANKS_DIR`, `status="final"`, `fitted_heads`), citlivost a C++/Python parita `pipeline_hash` na `AVATAR_ONE_NONUNIFORM_SHAPE` a `AVATAR_ONE_FITNET_CKPT`, a kontrola konstant kontraktů v `contracts.h`.
+2. **`build/ui/test_avatar_one_embedded` (2 `TEST_CASE`, offscreen `EmbeddedView` Metal / D3D11 bez SDL3 a OpenGL):**
+   - **`ui/tests/test_avatar_one_embedded.cpp`:** hostování reálného `AvatarOneApp` v `ithaca::gui::EmbeddedView` (offscreen `NSView*` + Metal na macOS, `HWND` + Direct3D 11 na Windows), vstřikování kliknutí myší, `captureFrame()` RGBA8 snímek, dynamická změna rozměru a Retina `2.0x` DPI, paralelní izolace 2 souběžných instancí v jednom procesu (`ScopedGuiContext`) a verifikace nulových GPU leaků (`textures == 0 && targets == 0`) po `detach()`.
