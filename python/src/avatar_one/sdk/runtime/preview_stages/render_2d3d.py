@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import pathlib
 
 import numpy as np
+
+_LOG = logging.getLogger(__name__)
 
 from avatar_one.sdk.body.mesh import extract_mesh_face_vids
 from avatar_one.sdk.core.dqs_raster import _clip_poly_to_viewport, _rasterize_dqs_mesh
@@ -76,7 +80,11 @@ def _compute_dqs_mesh(
 
         from avatar_one.sdk.body.mesh import Mesh
 
-        torch.set_num_threads(4)
+        try:
+            n_thr = max(1, min(int(os.environ.get("ITHACA_THREADS", "4") or 4), 16))
+        except ValueError:
+            n_thr = 4
+        torch.set_num_threads(n_thr)
         mesh = Mesh.from_rig(rig_p, coarse=True, device="cpu")
         T = clip.T
         q_t = torch.tensor(clip.q, dtype=torch.float32)
@@ -86,7 +94,7 @@ def _compute_dqs_mesh(
         b_t = torch.tensor(np.asarray(bone, np.float32))[None].expand(T, -1) if bone is not None else None
         g_t = torch.tensor(np.asarray(girth, np.float32))[None].expand(T, -1) if girth is not None else None
         with torch.no_grad():
-            V = mesh.vertices(rr_t, rp_t, q_t, H_t, bone=b_t, girth=girth_t if (girth_t := g_t) is not None else None).cpu().numpy()
+            V = mesh.vertices(rr_t, rp_t, q_t, H_t, bone=b_t, girth=g_t).cpu().numpy()
         F = mesh.T.cpu().numpy()
         if not return_eyes:
             return V, F
@@ -96,7 +104,8 @@ def _compute_dqs_mesh(
             if ("eye_l" in fv and "eye_r" in fv) else None
         )
         return V, F, eyes_w
-    except Exception:
+    except Exception as exc:
+        _LOG.warning("Failed to compute DQS mesh for preview: %s", exc)
         return (None, None, None) if return_eyes else (None, None)
 
 
@@ -146,6 +155,10 @@ def _render_video_overlays(
     gt_mask_map: dict[int, np.ndarray] = {}
     gt_src_map: dict[int, str] = {}
     try:
+        n_thr = max(1, min(int(os.environ.get("ITHACA_THREADS", "4") or 4), 16))
+    except ValueError:
+        n_thr = 4
+    try:
         from avatar_one.sdk.perception.masks import extract_foreground_masks, extract_mask_contours
 
         v_stem = pathlib.Path(video_path).stem
@@ -155,16 +168,34 @@ def _render_video_overlays(
             kp2d_map = {int(clip.frames[ti]): kp2d_det[ti] for ti in range(min(clip.T, len(kp2d_det)))}
         fg = extract_foreground_masks(
             video_path, want_fr, max_width=max_width, prefer_outline=True,
-            kp2d_by_frame=kp2d_map, threads=4, video_stem=v_stem,
+            kp2d_by_frame=kp2d_map, threads=n_thr, video_stem=v_stem,
         )
         src_lbl = "masks.npz" if fg.source == "cache" else ("ONNX-GT" if fg.source == "onnx" else "GrabCut-GT")
         for fi_k, mf_k in fg.masks.items():
             gt_mask_map[int(fi_k)] = mf_k
             gt_src_map[int(fi_k)] = src_lbl
-    except Exception:
+    except Exception as exc:
+        _LOG.warning("Foreground mask extraction skipped for %s: %s", video_path, exc)
         extract_mask_contours = None  # type: ignore[assignment]
         gt_mask_map = {}
         gt_src_map = {}
+
+    try:
+        from avatar_one.sdk.fit.body_shape import extract_clean_silhouette
+    except ImportError:
+        extract_clean_silhouette = None
+
+    ix_kp = {nm: ii for ii, nm in enumerate(kp_names)} if kp_names else {}
+    eye_indices = {ix_kp[k] for k in ("eye_l", "eye_r") if k in ix_kp}
+    mir_kp_perm: dict[int, int] = {}
+    if kp_names:
+        for ii, nm in enumerate(kp_names):
+            if nm.endswith("_l") and (nm[:-2] + "_r") in ix_kp:
+                mir_kp_perm[ii] = ix_kp[nm[:-2] + "_r"]
+            elif nm.endswith("_r") and (nm[:-2] + "_l") in ix_kp:
+                mir_kp_perm[ii] = ix_kp[nm[:-2] + "_l"]
+            else:
+                mir_kp_perm[ii] = ii
 
     try:
         for t in range(clip.T):
@@ -206,7 +237,7 @@ def _render_video_overlays(
                 R_cw = np.diag([-1.0, -1.0, 1.0])
                 t_cw = np.zeros(3)
             fx, fy = float(cam_fx[t_cam]), float(cam_fy[t_cam])
-            cx = (float(W0) - float(cam_cx[t_cam])) if is_mir else float(cam_cx[t_cam])
+            cx = (float(W0) - 1.0 - float(cam_cx[t_cam])) if is_mir else float(cam_cx[t_cam])
             cy = float(cam_cy[t_cam])
 
             def _proj(pw: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -214,11 +245,6 @@ def _render_video_overlays(
                 z = np.maximum(pc[:, 2], 1e-4)
                 uv = np.stack([fx * pc[:, 0] / z + cx, fy * pc[:, 1] / z + cy], axis=-1)
                 return uv, pc[:, 2]
-
-            try:
-                from avatar_one.sdk.fit.body_shape import extract_clean_silhouette
-            except ImportError:
-                extract_clean_silhouette = None
 
             clay_img = None
             smooth_shade = None
@@ -305,8 +331,6 @@ def _render_video_overlays(
                     p2 = (int(round(uv_kp[j, 0] * scale)), int(round(uv_kp[j, 1] * scale)))
                     cv2.line(img, p1, p2, (40, 210, 70), 2, lineType=cv2.LINE_AA)
 
-            ix_kp = {nm: ii for ii, nm in enumerate(kp_names)} if kp_names else {}
-            eye_indices = {ix_kp[k] for k in ("eye_l", "eye_r") if k in ix_kp}
             det_eyes_sc: list[tuple[int, int]] = []
             fit_eyes_sc: list[tuple[int, int]] = []
             if eyes_3d_world is not None and t < len(eyes_3d_world):
@@ -325,10 +349,14 @@ def _render_video_overlays(
                 cv2.circle(img, pe, 4, (235, 240, 60), 1, lineType=cv2.LINE_AA)
 
             err_px_list = []
-            if kp2d_det is not None and kp2d_score is not None and t < len(kp2d_det):
+            if kp2d_det is not None and kp2d_score is not None and t_src < len(kp2d_det) and t_src < len(kp2d_score):
                 for ki in range(min(kp2d_det.shape[1], len(uv_kp))):
-                    if kp2d_score[t, ki] > 0.35 and np.isfinite(kp2d_det[t, ki]).all():
-                        du, dv = float(kp2d_det[t, ki, 0]), float(kp2d_det[t, ki, 1])
+                    ki_src = mir_kp_perm.get(ki, ki) if is_mir else ki
+                    if ki_src >= kp2d_det.shape[1]:
+                        continue
+                    if kp2d_score[t_src, ki_src] > 0.35 and np.isfinite(kp2d_det[t_src, ki_src]).all():
+                        raw_u, dv = float(kp2d_det[t_src, ki_src, 0]), float(kp2d_det[t_src, ki_src, 1])
+                        du = (float(W0) - 1.0 - raw_u) if is_mir else raw_u
                         if not (0.0 <= du <= float(W0) and 0.0 <= dv <= float(H0)):
                             continue
                         pt_d = (int(round(du * scale)), int(round(dv * scale)))

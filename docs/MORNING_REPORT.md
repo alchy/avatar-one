@@ -1,3 +1,6 @@
+> [!NOTE]
+> **Archivní milníkový záznam (`2026-12-16`):** Tento dokument je historický snímek z prvotního sjednocovacího sprintu a je ponechán beze změny pro kontext vývoje (odráží tehdejší 5záložkové UI, quad `base_rig.npz` a 44 testů). Aktuální dokumentaci verze **`ithaca-sdk/1.1.0`** (kanonické 59 929-vrcholové tělo `default_body_rig.npz`, kostra `human-rig.json`, 6záložkové 60fps C++17 GUI `avatar-one-gui` + `avatar-fit-head-editor`, 21 CLI příkazů a kompletní sada Python/CTest testů) najdete v [../README.md](../README.md), [ARCHITECTURE.md](ARCHITECTURE.md) a [../ui/README.md](../ui/README.md).
+
 # Ranní přehled nočního sprintu `avatar-one` (2026-12-16)
 
 Sjednocený repozitář **`https://github.com/alchy/avatar-one.git`** (`main`) a nativní C++ editor **`./build/ui/avatar-one-gui`** jsou kompletně sestavené, otestované a pushnuté.

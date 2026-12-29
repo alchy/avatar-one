@@ -42,7 +42,7 @@ bool parseJobEventLine(const std::string& line, JobEvent& out) {
         const auto j = nlohmann::json::parse(clean);
         if (!j.is_object()) return false;
         const std::string schema = j.value("schema", std::string{});
-        if (schema != contracts::kJobEventsSchema) return false;
+        if (schema != contracts::kJobEventsFormat) return false;
         out = JobEvent{};
         out.schema = schema;
         out.ts = j.value("ts", 0.0);
@@ -167,8 +167,8 @@ void WorkflowState::appendLog(const std::string& line) {
     const std::string clean = trimLine(line);
     if (clean.empty()) return;
     // Skip raw bulk JSON catalog dumps from the compact UI log tail
-    if (clean.find("\"ithaca-clips/1\"") != std::string::npos ||
-        clean.find("\"ithaca-actions/1\"") != std::string::npos) {
+    if (clean.find(contracts::kClipsFormat) != std::string::npos ||
+        clean.find(contracts::kActionsFormat) != std::string::npos) {
         return;
     }
     log_lines_.push_back(clean.size() > 96 ? clean.substr(0, 93) + "..." : clean);

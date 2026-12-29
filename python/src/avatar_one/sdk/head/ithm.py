@@ -8,6 +8,66 @@ import struct
 
 import cv2
 import numpy as np
+from scipy.spatial import cKDTree
+
+
+def compute_smooth_vertex_normals(
+    V: np.ndarray,
+    F: np.ndarray,
+    weld_tol: float = 0.0,
+) -> np.ndarray:
+    """Compute area-weighted smooth unit vertex normals for `(N, 3)` or `(T, N, 3)` meshes.
+
+    When `weld_tol > 0.0`, coincident/near-coincident vertices within `weld_tol` (measured on frame 0
+    via `cKDTree`) share accumulated normals so UV splits and body-head neck seams stay C1-smooth.
+    """
+    v_arr = np.asarray(V, dtype=np.float32)
+    single = v_arr.ndim == 2
+    v_seq = v_arr[None] if single else v_arr
+    f_arr = np.asarray(F, dtype=np.int32)
+    n_frames, n_verts, _ = v_seq.shape
+    if n_frames == 0 or n_verts == 0 or len(f_arr) == 0:
+        return np.zeros_like(v_arr, dtype=np.float32)
+
+    weld_id: np.ndarray | None = None
+    if float(weld_tol) > 0.0 and n_verts > 1:
+        pairs = cKDTree(v_seq[0]).query_pairs(r=float(weld_tol))
+        if pairs:
+            parent = np.arange(n_verts, dtype=np.int32)
+
+            def _find(x: int) -> int:
+                while parent[x] != x:
+                    parent[x] = parent[parent[x]]
+                    x = int(parent[x])
+                return x
+
+            for a, b in pairs:
+                ra, rb = _find(int(a)), _find(int(b))
+                if ra != rb:
+                    if ra < rb:
+                        parent[rb] = ra
+                    else:
+                        parent[ra] = rb
+            for idx in range(n_verts):
+                parent[idx] = _find(idx)
+            weld_id = parent
+
+    tris = weld_id[f_arr] if weld_id is not None else f_arr
+    i0, i1, i2 = tris[:, 0], tris[:, 1], tris[:, 2]
+    out = np.zeros_like(v_seq, dtype=np.float32)
+    for ti in range(n_frames):
+        vt = v_seq[ti]
+        fn = np.cross(vt[i1] - vt[i0], vt[i2] - vt[i0])
+        fn /= np.maximum(np.linalg.norm(fn, axis=-1, keepdims=True), 1e-8)
+        nt = np.zeros_like(vt, dtype=np.float32)
+        np.add.at(nt, i0, fn)
+        np.add.at(nt, i1, fn)
+        np.add.at(nt, i2, fn)
+        nt /= np.maximum(np.linalg.norm(nt, axis=-1, keepdims=True), 1e-8)
+        if weld_id is not None:
+            nt = nt[weld_id]
+        out[ti] = nt
+    return out[0] if single else out
 
 
 def write_ithm_v1(
@@ -33,18 +93,7 @@ def write_ithm_v1(
     if N_override is not None:
         N_orig = np.asarray(N_override, dtype=np.float32)
     else:
-        N_orig = np.zeros_like(V_seq, dtype=np.float32)
-        i0, i1, i2 = T_v[:, 0], T_v[:, 1], T_v[:, 2]
-        for t in range(T):
-            Vt = V_seq[t]
-            fn = np.cross(Vt[i1] - Vt[i0], Vt[i2] - Vt[i0])
-            fn /= np.maximum(np.linalg.norm(fn, axis=-1, keepdims=True), 1e-8)
-            nt = np.zeros_like(Vt, dtype=np.float32)
-            np.add.at(nt, i0, fn)
-            np.add.at(nt, i1, fn)
-            np.add.at(nt, i2, fn)
-            nt /= np.maximum(np.linalg.norm(nt, axis=-1, keepdims=True), 1e-8)
-            N_orig[t] = nt
+        N_orig = compute_smooth_vertex_normals(V_seq, T_v, weld_tol=0.0)
 
     flat_v = T_v.reshape(-1).astype(np.int64)
     flat_uv = np.clip(T_uv.reshape(-1, 2), 0.0, 1.0).astype(np.float32)
@@ -86,7 +135,7 @@ def write_ithm_v1(
         "n_tris": Nt,
         "fps": float(fps),
         "uv_origin": "bottom_left",
-        "coord_frame": "+X right, +Y up, +Z camera, floor Y=0",
+        "coord_frame": "+X anatomical-left, +Y up, +Z forward, floor Y=0",
     }
     if extra_meta:
         meta.update(extra_meta)
@@ -141,6 +190,7 @@ def match_head_skin_to_body(
 
 
 __all__ = [
+    "compute_smooth_vertex_normals",
     "match_head_skin_to_body",
     "write_ithm_v1",
 ]

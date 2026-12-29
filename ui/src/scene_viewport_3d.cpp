@@ -23,17 +23,14 @@ ithaca::view::ImageId uploadDecodedImage(ithaca::gui::AppServices& services, boo
 }  // namespace
 
 void SceneViewport3D::reapRetiredFutures(bool wait_all) {
-    while (!retired_futures_.empty()) {
-        auto& f = retired_futures_.front();
-        if (!f.valid()) {
-            retired_futures_.pop_front();
-            continue;
-        }
-        if (wait_all || f.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-            (void)f.get();
-            retired_futures_.pop_front();
+    for (auto it = retired_futures_.begin(); it != retired_futures_.end();) {
+        if (!it->valid()) {
+            it = retired_futures_.erase(it);
+        } else if (wait_all || it->wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            (void)it->get();
+            it = retired_futures_.erase(it);
         } else {
-            break;
+            ++it;
         }
     }
 }

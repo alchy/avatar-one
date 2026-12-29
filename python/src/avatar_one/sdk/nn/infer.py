@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import math
+import inspect
 import json
+import logging
 import os
 import pathlib
 
@@ -15,8 +16,97 @@ from avatar_one.sdk.body.constants import allow_nonuniform_body_shape, sanitize_
 from avatar_one.sdk.body.kin import Kin
 from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.nn import model as FN
-from avatar_one.sdk.nn.model_sttr import build_cnn_mask_crops
-from avatar_one.sdk.nn.refine import clean_detections, refine_segment, refine_shape_silhouette
+from avatar_one.sdk.nn.refine import refine_segment, refine_shape_silhouette
+from avatar_one.sdk.nn.train import prepare_clip_inputs
+
+_LOG = logging.getLogger(__name__)
+
+
+def _load_clip_masks_from_cache(
+    stem: str,
+    fr: np.ndarray,
+    kp2d: np.ndarray,
+    sc: np.ndarray,
+    cache_dir: str | os.PathLike | None = None,
+) -> tuple[dict[int, np.ndarray] | None, float]:
+    """Načte kešované masky klipu (přes `perception.masks.load_cached_clip_masks` pokud existuje, jinak fallback)."""
+    try:
+        from avatar_one.sdk.perception import masks as masks_mod
+    except Exception as exc:
+        _LOG.warning("Failed to import sdk.perception.masks: %s", exc)
+        return None, 1.0
+
+    helper = getattr(masks_mod, "load_cached_clip_masks", None)
+    if callable(helper):
+        try:
+            sig = inspect.signature(helper)
+            cand_kw = {
+                "video_stem": stem,
+                "stem": stem,
+                "frames": fr,
+                "kp2d_det": kp2d,
+                "kp2d_score": sc,
+                "kp2d": kp2d,
+                "score": sc,
+                "cache_dir": cache_dir,
+                "prefer_outline": True,
+            }
+            params = list(sig.parameters.values())
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+            pos_args = []
+            kw_args = {}
+            for p_i, par in enumerate(params):
+                if p_i == 0 and par.name not in cand_kw and par.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+                    pos_args.append(stem)
+                elif par.name in cand_kw and par.kind != inspect.Parameter.POSITIONAL_ONLY:
+                    kw_args[par.name] = cand_kw[par.name]
+                elif par.kind == inspect.Parameter.POSITIONAL_ONLY and par.name in cand_kw:
+                    pos_args.append(cand_kw[par.name])
+            if accepts_var_kw and "cache_dir" not in kw_args:
+                kw_args["cache_dir"] = cache_dir
+            res = helper(*pos_args, **kw_args)
+            if res is not None:
+                if hasattr(res, "masks") and hasattr(res, "scale"):
+                    return (res.masks or None), float(res.scale)
+                if isinstance(res, tuple) and len(res) >= 2:
+                    return (res[0] or None), float(res[1])
+                if isinstance(res, dict):
+                    return (res or None), 1.0
+        except Exception as exc:
+            _LOG.warning("load_cached_clip_masks fallback for %s: %s", stem, exc)
+
+    mp = masks_mod.find_mask_cache(stem, cache_dir=cache_dir)
+    if mp is None:
+        return None, 1.0
+    try:
+        with np.load(mp, allow_pickle=False) as mz:
+            fr_m = mz["frame"].astype(int) if "frame" in mz.files else np.arange(len(mz["mask"]), dtype=int)
+            m_arr = np.asarray(mz["mask"])
+            sil_scale = float(mz["scale"]) if "scale" in mz.files else 1.0
+        op = mp.with_name("outline.npz")
+        if op.is_file():
+            with np.load(op, allow_pickle=True) as oz:
+                om = np.asarray(oz["mask"])
+                mode = str(oz["mode"].item()) if "mode" in oz.files else ""
+            if len(om) >= len(m_arr):
+                om_sub = om[: len(m_arr)]
+                rm_cov = float(m_arr.mean())
+                om_cov = float(om_sub.mean())
+                lo_r = 0.20 if mode in ("temporal", "stabilized", "repair") else 0.50
+                hi_r = 1.65 if mode == "repair" else 1.50
+                if 0.008 <= om_cov < 0.45 and (rm_cov <= 1e-6 or lo_r * rm_cov <= om_cov <= hi_r * rm_cov):
+                    m_arr = om_sub
+        ix_m = {int(f): i for i, f in enumerate(fr_m)}
+        sil_masks: dict[int, np.ndarray] = {}
+        for ti, fi in enumerate(fr):
+            if int(fi) in ix_m:
+                mf = np.asarray(m_arr[ix_m[int(fi)]]) > 0
+                mf = masks_mod.filter_disconnected_by_pose(mf, kp2d[ti], scale=sil_scale, score=sc[ti])
+                sil_masks[int(fi)] = mf
+        return (sil_masks or None), sil_scale
+    except Exception as exc:
+        _LOG.warning("Failed to read cached masks from %s: %s", mp, exc)
+        return None, 1.0
 
 
 def predict_clip(
@@ -66,43 +156,21 @@ def predict_clip(
     cx_t = np.broadcast_to(np.asarray(cx_t, dtype=np.float32), (T,)).copy()
     cy_t = np.broadcast_to(np.asarray(cy_t, dtype=np.float32), (T,)).copy()
 
-    kp_c, w_c = clean_detections(kp2d, score, ix, img_w=width, img_h=height)
-    flow = np.zeros_like(kp_c)
-    fl_m = np.zeros_like(w_c, dtype=np.float32)
-    if T > 1:
-        fr_diff = np.diff(fr.astype(np.int64))
-        pos_d = fr_diff[fr_diff > 0]
-        frame_step = max(1, int(round(float(np.median(pos_d))))) if len(pos_d) else 1
-        no_gap = (fr_diff > 0) & (fr_diff <= frame_step)
-        fl_m[:-1] = ((w_c[:-1] > 0) & (w_c[1:] > 0) & no_gap[:, None]).astype(np.float32)
-        flow[:-1] = np.where(fl_m[:-1, :, None] > 0, kp_c[1:] - kp_c[:-1], 0.0)
-    # Extrémní teleobjektiv: škálovat vstupní ohnisko FitNetu konstantním faktorem (zachová zoom poměr stab[:, 0])
-    max_dim = max(float(width), float(height), 1.0)
-    scale_f = min(1.0, (2.5 * max_dim) / max(float(np.median(f_t)), 1.0))
-    f_nn = (f_t * scale_f).astype(np.float32)
-    rays = np.stack([(kp_c[..., 0] - cx_t[:, None]) / np.maximum(f_nn[:, None], 1.0),
-                     (kp_c[..., 1] - cy_t[:, None]) / np.maximum(f_nn[:, None], 1.0)], -1) * (w_c > 0)[..., None]
-    fl = np.clip(flow / np.maximum(f_nn[:, None, None], 1.0) * 100.0 * fl_m[..., None], -10.0, 10.0)
-    kp_in = torch.tensor(np.concatenate([rays, w_c[..., None], fl], -1).reshape(1, T, -1), dtype=torch.float32, device=dev)
-
-    cam0 = np.array([
-        math.log(max(float(f_nn[0]) / max(height, 1.0), 1e-3)), math.log(0.1), 1.0,
-        1.0 / 1.7, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, width / max(height, 1.0),
-    ], dtype=np.float32)
-    stab = np.zeros((T, 4), dtype=np.float32)
-    stab[:, 0] = np.log(np.maximum(f_nn, 1.0) / max(float(f_nn[0]), 1.0))
-    stab[:, 1] = (cx_t - cx_t[0]) / max(height, 1.0)
-    stab[:, 2] = (cy_t - cy_t[0]) / max(height, 1.0)
-    cam_in = torch.tensor(np.concatenate([np.repeat(cam0[None], T, 0), stab], -1)[None], dtype=torch.float32, device=dev)
-    shape_in = torch.zeros(1, len(FN.SHAPE_IN), dtype=torch.float32, device=dev)
     variant = getattr(model, "variant", {})
     is_cnn = str(variant.get("img", "vec")) == "cnn"
     is_adaptive = bool(getattr(model, "adaptive_pool", False)) or str(variant.get("core", "")) == "sttr"
-    if is_cnn:
-        crop_hw = (128, 128) if is_adaptive else FN.CROP
-        im_in = build_cnn_mask_crops(fr, rays, w_c, f_nn, cx_t, cy_t, masks, mask_scale, crop_hw=crop_hw, device=dev)
-    else:
-        im_in = torch.zeros(1, T, FN.D_VEC_IMG, dtype=torch.float32, device=dev)
+    prep = prepare_clip_inputs(
+        kp2d, score, f_t, cx_t, cy_t, kin,
+        width=width, height=height, is_cnn=is_cnn, device=dev,
+        frames=fr, masks=masks, mask_scale=mask_scale, is_adaptive=is_adaptive,
+    )
+    kp_in = prep["kp_in"]
+    im_in = prep["im_in"]
+    cam_in = prep["cam_in"]
+    shape_in = prep["shape_in"]
+    kp_c = prep["kp_c"]
+    w_c = prep["w_c"]
+    f_nn = prep["f_nn"]
 
     model.eval()
     with torch.no_grad():
@@ -325,7 +393,8 @@ def load_body_shape(
             continue
         try:
             data = json.loads(c.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as exc:
+            _LOG.warning("Failed to parse body_shape JSON %s: %s", c, exc)
             continue
         if strict_video and video_stem and data.get("video") and data.get("video") != video_stem:
             continue
@@ -372,11 +441,37 @@ def infer_on_arrays(
     """Načte `.arrays.npz`, spustí FitNet + `refine_segment` a vrátí kanonický `MotionClip/1`."""
     torch.set_num_threads(max(1, min(int(threads), 7)))
     p = pathlib.Path(arrays_path)
-    z = np.load(p, allow_pickle=False)
-    kp2d = z["kp2d_det"][..., :2] if "kp2d_det" in z.files else z["kp2d"][..., :2]
-    T = len(kp2d)
-    sc = z["kp2d_det_score"] if "kp2d_det_score" in z.files else np.isfinite(kp2d).all(-1).astype(np.float32)
-    fr = z["frame"] if "frame" in z.files else np.arange(T, dtype=np.int32)
+    with np.load(p, allow_pickle=False) as z:
+        files = set(z.files)
+        kp2d = np.asarray(z["kp2d_det"][..., :2] if "kp2d_det" in files else z["kp2d"][..., :2])
+        T = len(kp2d)
+        sc = np.asarray(z["kp2d_det_score"]) if "kp2d_det_score" in files else np.isfinite(kp2d).all(-1).astype(np.float32)
+        fr = np.asarray(z["frame"]) if "frame" in files else np.arange(T, dtype=np.int32)
+        fps_in = float(z["fps"]) if "fps" in files else None
+        cx_raw = np.asarray(z["cam_cx"]) if "cam_cx" in files else None
+        cy_raw = np.asarray(z["cam_cy"]) if "cam_cy" in files else None
+        fx_raw = np.asarray(z["cam_fx"]) if "cam_fx" in files else None
+
+        R_cw_seq, t_cw_seq = None, None
+        if {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= files:
+            R_hw = Rotation.from_rotvec(np.asarray(z["head_rot_world"], float)).as_matrix()
+            R_hc = Rotation.from_rotvec(np.asarray(z["head_rot_cam"], float)).as_matrix()
+            R_cw_seq = np.einsum("tij,tkj->tik", R_hc, R_hw)[:T]
+            t_hw = np.asarray(z["head_pos_world"], float)[:T]
+            t_hc = np.asarray(z["head_pos_cam"], float)[:T]
+            t_cw_seq = t_hc - np.einsum("tij,tj->ti", R_cw_seq, t_hw)
+        elif {"R_cw", "t_cw"} <= files:
+            R_cw_seq = np.asarray(z["R_cw"], float)[:T]
+            t_cw_seq = np.asarray(z["t_cw"], float)[:T]
+
+        src_ground: dict | None = None
+        if any(k in files for k in ("ground_R", "ground_shift", "ground_d")):
+            src_ground = {
+                "ground_R": (np.asarray(z["ground_R"], float) if "ground_R" in files else np.eye(3)).tolist(),
+                "ground_shift": (np.asarray(z["ground_shift"], float) if "ground_shift" in files else np.zeros(3)).tolist(),
+                "ground_d": float(np.asarray(z["ground_d"]).reshape(-1)[0]) if "ground_d" in files else 0.0,
+            }
+
     stem = video_stem or (
         pathlib.Path(video_path).stem if video_path
         else (p.parent.parent.name if p.parent.name == "segments" else p.parent.name)
@@ -393,8 +488,8 @@ def infer_on_arrays(
                 H_vid = float(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0.0)
                 fps_vid = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
             cap.release()
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("Failed to probe video %s: %s", video_path, exc)
     if W_vid <= 0.0 or H_vid <= 0.0:
         try:
             from avatar_one.sdk.perception.masks import find_mask_cache
@@ -408,8 +503,8 @@ def infer_on_arrays(
                         sc_m = float(mz["scale"]) if "scale" in mz.files else 1.0
                         H_vid = float(mz["mask"].shape[1]) / max(sc_m, 1e-3)
                         W_vid = float(mz["mask"].shape[2]) / max(sc_m, 1e-3)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("Failed to probe mask cache dimensions for %s: %s", stem, exc)
     W_cam, H_cam = W_vid, H_vid
     if W_cam <= 0.0 or H_cam <= 0.0:
         fin = np.isfinite(kp2d).all(-1) & (sc > 0.1)
@@ -420,17 +515,17 @@ def infer_on_arrays(
         else:
             W_cam, H_cam = 1920.0, 1080.0
 
-    if "fps" in z.files:
-        fps = float(z["fps"])
+    if fps_in is not None:
+        fps = fps_in
     else:
         raw_fps = fps_vid if fps_vid > 1.0 else 30.0
         pos_d = np.diff(np.asarray(fr, dtype=np.int64))
         pos_d = pos_d[pos_d > 0]
         f_step = max(1, int(round(float(np.median(pos_d))))) if len(pos_d) else 1
         fps = raw_fps / float(f_step)
-    cx_t = z["cam_cx"] if "cam_cx" in z.files else np.full(T, 0.5 * W_cam, np.float32)
-    cy_t = z["cam_cy"] if "cam_cy" in z.files else np.full(T, 0.5 * H_cam, np.float32)
-    f_t = z["cam_fx"] if "cam_fx" in z.files else np.full(T, 0.85 * max(W_cam, H_cam), np.float32)
+    cx_t = cx_raw if cx_raw is not None else np.full(T, 0.5 * W_cam, np.float32)
+    cy_t = cy_raw if cy_raw is not None else np.full(T, 0.5 * H_cam, np.float32)
+    f_t = fx_raw if fx_raw is not None else np.full(T, 0.85 * max(W_cam, H_cam), np.float32)
 
     resolved = find_default_checkpoint(ckpt_path) if auto_ckpt else (
         pathlib.Path(ckpt_path) if ckpt_path and pathlib.Path(ckpt_path).is_file() else None
@@ -441,19 +536,6 @@ def infer_on_arrays(
     else:
         model = FN.build_model(FN.DEFAULT["core"], FN.DEFAULT["img"]).to(device).eval()
 
-    files = set(z.files)
-    R_cw_seq, t_cw_seq = None, None
-    if {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= files:
-        R_hw = Rotation.from_rotvec(np.asarray(z["head_rot_world"], float)).as_matrix()
-        R_hc = Rotation.from_rotvec(np.asarray(z["head_rot_cam"], float)).as_matrix()
-        R_cw_seq = np.einsum("tij,tkj->tik", R_hc, R_hw)[:T]
-        t_hw = np.asarray(z["head_pos_world"], float)[:T]
-        t_hc = np.asarray(z["head_pos_cam"], float)[:T]
-        t_cw_seq = t_hc - np.einsum("tij,tj->ti", R_cw_seq, t_hw)
-    elif {"R_cw", "t_cw"} <= files:
-        R_cw_seq = np.asarray(z["R_cw"], float)[:T]
-        t_cw_seq = np.asarray(z["t_cw"], float)[:T]
-
     kin = Kin(template=template, device=device)
     if W_vid > 0.0 and H_vid > 0.0:
         est_w, est_h = max(64.0, W_vid), max(64.0, H_vid)
@@ -461,44 +543,20 @@ def infer_on_arrays(
         est_w = max(64.0, float(np.median(cx_t)) * 2.0)
         est_h = max(64.0, float(np.median(cy_t)) * 2.0)
 
-    # Volitelné siluetové dotažení (Kolo 2a/2b): priorita 1 = cache (`masks.npz`), priorita 2 = ONNX fallback pro vzorkované snímky
+    is_cnn_model = str(getattr(model, "variant", {}).get("img", "vec")) == "cnn"
+    want_sil_refine = refine_steps > 0 and silhouette_steps > 0
     sil_masks: dict[int, np.ndarray] | None = None
     sil_scale = 1.0
     sil_mesh = None
-    if refine_steps > 0 and silhouette_steps > 0:
+    if want_sil_refine or is_cnn_model:
+        sil_masks, sil_scale = _load_clip_masks_from_cache(stem, fr, kp2d, sc, cache_dir=cache_dir)
+    if want_sil_refine:
         try:
             from avatar_one.sdk.body.mesh import Mesh
-            from avatar_one.sdk.perception.masks import extract_foreground_masks, filter_disconnected_by_pose, find_mask_cache
+            from avatar_one.sdk.perception.masks import extract_foreground_masks
 
-            mp = find_mask_cache(stem, cache_dir=cache_dir)
             rig_p = _find_coarse_rig()
             if rig_p is not None:
-                if mp is not None:
-                    with np.load(mp, allow_pickle=False) as mz:
-                        fr_m = mz["frame"].astype(int) if "frame" in mz.files else np.arange(len(mz["mask"]), dtype=int)
-                        m_arr = mz["mask"]
-                        sil_scale = float(mz["scale"]) if "scale" in mz.files else 1.0
-                        op = mp.with_name("outline.npz")
-                        if op.is_file():
-                            oz = np.load(op, allow_pickle=True)
-                            om = oz["mask"]
-                            if len(om) >= len(m_arr):
-                                om_sub = om[:len(m_arr)]
-                                rm_cov = float(m_arr.mean())
-                                om_cov = float(om_sub.mean())
-                                mode = str(oz["mode"].item()) if "mode" in oz.files else ""
-                                lo_r = 0.20 if mode in ("temporal", "stabilized", "repair") else 0.50
-                                hi_r = 1.65 if mode == "repair" else 1.50
-                                if 0.008 <= om_cov < 0.45 and (rm_cov <= 1e-6 or lo_r * rm_cov <= om_cov <= hi_r * rm_cov):
-                                    m_arr = om_sub
-                        ix_m = {int(f): i for i, f in enumerate(fr_m)}
-                        sil_masks = {}
-                        for ti, fi in enumerate(fr):
-                            if int(fi) in ix_m:
-                                mf = np.asarray(m_arr[ix_m[int(fi)]]) > 0
-                                mf = filter_disconnected_by_pose(mf, kp2d[ti], scale=sil_scale, score=sc[ti])
-                                sil_masks[int(fi)] = mf
-                # Pokud cache nepokrývá segment (např. 001-walk/0-89) a máme video, dopočítáme ONNX masky pro ~18 klíčových snímků
                 if (sil_masks is None or len(sil_masks) < max(2, min(8, T // 2))) and video_path and pathlib.Path(video_path).is_file():
                     n_samp = min(T, 18)
                     samp_idx = sorted({int(x) for x in np.linspace(0, T - 1, n_samp)})
@@ -513,8 +571,8 @@ def infer_on_arrays(
                         sil_scale = float(fg.scale)
                 if sil_masks and len(sil_masks) >= 2:
                     sil_mesh = Mesh.from_rig(rig_p, coarse=True, device=device)
-        except Exception:
-            sil_masks = None
+        except Exception as exc:
+            _LOG.warning("Failed to prepare silhouette refinement for %s: %s", stem, exc)
             sil_mesh = None
 
     progress_cb = on_progress
@@ -551,7 +609,8 @@ def infer_on_arrays(
                     on_progress(meta)
 
             progress_cb = _combined_progress
-        except Exception:
+        except Exception as exc:
+            _LOG.warning("Failed to initialize LiveIterVisualizer in %s: %s", live_dir, exc)
             progress_cb = on_progress
 
     mc = predict_clip(
@@ -566,6 +625,8 @@ def infer_on_arrays(
         video_path=video_path,
         kind=stem,
     )
+    if src_ground is not None:
+        mc.meta["source_ground"] = src_ground
     if resolved is not None:
         tag = "+sil" if mc.meta.get("silhouette_refined") else ""
         mc.solver = f"fitnet/{resolved.stem}+refine{tag}" if refine_steps > 0 else f"fitnet/{resolved.stem}"

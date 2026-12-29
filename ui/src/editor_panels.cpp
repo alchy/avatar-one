@@ -184,13 +184,18 @@ void drawStepContours(Ui& ui, Box box, bool busy, PanelContext& ctx) {
     if (ui.button("btn_build_mirror", "Build Orig + Mirror Loop").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
         ctx.loading_clip_label = sel->name + " (orig+mirror)";
         ctx.clearActivePreview();
-        ctx.startAction("export-preview", {
+        std::vector<std::string> args = {
             "export-preview",
             "--arrays", sel->arrays_path,
             "--with-mirror",
             "--avatar", ctx.current_avatar_id,
             "--out", ctx.preview_json_path,
-        });
+        };
+        if (ctx.head_mod != nullptr && !ctx.head_mod->activeBankDir().empty()) {
+            args.push_back("--head-bank");
+            args.push_back(ctx.head_mod->activeBankDir());
+        }
+        ctx.startAction("export-preview", args);
     }
 
     const Box c3 = drawGroupCard(
@@ -269,6 +274,25 @@ void drawStepMotionFit(Ui& ui, Box box, bool busy, PanelContext& ctx) {
         ctx.startAction("fit-motion", args);
     }
 
+    auto startPanelInfer = [&](const char* refine_steps) {
+        std::vector<std::string> args = {
+            "infer-nn", "--arrays", sel->arrays_path, "--refine", refine_steps, "--out", ctx.preview_json_path,
+        };
+        if (!sel->video_path.empty()) {
+            args.push_back("--video");
+            args.push_back(sel->video_path);
+        }
+        if (ctx.current_avatar_id != nullptr && ctx.current_avatar_id[0] != '\0') {
+            args.push_back("--avatar");
+            args.push_back(ctx.current_avatar_id);
+        }
+        if (ctx.head_mod != nullptr && !ctx.head_mod->activeBankDir().empty()) {
+            args.push_back("--head-bank");
+            args.push_back(ctx.head_mod->activeBankDir());
+        }
+        ctx.startAction("infer-nn", args);
+    };
+
     const Box c2 = drawGroupCard(
         ui, "card_mot_fn",
         "2. Rychlý 3D fit neuronovou sítí — FitNet",
@@ -276,17 +300,17 @@ void drawStepMotionFit(Ui& ui, Box box, bool busy, PanelContext& ctx) {
         {box.x, box.y + 88.f, box.w, 82.f});
     ui.place({c2.x, c2.y, b2, 26.f});
     if (ui.button("btn_wf_fn_fast", "FitNet Fast (0 IK)").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
-        ctx.startAction("infer-nn", {"infer-nn", "--arrays", sel->arrays_path, "--refine", "0", "--out", ctx.preview_json_path});
+        startPanelInfer("0");
     }
     ui.place({c2.x + b2 + 8.f, c2.y, b2, 26.f});
     if (ui.button("btn_wf_fn_ik", "FitNet + 35 IK Refine").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
-        ctx.startAction("infer-nn", {"infer-nn", "--arrays", sel->arrays_path, "--refine", "35", "--out", ctx.preview_json_path});
+        startPanelInfer("35");
     }
 
     const Box c3 = drawGroupCard(
         ui, "card_mot_body",
-        "3. Tvar a proporce postavy (délky kostí & šířka)",
-        "Přizpůsobí rozměry 3D těla konkrétní osobě ve videu. Výsledek zkontroluj v režimu Just Meshes / Wireframe.",
+        "3. Celková uniformní škála & gesta",
+        "Optimalizuje celkovou uniformní škálu 3D těla (proporce při NONUNIFORM_SHAPE=1) a extrahuje knihovnu gest.",
         {box.x, box.y + 176.f, box.w, 82.f});
     const float b3 = (c3.w - 12.f) / 3.f;
     ui.place({c3.x, c3.y, b3, 26.f});
@@ -383,7 +407,7 @@ void drawStepHeadUV(Ui& ui, Box box, bool busy, PanelContext& ctx) {
 
     const Box c1 = drawGroupCard(
         ui, "card_head_fit",
-        "3. Lokální fit hlavy a 3D náhled mimiky (fallback)",
+        "2. Lokální fit hlavy a 3D náhled mimiky (fallback)",
         "Volitelný lokální fit hlavy, pokud nechceš použít zapečenou banku z AvatarBanks výše.",
         {box.x, cur_y + 86.f, box.w, 80.f});
     const float b2 = (c1.w - 8.f) * 0.5f;
@@ -428,7 +452,7 @@ void drawStepHeadUV(Ui& ui, Box box, bool busy, PanelContext& ctx) {
 
     const Box c3 = drawGroupCard(
         ui, "card_head_insp",
-        "4. Inspekce hlavy v pravém okně",
+        "3. Inspekce hlavy v pravém okně",
         nullptr,
         {box.x, cur_y + 172.f, box.w, 84.f});
     const float b4 = (c3.w - 18.f) / 4.f;

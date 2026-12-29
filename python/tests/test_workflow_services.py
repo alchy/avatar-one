@@ -10,24 +10,41 @@ import cv2
 import numpy as np
 import pytest
 
+import avatar_one.sdk.workflow.services as wf_services
 from avatar_one.sdk.workflow.project import get_project
 from avatar_one.sdk.workflow.services import (
     BakeBodyConfig,
     ExportGlbConfig,
+    ExportPreviewConfig,
     FitBodyConfig,
+    FitHeadConfig,
+    FitHeadStitchConfig,
     FitMotionConfig,
     GenMotionConfig,
     ImportVideoConfig,
     InferNnConfig,
+    MotionMetricsConfig,
+    RenderHeadConfig,
+    RunBehaviorConfig,
+    RuntimeDemoConfig,
+    ScanClipsConfig,
     ServiceResult,
     TrainNnConfig,
     run_bake_body,
+    run_behavior_program,
     run_export_glb,
+    run_export_preview,
     run_fit_body,
+    run_fit_head,
+    run_fit_head_stitch,
     run_fit_motion,
     run_gen_motion,
     run_import_video,
     run_infer_nn,
+    run_motion_metrics,
+    run_render_head,
+    run_runtime_demo,
+    run_scan_clips,
     run_train_nn,
 )
 
@@ -53,10 +70,31 @@ def test_l5_workflow_and_web_file_line_limits_and_no_argparse_in_services() -> N
             if fp.is_relative_to(web_root) and n_lines > 350:
                 violations.append(f"{rel}: {n_lines} > 350 (web limit)")
 
-    for thin_cli in ("cli_fit.py", "cli_export.py", "cli_nn.py"):
-        n_cli = len((wf_root / thin_cli).read_text(encoding="utf-8").splitlines())
+    for thin_cli in (
+        "cli_fit.py",
+        "cli_export.py",
+        "cli_nn.py",
+        "cli_head.py",
+        "cli_runtime.py",
+        "cli_metrics.py",
+    ):
+        cli_fp = wf_root / thin_cli
+        assert cli_fp.is_file(), f"Chybí CLI adaptér sdk/workflow/{thin_cli}"
+        n_cli = len(cli_fp.read_text(encoding="utf-8").splitlines())
         if n_cli > 220:
             violations.append(f"sdk/workflow/{thin_cli}: {n_cli} > 220 (CLI adapter limit)")
+
+    for svc_mod in (
+        "head_service.py",
+        "head_stitch_service.py",
+        "runtime_service.py",
+        "metrics_service.py",
+    ):
+        svc_fp = svc_root / svc_mod
+        assert svc_fp.is_file(), f"Chybí služba sdk/workflow/services/{svc_mod}"
+        n_svc = len(svc_fp.read_text(encoding="utf-8").splitlines())
+        if n_svc > 350:
+            violations.append(f"sdk/workflow/services/{svc_mod}: {n_svc} > 350 (services limit)")
 
     n_ui = len((web_root / "ui.py").read_text(encoding="utf-8").splitlines())
     if n_ui > 280:
@@ -200,3 +238,54 @@ def test_nn_services_typed_api(tmp_path: pathlib.Path) -> None:
     gen_json = json.loads(gen_out.read_text(encoding="utf-8"))
     assert gen_json["format"] == "ithaca-preview/1"
     assert gen_json["n_frames"] == 12
+
+
+def test_head_runtime_and_metrics_services_exports_and_typed_api(tmp_path: pathlib.Path) -> None:
+    """Ověří re-exporty a typované volání `head_service`, `head_stitch_service`, `runtime_service`, `metrics_service`."""
+    from avatar_one.sdk.workflow.services import (
+        head_service,
+        head_stitch_service,
+        metrics_service,
+        runtime_service,
+    )
+
+    expected_exports = {
+        "FitHeadConfig": head_service.FitHeadConfig,
+        "RenderHeadConfig": head_service.RenderHeadConfig,
+        "FitHeadStitchConfig": head_stitch_service.FitHeadStitchConfig,
+        "ScanClipsConfig": runtime_service.ScanClipsConfig,
+        "ExportPreviewConfig": runtime_service.ExportPreviewConfig,
+        "RunBehaviorConfig": runtime_service.RunBehaviorConfig,
+        "RuntimeDemoConfig": runtime_service.RuntimeDemoConfig,
+        "MotionMetricsConfig": metrics_service.MotionMetricsConfig,
+        "run_fit_head": head_service.run_fit_head,
+        "run_render_head": head_service.run_render_head,
+        "run_fit_head_stitch": head_stitch_service.run_fit_head_stitch,
+        "run_scan_clips": runtime_service.run_scan_clips,
+        "run_export_preview": runtime_service.run_export_preview,
+        "run_behavior_program": runtime_service.run_behavior_program,
+        "run_runtime_demo": runtime_service.run_runtime_demo,
+        "run_motion_metrics": metrics_service.run_motion_metrics,
+    }
+    for sym, target in expected_exports.items():
+        assert sym in wf_services.__all__, f"{sym} chybí v sdk.workflow.services.__all__"
+        assert getattr(wf_services, sym) is target
+
+    # Rychlý běh typovaných služeb v izolovaném tmp_path
+    scan_out = tmp_path / "clips_index.json"
+    res_scan = run_scan_clips(ScanClipsConfig(root=tmp_path, out=scan_out, repo=tmp_path))
+    assert res_scan.ok and scan_out.is_file()
+
+    res_rt = run_runtime_demo(RuntimeDemoConfig(frames=6, fps=30.0))
+    assert res_rt.ok and res_rt.metrics["frames"] == 6
+
+    mm_out = tmp_path / "metrics.json"
+    res_mm = run_motion_metrics(MotionMetricsConfig(existing=True, no_masks=True, out=mm_out, repo=tmp_path))
+    assert res_mm.ok and mm_out.is_file()
+    assert callable(run_fit_head) and callable(run_render_head) and callable(run_fit_head_stitch)
+    assert callable(run_export_preview) and callable(run_behavior_program)
+    assert ExportPreviewConfig is runtime_service.ExportPreviewConfig
+    assert RunBehaviorConfig is runtime_service.RunBehaviorConfig
+    assert FitHeadConfig is head_service.FitHeadConfig
+    assert RenderHeadConfig is head_service.RenderHeadConfig
+    assert FitHeadStitchConfig is head_stitch_service.FitHeadStitchConfig

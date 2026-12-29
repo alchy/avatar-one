@@ -1,4 +1,4 @@
-"""Read-only loader bank hlavy z `assets/default_head/` a `$AVATAR_BANKS_DIR` (fallback `$HOME/AvatarBanks`) podle `HEAD-IMPORTER.md`.
+"""Read-only loader bank hlavy z `assets/default_head/` a `$AVATAR_BANKS_DIR` (fallback `$HOME/AvatarBanks`, formát `ithaca-avatar-project` v2 / `ithaca-artifact` v1).
 
 Nikdy nehardcoduje čísla revizí (`r1`, `r9`) ani fixní počet vrcholů — vždy čte dynamicky z `files[]`
 v hlavičkách `*.artifact.json`.
@@ -87,7 +87,7 @@ def _find_neck_boundary_loop(positions: np.ndarray, triangles: np.ndarray) -> np
 
 
 def inspect_head_bank(bank_dir: pathlib.Path, *, is_default: bool = False) -> HeadBankInfo | None:
-    """Zkontroluje jednu složku banky hlavy podle `HEAD-IMPORTER.md`."""
+    """Zkontroluje jednu složku banky hlavy (`project.json` v2 + `head_shape.artifact.json`)."""
     bank_dir = pathlib.Path(bank_dir)
     proj_p = bank_dir / "project.json"
     head_p = bank_dir / "head_fit" / "head_shape.artifact.json"

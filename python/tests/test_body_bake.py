@@ -6,6 +6,7 @@ import pathlib
 
 import cv2
 import numpy as np
+import pytest
 
 from avatar_one.sdk.core.camera import Camera
 from avatar_one.sdk.core.motion import MotionClip
@@ -20,7 +21,7 @@ from avatar_one.sdk.runtime.preview import _find_base_rig
 def test_bake_and_render_textured_dqs_body(tmp_path: pathlib.Path):
     rig = _find_base_rig()
     if rig is None:
-        return  # V prostředí bez base_rig.npz přeskočit
+        pytest.skip("base_rig.npz není v prostředí k dispozici")
     T = 2
     q = np.zeros((T, 40), dtype=np.float32)
     rp = np.tile(np.array([0.0, 0.0, 3.2], dtype=np.float32), (T, 1))
@@ -58,7 +59,7 @@ def test_bake_and_render_textured_dqs_body(tmp_path: pathlib.Path):
 def test_bake_preserves_white_clothing_with_fg_mask():
     rig = _find_base_rig()
     if rig is None:
-        return
+        pytest.skip("base_rig.npz není v prostředí k dispozici")
     T = 2
     q = np.zeros((T, 40), dtype=np.float32)
     rp = np.tile(np.array([0.0, 0.0, 3.2], dtype=np.float32), (T, 1))

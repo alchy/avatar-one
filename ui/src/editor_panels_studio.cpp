@@ -4,6 +4,7 @@
 #include "avatar_one/editor_panels.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -113,17 +114,54 @@ void drawGestureController(Ui& ui, Box box, bool busy, PanelContext& ctx) {
     y += 30.f;
 
     if (!ctx.gestures.items.empty()) {
+        auto resolveGestureFrames = [&](const ExtractedGesture& g, int& s_out, int& e_out) {
+            const int n_fr = ctx.preview_clip.frameCount();
+            if (n_fr <= 1) {
+                s_out = 0;
+                e_out = 0;
+                return;
+            }
+            int s_local = g.start_frame;
+            int e_local = g.end_frame;
+            const int base_f = ctx.preview_clip.frames.front().source_frame;
+            const int last_f = ctx.preview_clip.frames.back().source_frame;
+            if ((s_local >= n_fr || e_local >= n_fr) && last_f > base_f &&
+                g.start_frame >= base_f && g.start_frame <= last_f) {
+                s_local = 0;
+                e_local = n_fr - 1;
+                for (int t = 0; t < n_fr; ++t) {
+                    const int sf = ctx.preview_clip.frames[static_cast<size_t>(t)].source_frame;
+                    if (sf <= g.start_frame) s_local = t;
+                    if (sf <= g.end_frame) e_local = t;
+                }
+            } else if (e_local >= n_fr && g.t_end_s > 0.f && ctx.preview_clip.fps > 0.f) {
+                s_local = static_cast<int>(std::lround(g.t_start_s * ctx.preview_clip.fps));
+                e_local = static_cast<int>(std::lround(g.t_end_s * ctx.preview_clip.fps));
+            } else if (s_local >= n_fr) {
+                const int span = std::clamp(g.end_frame - g.start_frame, 1, n_fr - 1);
+                s_local = g.start_frame % std::max(1, n_fr - span);
+                e_local = s_local + span;
+            }
+            s_out = std::clamp(s_local, 0, n_fr - 1);
+            e_out = std::clamp(std::max(e_local, s_out + 1), s_out, n_fr - 1);
+        };
+
         const size_t max_show = std::min<size_t>(ctx.gestures.items.size(), 4);
         const float gw = (box.w - 6.f * static_cast<float>(max_show - 1)) / static_cast<float>(max_show);
         for (size_t i = 0; i < max_show; ++i) {
             const auto& g = ctx.gestures.items[i];
+            int s_local = g.start_frame;
+            int e_local = g.end_frame;
+            if (!ctx.preview_clip.empty()) {
+                resolveGestureFrames(g, s_local, e_local);
+            }
             char gid[32];
             char glbl[64];
             std::snprintf(gid, sizeof(gid), "eg_%zu", i);
-            std::snprintf(glbl, sizeof(glbl), "%s [%d-%d]", g.name.c_str(), g.start_frame, g.end_frame);
+            std::snprintf(glbl, sizeof(glbl), "%s [%d-%d]", g.name.c_str(), s_local, e_local);
             ui.place({box.x + static_cast<float>(i) * (gw + 6.f), y, gw, 24.f});
             if (ui.button(gid, glbl).clicked && !ctx.preview_clip.empty()) {
-                ctx.playback.playRange(g.start_frame, g.end_frame, ctx.preview_clip);
+                ctx.playback.playRange(s_local, e_local, ctx.preview_clip);
             }
         }
     }
@@ -158,7 +196,20 @@ void drawStepTrainRL(Ui& ui, Box box, bool busy, PanelContext& ctx) {
     }
     ui.place({c1.x + b2 + 8.f, c1.y, b2, 26.f});
     if (ui.button("btn_infer_nn", "Otestovat FitNet na klipu -> 3D").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
-        ctx.startAction("infer-nn", {"infer-nn", "--arrays", sel->arrays_path, "--out", ctx.preview_json_path});
+        std::vector<std::string> args = {"infer-nn", "--arrays", sel->arrays_path, "--out", ctx.preview_json_path};
+        if (!sel->video_path.empty()) {
+            args.push_back("--video");
+            args.push_back(sel->video_path);
+        }
+        if (ctx.current_avatar_id != nullptr && ctx.current_avatar_id[0] != '\0') {
+            args.push_back("--avatar");
+            args.push_back(ctx.current_avatar_id);
+        }
+        if (ctx.head_mod != nullptr && !ctx.head_mod->activeBankDir().empty()) {
+            args.push_back("--head-bank");
+            args.push_back(ctx.head_mod->activeBankDir());
+        }
+        ctx.startAction("infer-nn", args);
     }
 
     const Box c2 = drawGroupCard(
@@ -174,7 +225,7 @@ void drawStepTrainRL(Ui& ui, Box box, bool busy, PanelContext& ctx) {
         });
     }
     ui.place({c2.x + b2 + 8.f, c2.y, b2, 26.f});
-    if (ui.button("btn_cmp_st", "Načíst uložený ST/1 fit").clicked && !busy) {
+    if (ui.button("btn_cmp_st", "Načíst ST/1 / Fit Body (Celková uniformní škála & gesta)").clicked && !busy) {
         ctx.preview_json_path = resolveOutPath(ctx.repo_root, "data/derived/editor/preview_frames.json");
         ctx.preview_mesh_bin_path = resolveOutPath(ctx.repo_root, "data/derived/editor/preview_mesh.bin");
         ctx.preview_mesh_json_path = resolveOutPath(ctx.repo_root, "data/derived/editor/preview_mesh.json");
@@ -184,15 +235,11 @@ void drawStepTrainRL(Ui& ui, Box box, bool busy, PanelContext& ctx) {
     const Box c3 = drawGroupCard(
         ui, "card_tr_rl",
         "3. Fyzikální RL chůze s 20 pseudo-svaly + prodloužená CoM spline",
-        "Učí síly 20 svalů tak, aby avatar pokračoval po CoM dráze bez pádu a skluzu (ukládá zvlášť do preview_muscle_rl).",
+        "Učí síly 20 svalů tak, aby avatar pokračoval po CoM dráze bez pádu a skluzu (izolováno v muscle_rl/preview.json).",
         {box.x, box.y + 176.f, box.w, 82.f});
-    const std::string rl_out = resolveOutPath(ctx.repo_root, "data/derived/editor/preview_muscle_rl.json");
+    const std::string rl_out = resolveOutPath(ctx.repo_root, "data/derived/editor/muscle_rl/preview.json");
     ui.place({c3.x, c3.y, b2, 26.f});
     if (ui.button("btn_rl_80", "Train Muscle RL (40 epizod)").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
-        ctx.preview_json_path = rl_out;
-        const auto rl_dir = std::filesystem::path(rl_out).parent_path();
-        ctx.preview_mesh_bin_path = (rl_dir / "preview_mesh.bin").string();
-        ctx.preview_mesh_json_path = (rl_dir / "preview_mesh.json").string();
         ctx.startAction("train-muscle-rl", {
             "train-muscle-rl",
             "--arrays", sel->arrays_path,
@@ -203,10 +250,6 @@ void drawStepTrainRL(Ui& ui, Box box, bool busy, PanelContext& ctx) {
     }
     ui.place({c3.x + b2 + 8.f, c3.y, b2, 26.f});
     if (ui.button("btn_rl_160", "Train Muscle RL (120 epizod)").clicked && !busy && sel != nullptr && !sel->arrays_path.empty()) {
-        ctx.preview_json_path = rl_out;
-        const auto rl_dir = std::filesystem::path(rl_out).parent_path();
-        ctx.preview_mesh_bin_path = (rl_dir / "preview_mesh.bin").string();
-        ctx.preview_mesh_json_path = (rl_dir / "preview_mesh.json").string();
         ctx.startAction("train-muscle-rl", {
             "train-muscle-rl",
             "--arrays", sel->arrays_path,

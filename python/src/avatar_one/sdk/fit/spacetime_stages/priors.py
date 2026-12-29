@@ -306,6 +306,7 @@ class SpaceTimeConfig:
     torso_dof_smooth: float = 2.6  # násobek úhlového vyhlazení pro páteř/trup (proti neklidnému stání)
     still_boost: float = 5.0     # zesílení vyhlazení v klidových snímcích (nízký tok / statické stání)
     fit_proportions: bool = False  # sdílená optimalizace proporcí (ramena + končetiny) přes celý klip
+    force_proportions: bool = False  # vynutit optimalizaci proporcí i bez AVATAR_ONE_NONUNIFORM_SHAPE=1
     w_prop_prior: float = 0.10   # Vitruviánský prior délek kostí kolem 1,0 (σ ~ 12 %)
     lm_init: float = 1e-2
     tol: float = 1e-5

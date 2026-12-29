@@ -26,7 +26,7 @@ from avatar_one.sdk.fit.head.multiview_lm import (
     _project_head_points,
     fit_head_multiview,
 )
-from avatar_one.sdk.head.bank import HeadPoseTrack
+from avatar_one.sdk.core.head_bank import HeadPoseTrack
 from avatar_one.sdk.head.basis import AnchorSpec, HeadDeformBasis
 from avatar_one.sdk.head.direct_bake import (
     DirectBakeResult,
@@ -56,6 +56,65 @@ class TurnaroundClipData:
     yaw_deg: np.ndarray         # (T,) float64 approximate head yaw in degrees
 
 
+def _derive_head_poses_from_kinematics(z, files: set[str], n_frames: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Derive `(head_pos_cam, head_rot_cam, head_pos_world, head_rot_world)` via `Kin` FK when missing in `.arrays.npz`."""
+    import torch
+    from avatar_one.sdk.body.kin import Kin
+
+    q_key = "q_fit" if "q_fit" in files else ("q_track" if "q_track" in files else ("q" if "q" in files else None))
+    if q_key is None:
+        return None
+    rp_key = (
+        "root_pos_fit" if (q_key == "q_fit" and "root_pos_fit" in files)
+        else ("root_pos_track" if "root_pos_track" in files else ("root_pos" if "root_pos" in files else None))
+    )
+    rr_key = (
+        "root_rot_fit" if (q_key == "q_fit" and "root_rot_fit" in files)
+        else ("root_rot_track" if "root_rot_track" in files else ("root_rot" if "root_rot" in files else None))
+    )
+    q_arr = np.asarray(z[q_key], dtype=np.float32)[:n_frames]
+    t_len = len(q_arr)
+    if t_len == 0:
+        return None
+    rp_arr = np.asarray(z[rp_key], dtype=np.float32)[:t_len] if rp_key else np.zeros((t_len, 3), dtype=np.float32)
+    rr_arr = np.asarray(z[rr_key], dtype=np.float32)[:t_len] if rr_key else np.zeros((t_len, 3), dtype=np.float32)
+
+    kin = Kin(device="cpu")
+    if "head" not in kin.seg_names:
+        return None
+    h_seg = kin.seg_names.index("head")
+    h_val = float(np.asarray(z["height"]).reshape(-1)[0]) if "height" in files else float(kin.t.default_height)
+
+    with torch.no_grad():
+        rt_mat = torch.as_tensor(Rotation.from_rotvec(rr_arr.astype(np.float64)).as_matrix(), dtype=torch.float32)
+        pt = torch.as_tensor(rp_arr, dtype=torch.float32)
+        qt = torch.as_tensor(q_arr, dtype=torch.float32)
+        ht = torch.full((t_len,), h_val, dtype=torch.float32)
+        rw, pw, _ = kin.fk(rt_mat, pt, qt, ht)
+
+    r_hw = rw[:, h_seg].cpu().numpy().astype(np.float64)
+    hpw = pw[:, h_seg].cpu().numpy().astype(np.float64)
+    hrw = Rotation.from_matrix(r_hw).as_rotvec()
+
+    if {"R_cw", "t_cw"} <= files:
+        r_cw = np.broadcast_to(np.asarray(z["R_cw"], dtype=np.float64), (t_len, 3, 3))
+        t_cw = np.broadcast_to(np.asarray(z["t_cw"], dtype=np.float64), (t_len, 3))
+        r_hc = np.einsum("tij,tjk->tik", r_cw, r_hw)
+        hpc = np.einsum("tij,tj->ti", r_cw, hpw) + t_cw
+    else:
+        g_r = np.asarray(z["ground_R"], dtype=np.float64) if "ground_R" in files else np.eye(3, dtype=np.float64)
+        g_sh = np.asarray(z["ground_shift"], dtype=np.float64) if "ground_shift" in files else np.zeros(3, dtype=np.float64)
+        g_d = float(np.asarray(z["ground_d"]).reshape(-1)[0]) if "ground_d" in files else 0.0
+        p_cw = (hpw + g_sh[None, :] - np.array([[0.0, g_d, 0.0]], dtype=np.float64)) @ g_r
+        r_cw_world = np.einsum("ji,tjk->tik", g_r, r_hw)
+        f_sdk = np.diag([-1.0, -1.0, 1.0])
+        hpc = p_cw @ f_sdk
+        r_hc = np.einsum("ij,tjk->tik", f_sdk, r_cw_world)
+
+    hrc = Rotation.from_matrix(r_hc).as_rotvec()
+    return hpc, hrc, hpw, hrw
+
+
 def load_turnaround_clip(meta_dir: str | pathlib.Path) -> TurnaroundClipData:
     """Load and merge all segments with 6-DOF head poses from avatar3/meta/<video>/segments/."""
     seg_dir = pathlib.Path(meta_dir) / "segments"
@@ -65,21 +124,46 @@ def load_turnaround_clip(meta_dir: str | pathlib.Path) -> TurnaroundClipData:
     by_frame: dict[int, tuple] = {}
     for npz_p in sorted(seg_dir.glob("*.arrays.npz")):
         with np.load(str(npz_p), allow_pickle=False) as z:
-            req = ("frame", "head_pos_cam", "head_rot_cam", "cam_fx", "cam_fy", "cam_cx", "cam_cy", "kp2d_det", "kp2d_det_score")
-            if not all(k in z for k in req):
+            files = set(z.files)
+            kp_key = "kp2d_det" if "kp2d_det" in files else ("kp2d" if "kp2d" in files else None)
+            if kp_key is None or "cam_fx" not in files:
                 continue
-            frames = np.asarray(z["frame"], dtype=np.int32).reshape(-1)
-            hpc = np.asarray(z["head_pos_cam"], dtype=np.float64)
-            hrc = np.asarray(z["head_rot_cam"], dtype=np.float64)
-            hpw = np.asarray(z["head_pos_world"], dtype=np.float64) if "head_pos_world" in z else np.zeros_like(hpc)
-            hrw = np.asarray(z["head_rot_world"], dtype=np.float64) if "head_rot_world" in z else np.zeros_like(hrc)
-            cfx = np.asarray(z["cam_fx"], dtype=np.float64).reshape(-1)
-            cfy = np.asarray(z["cam_fy"], dtype=np.float64).reshape(-1)
-            ccx = np.asarray(z["cam_cx"], dtype=np.float64).reshape(-1)
-            ccy = np.asarray(z["cam_cy"], dtype=np.float64).reshape(-1)
-            kp2 = np.asarray(z["kp2d_det"], dtype=np.float64)
-            kps = np.asarray(z["kp2d_det_score"], dtype=np.float64)
-            for i, fn in enumerate(frames):
+            kp2 = np.asarray(z[kp_key], dtype=np.float64)[..., :2]
+            t_len = len(kp2)
+            frames = (
+                np.asarray(z["frame"], dtype=np.int32).reshape(-1)
+                if "frame" in files else np.arange(t_len, dtype=np.int32)
+            )
+            kps = (
+                np.asarray(z["kp2d_det_score"], dtype=np.float64)
+                if "kp2d_det_score" in files else np.isfinite(kp2).all(axis=-1).astype(np.float64)
+            )
+            cfx = np.broadcast_to(np.asarray(z["cam_fx"], dtype=np.float64).reshape(-1), (len(frames),))
+            cfy = (
+                np.broadcast_to(np.asarray(z["cam_fy"], dtype=np.float64).reshape(-1), (len(frames),))
+                if "cam_fy" in files else cfx
+            )
+            ccx = (
+                np.broadcast_to(np.asarray(z["cam_cx"], dtype=np.float64).reshape(-1), (len(frames),))
+                if "cam_cx" in files else np.full(len(frames), 960.0, dtype=np.float64)
+            )
+            ccy = (
+                np.broadcast_to(np.asarray(z["cam_cy"], dtype=np.float64).reshape(-1), (len(frames),))
+                if "cam_cy" in files else np.full(len(frames), 540.0, dtype=np.float64)
+            )
+
+            if "head_pos_cam" in files and "head_rot_cam" in files:
+                hpc = np.asarray(z["head_pos_cam"], dtype=np.float64)
+                hrc = np.asarray(z["head_rot_cam"], dtype=np.float64)
+                hpw = np.asarray(z["head_pos_world"], dtype=np.float64) if "head_pos_world" in files else np.zeros_like(hpc)
+                hrw = np.asarray(z["head_rot_world"], dtype=np.float64) if "head_rot_world" in files else np.zeros_like(hrc)
+            else:
+                derived = _derive_head_poses_from_kinematics(z, files, len(frames))
+                if derived is None:
+                    continue
+                hpc, hrc, hpw, hrw = derived
+
+            for i, fn in enumerate(frames[: len(hpc)]):
                 if np.isfinite(hpc[i]).all() and np.isfinite(hrc[i]).all() and cfx[i] > 10.0:
                     by_frame[int(fn)] = (hpc[i], hrc[i], hpw[i], hrw[i], cfx[i], cfy[i], ccx[i], ccy[i], kp2[i], kps[i])
 
@@ -509,8 +593,10 @@ def load_head_template_obj(obj_path: str | pathlib.Path) -> tuple[np.ndarray, np
     if has_uv and uvs and len(tri_uvs) == len(tris):
         uv_table = np.asarray(uvs, dtype=np.float64)
         uv_arr = uv_table[np.asarray(tri_uvs, dtype=np.int32)]  # (M, 3, 2) per-corner UV
+    return pos, tri_arr, _derive_head_landmarks(pos), uv_arr
 
-    # Dynamically derive canonical facial landmarks from geometry (template-agnostic)
+def _derive_head_landmarks(pos: np.ndarray) -> dict[str, int]:
+    """Dynamically derive canonical facial landmarks from 3D head mesh geometry (template-agnostic)."""
     x, y, z = pos[:, 0], pos[:, 1], pos[:, 2]
     rx = max(float(x.max() - x.min()), 1e-4)
     ry = max(float(y.max() - y.min()), 1e-4)
@@ -520,14 +606,12 @@ def load_head_template_obj(obj_path: str | pathlib.Path) -> tuple[np.ndarray, np
     v_top = int(np.argmax(y))
     v_ear_l = int(np.argmax(x - 0.5 * np.abs(y)))
     v_ear_r = int(np.argmin(x + 0.5 * np.abs(y)))
-    # Approximate inner eye corners above nose tip and slightly lateral
     eye_y_target = float(y[v_nose]) + 0.14 * ry
     eye_z_target = float(z[v_nose]) - 0.08 * rz
     eye_x_off = 0.12 * rx
     v_eye_l = int(np.argmin((x - eye_x_off) ** 2 + (y - eye_y_target) ** 2 + (z - eye_z_target) ** 2))
     v_eye_r = int(np.argmin((x + eye_x_off) ** 2 + (y - eye_y_target) ** 2 + (z - eye_z_target) ** 2))
-
-    landmarks = {
+    return {
         "pronasale": v_nose,
         "vertex": v_top,
         "ear_l": v_ear_l,
@@ -535,42 +619,56 @@ def load_head_template_obj(obj_path: str | pathlib.Path) -> tuple[np.ndarray, np
         "endocanthion_l": v_eye_l,
         "endocanthion_r": v_eye_r,
     }
-    return pos, tri_arr, landmarks, uv_arr
 
 
 def resolve_default_head_template(repo_root: pathlib.Path) -> pathlib.Path | None:
-    """Locate an existing head_template.npz or auto-build and cache it from a real OBJ head mesh."""
+    """Locate an existing head_template.npz or auto-build and cache it from OBJ or bundled `assets/default_head`."""
     import json
-    from avatar_one.sdk.core.paths import env_file, head_template_obj_candidates
+    from avatar_one.sdk.core.paths import derived_dir, env_file, head_template_obj_candidates, models_dir
+    from avatar_one.sdk.head.loader import default_head_bank_dir, load_head_pack
 
     ep = env_file("AVATAR_ONE_HEAD_TEMPLATE")
     if ep is not None and ep.suffix.lower() == ".npz":
         return ep
 
-    cache_npz = repo_root / "data" / "derived" / "editor" / "head_template.npz"
+    cache_npz = derived_dir(repo_root) / "editor" / "head_template.npz"
     if cache_npz.is_file():
         return cache_npz
 
-    candidates_npz = [
-        repo_root / "data" / "models" / "head_template.npz",
-    ]
-    for p in candidates_npz:
-        if p.is_file():
-            return p
+    model_npz = models_dir(repo_root) / "head_template.npz"
+    if model_npz.is_file():
+        return model_npz
+
+    def _write_cache(pos: np.ndarray, tris: np.ndarray, lm: dict[str, int], uv: np.ndarray | None) -> pathlib.Path:
+        cache_npz.parent.mkdir(parents=True, exist_ok=True)
+        save_kw: dict = {
+            "positions": pos.astype(np.float32),
+            "triangles": tris.astype(np.int32),
+            "landmarks": np.array(json.dumps(lm)),
+        }
+        if uv is not None:
+            save_kw["uv"] = uv.astype(np.float32)
+        np.savez_compressed(str(cache_npz), **save_kw)
+        return cache_npz
 
     for obj_p in head_template_obj_candidates(repo_root):
         if obj_p.is_file():
             pos, tris, lm, uv = load_head_template_obj(obj_p)
-            cache_npz.parent.mkdir(parents=True, exist_ok=True)
-            save_kw: dict = {
-                "positions": pos.astype(np.float32),
-                "triangles": tris.astype(np.int32),
-                "landmarks": np.array(json.dumps(lm)),
-            }
-            if uv is not None:
-                save_kw["uv"] = uv.astype(np.float32)
-            np.savez_compressed(str(cache_npz), **save_kw)
-            return cache_npz
+            return _write_cache(pos, tris, lm, uv)
+
+    bank_cands = [default_head_bank_dir(repo_root)]
+    bundled_def = default_head_bank_dir()
+    if bundled_def not in bank_cands:
+        bank_cands.append(bundled_def)
+    for bdir in bank_cands:
+        if bdir.is_dir():
+            try:
+                pack = load_head_pack(bdir)
+            except FileNotFoundError:
+                continue
+            pos = np.asarray(pack.positions, dtype=np.float64)
+            lm = dict(pack.landmarks) if pack.landmarks else _derive_head_landmarks(pos)
+            return _write_cache(pos, np.asarray(pack.triangles, dtype=np.int32), lm, pack.uv_per_corner)
     return None
 
 

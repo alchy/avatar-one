@@ -11,12 +11,12 @@ import cv2
 import numpy as np
 
 from avatar_one.sdk.export.glb import export_mesh_glb
-from avatar_one.sdk.extract.video import (
+from avatar_one.sdk.head.fourier_graft import graft_head_to_body
+from avatar_one.sdk.perception.video import (
     clean_kp2d_teleports,
     estimate_camera_intrinsics,
     extract_video_segment,
 )
-from avatar_one.sdk.fit.head.graft import graft_head_to_body
 
 
 def _make_uv_sphere(cx: float, cy: float, cz: float, rx: float, ry: float, rz: float, n_lat: int = 12, n_lon: int = 20):

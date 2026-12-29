@@ -92,6 +92,7 @@ def smooth_clip_3d_joint_splines(
     lam_min: float = 0.04,
     lam_max: float = 22.0,
     sil_ref_change: float = 0.12,
+    template=None,
 ):
     """3D Joint-Space Spline Smoothing řízené konturovým videem + IK aplikace zpět na animaci:
 
@@ -117,7 +118,8 @@ def smooth_clip_3d_joint_splines(
     if T < 5:
         return clip, {"jitter_before_mm": 0.0, "jitter_after_mm": 0.0, "ik_err_mm": 0.0}
 
-    kin = Kin()
+    tpl = template
+    kin = Kin(template=tpl)
     kp_names = list(kin.kp_names)
     K = len(kp_names)
     kix = {n: i for i, n in enumerate(kp_names)}
@@ -263,8 +265,8 @@ def smooth_clip_3d_joint_splines(
         }
 
     # 4) Diferencovatelné 3D-joint IK: vycentrovaná báze (nulová bias chyba u okrajů pro nenulové root_pos!)
-    ik_stride = max(2, min(int(stride), 2))
-    B_ik = _bspline_basis(T, stride=ik_stride)
+    ik_stride = max(1, int(stride))
+    B_ik = torch.eye(T, dtype=torch.float32) if ik_stride == 1 else _bspline_basis(T, stride=ik_stride)
     q_mean = q0.mean(dim=0, keepdim=True)
     rp_mean = rp0.mean(dim=0, keepdim=True)
     q_ctrl = _fit_ctrl(B_ik, q0 - q_mean, lam=1e-4).detach().requires_grad_(True)
@@ -705,6 +707,7 @@ def refine_clip_physics(
             silhouette_masks=silhouette_masks,
             grays=grays,
             cams=cams,
+            template=template,
         )
         stats["joint_3d_jitter_before_mm"] = sp_stats["jitter_before_mm"]
         stats["joint_3d_jitter_after_mm"] = sp_stats["jitter_after_mm"]

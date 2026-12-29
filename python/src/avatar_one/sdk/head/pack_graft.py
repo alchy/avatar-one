@@ -1,4 +1,4 @@
-"""Proporční a topologické přišití `HeadPack` (`HEAD-IMPORTER.md`) na tělový mesh (`base_rig.npz`).
+"""Proporční a topologické přišití `HeadPack` (`ithaca-artifact` v1) na tělový mesh (`base_rig.npz` / `default_body_rig.npz`).
 
 Zajišťuje:
 1. Izotropní měřítko `s_head` (obličej se nikdy nedeformuje) s antropometrickou pojistkou
@@ -13,6 +13,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from avatar_one.sdk.head.basis import count_flipped_triangles
 from avatar_one.sdk.head.contract import HeadGraftReport, HeadPack
 from avatar_one.sdk.head.meridian_fairing import NeckFitParams, _remesh_and_smooth_neck_collar
 from avatar_one.sdk.head.neck_stitch import Attached, attach
@@ -87,13 +88,7 @@ def estimate_head_ratio_from_masks(gt_masks: list[np.ndarray] | None) -> float |
 
 
 def _count_flipped_triangles(v_before: np.ndarray, v_after: np.ndarray, triangles: np.ndarray) -> int:
-    n0 = np.cross(v_before[triangles[:, 1]] - v_before[triangles[:, 0]], v_before[triangles[:, 2]] - v_before[triangles[:, 0]])
-    n1 = np.cross(v_after[triangles[:, 1]] - v_after[triangles[:, 0]], v_after[triangles[:, 2]] - v_after[triangles[:, 0]])
-    dots = np.einsum("ij,ij->i", n0, n1)
-    l0 = np.linalg.norm(n0, axis=-1)
-    l1 = np.linalg.norm(n1, axis=-1)
-    valid = (l0 > 1e-10) & (l1 > 1e-10)
-    return int(np.sum(dots[valid] < 0.0))
+    return count_flipped_triangles(v_before, v_after, triangles)
 
 
 def graft_head_pack_to_body(

@@ -1,7 +1,7 @@
 """Direct multi-view UV texture baking from calibrated video frames (no legacy bank transfer).
 
 Uses `HeadPoseTrack` (OpenCV pinhole camera + 6-DOF head pose), z-buffer visibility,
-view-angle cosine^3 weighting, and robust Tukey biweight IRLS across views to produce
+view-angle cosine^3 weighting, and soft Gaussian outlier down-weighting with two-band fusion across views to produce
 clean UV albedo maps while preserving authentic subject eyebrows and suppressing occlusions.
 """
 
@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from avatar_one.sdk.head.bank import HeadPoseTrack
+from avatar_one.sdk.core.head_bank import HeadPoseTrack
 
 
 def _rasterize_cam_zbuf(
@@ -263,7 +263,7 @@ def bake_head_texture_direct(
     facing_power: float = 3.0,
     normalize_exposure: bool = True,
 ) -> DirectBakeResult:
-    """Directly bake a multi-view UV texture from calibrated video frames using Tukey IRLS."""
+    """Directly bake a multi-view UV texture from calibrated video frames with Gaussian outlier down-weighting and two-band fusion."""
     pos = np.asarray(positions, dtype=np.float64)
     tris = np.asarray(triangles, dtype=np.int32)
     uv_arr = np.asarray(uv, dtype=np.float64)

@@ -13,8 +13,10 @@ import json
 import time
 from dataclasses import dataclass, field
 
-INTENT_FORMAT = "ithaca-avatar-intent/1"
-PERCEPTION_FORMAT = "ithaca-avatar-perception/1"
+from avatar_one.sdk.contracts import AVATAR_INTENT_FORMAT, AVATAR_PERCEPTION_FORMAT
+
+INTENT_FORMAT = AVATAR_INTENT_FORMAT
+PERCEPTION_FORMAT = AVATAR_PERCEPTION_FORMAT
 
 
 @dataclass
@@ -42,7 +44,7 @@ class AvatarIntent:
 
     def to_dict(self) -> dict:
         return {
-            "format": INTENT_FORMAT,
+            "format": AVATAR_INTENT_FORMAT,
             "turn_id": self.turn_id, "ts_s": self.ts_s, "lang": self.lang, "world": self.world,
             "phase": self.phase, "stage_hint": self.stage_hint, "spoken_text": self.spoken_text,
             "stance": self.stance, "polarity": self.polarity, "gesture_hint": self.gesture_hint,
@@ -80,8 +82,18 @@ class AvatarPerception:
 
     def to_dict(self) -> dict:
         return {
-            "format": PERCEPTION_FORMAT,
+            "format": AVATAR_PERCEPTION_FORMAT,
             "ts_s": self.ts_s, "playback_event": self.playback_event, "turn_id": self.turn_id,
             "root_pos_m": self.root_pos_m, "head_pos_m": self.head_pos_m, "gaze_dir": self.gaze_dir,
             "active_action": self.active_action, "speaking": self.speaking, "meta": self.meta,
         }
+
+
+__all__ = [
+    "AVATAR_INTENT_FORMAT",
+    "AVATAR_PERCEPTION_FORMAT",
+    "AvatarIntent",
+    "AvatarPerception",
+    "INTENT_FORMAT",
+    "PERCEPTION_FORMAT",
+]

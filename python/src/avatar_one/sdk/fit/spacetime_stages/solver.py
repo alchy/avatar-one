@@ -6,6 +6,7 @@ import numpy as np
 from scipy import sparse
 from scipy.sparse.linalg import spsolve
 
+from avatar_one.sdk.body.constants import allow_nonuniform_body_shape
 from avatar_one.sdk.body.kinematic_model import KinematicModel, _so3_left_update
 from avatar_one.sdk.core import anatomy as anat_mod
 from avatar_one.sdk.core import collision as col_mod
@@ -243,8 +244,11 @@ def solve_spacetime(
 
     for it in range(cfg.max_iters):
         rebuilt = False
-        if cfg.fit_proportions and T >= 4 and it in (0, mid_iter):
-            tpl_new, proportions_opt = optimize_clip_proportions(
+        can_fit_prop = bool(cfg.fit_proportions) and (
+            allow_nonuniform_body_shape() or bool(getattr(cfg, "force_proportions", False))
+        )
+        if can_fit_prop and T >= 4 and it in (0, mid_iter):
+            cur_tpl, proportions_opt = optimize_clip_proportions(
                 template,
                 root_pos,
                 root_rot,
@@ -257,7 +261,11 @@ def solve_spacetime(
                 huber_kp=cfg.huber_kp,
                 w_prior=cfg.w_prop_prior,
             )
-            km = KinematicModel(tpl_new)
+            km = KinematicModel(cur_tpl)
+            ctx.anat = anat_mod.Anatomy(cur_tpl, q_rest=q_rest)
+            ctx.col = col_mod.Collider(
+                cur_tpl, Pose(q=np.zeros(km.n_dof) if q_rest is None else q_rest, height=height)
+            )
             rebuilt = True
         if auto_contacts and it == mid_iter:
             contacts = _detect_contacts(km, root_pos, root_rot, q)

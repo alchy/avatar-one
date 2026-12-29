@@ -8,7 +8,7 @@ from scipy.spatial.transform import Rotation
 
 from avatar_one.sdk.nn import model as FN
 from avatar_one.sdk.nn.anchor_propagate import _eval_per_frame_loss, bidirectional_anchor_warmstart
-from avatar_one.sdk.nn.kin import Kin
+from avatar_one.sdk.body.kin import Kin
 from avatar_one.sdk.nn.refine import refine_segment, solve_root_ls
 
 

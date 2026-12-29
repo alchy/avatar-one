@@ -29,7 +29,7 @@ from avatar_one.sdk.nn.foot_turn_anchors import (
     resolve_floor_gate,
     yaw_rate_and_accel_loss,
 )
-from avatar_one.sdk.nn.kin import Kin
+from avatar_one.sdk.body.kin import Kin
 from avatar_one.sdk.nn.refine import clean_detections, refine_segment
 from avatar_one.sdk.nn.yaw_explore import YawExploreConfig
 

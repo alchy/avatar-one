@@ -1,4 +1,4 @@
-"""Vrstva 1 – kanonický rámec (docs/VRSTVY.md §1).
+"""L0 kanonický souřadný rámec (docs/ARCHITECTURE.md §1).
 
 Jednotky SI: metr, radián, kilogram, sekunda, newton.
 

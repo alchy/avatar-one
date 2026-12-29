@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from avatar_one.sdk.nn.masks import filter_disconnected_by_pose
+from avatar_one.sdk.perception.masks import filter_disconnected_by_pose
 
 
 def test_filter_disconnected_by_pose_removes_background_blob() -> None:
@@ -41,7 +41,7 @@ def test_filter_disconnected_by_pose_single_component_unchanged() -> None:
 
 
 def test_complete_mask_missing_limbs_restores_missed_arm_and_zero_regression() -> None:
-    from avatar_one.sdk.nn.masks import complete_mask_missing_limbs
+    from avatar_one.sdk.perception.masks import complete_mask_missing_limbs
 
     mask = np.zeros((200, 200), dtype=bool)
     mask[40:170, 85:115] = True  # trup + nohy, ale levá rozpažená paže (vpravo v obraze) chybí!

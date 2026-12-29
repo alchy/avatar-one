@@ -14,7 +14,7 @@ from urllib.request import Request, urlopen
 import pytest
 
 from avatar_one.web import collect_status, create_server
-from avatar_one.web.jobs import JobManager, WorkflowJob
+from avatar_one.web.jobs import VALID_STEPS, JobManager, WorkflowJob
 from avatar_one.web.ui import render_studio_html
 
 
@@ -30,8 +30,11 @@ def test_web_studio_endpoints():
             assert r.status == 200
             html = r.read().decode("utf-8")
             assert "Avatar One Studio" in html
-            assert "127.0.0.1:8775" in html
+            assert ":8775" not in html
+            assert ":8765" not in html
             assert "Workflow (Video" in html
+            assert "infer-nn" in html
+            assert "motion-metrics" in html
 
         with urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as r:
             assert r.status == 200
@@ -86,13 +89,19 @@ def test_web_studio_endpoints():
 
 
 def test_ui_html_fixes():
-    """Verify Head filter category, XSS escaping helper, outputs container, and no 80-clip truncation."""
+    """Verify Head filter, XSS escaping, no dead :8775/:8765 sibling links, and infer-nn/motion-metrics buttons."""
     html = render_studio_html()
+    assert ":8775" not in html
+    assert ":8765" not in html
     assert "setClipCat('face_head')" in html
     assert "head_turnaround" not in html
     assert "function escHtml(" in html
     assert "CLIPS.slice(0, 80)" not in html
     assert 'id="wf-outputs"' in html
+    assert "runAction('infer-nn'" in html
+    assert "runAction('motion-metrics'" in html
+    assert 'value="infer-nn"' in html
+    assert 'value="motion-metrics"' in html
 
 
 def test_job_manager_prerequisites_and_export_glb_texture():
@@ -101,7 +110,8 @@ def test_job_manager_prerequisites_and_export_glb_texture():
         tmp_repo = pathlib.Path(td)
         mgr = JobManager(tmp_repo)
 
-        for step in ("fit-motion", "fit-body", "bake-body"):
+        assert "infer-nn" in VALID_STEPS and "motion-metrics" in VALID_STEPS
+        for step in ("fit-motion", "infer-nn", "motion-metrics", "fit-body", "bake-body"):
             with pytest.raises(ValueError, match="arrays_path"):
                 mgr.start_pipeline(steps=[step])
 
@@ -126,6 +136,18 @@ def test_job_manager_prerequisites_and_export_glb_texture():
         cmd_preset = mgr._build_step_cmd(job, "export-glb", max_frames=90, avatar="102")
         assert str(uv_path) not in cmd_preset
         assert "102" in cmd_preset
+
+        job_arr = WorkflowJob(
+            id="test2",
+            video_path="/tmp/demo.mp4",
+            arrays_path="/tmp/0-59.arrays.npz",
+            meta_dir="/tmp/meta",
+            steps=["infer-nn", "motion-metrics"],
+        )
+        cmd_inf = mgr._build_step_cmd(job_arr, "infer-nn", max_frames=90, avatar="101")
+        assert "infer-nn" in cmd_inf and "/tmp/0-59.arrays.npz" in cmd_inf
+        cmd_mm = mgr._build_step_cmd(job_arr, "motion-metrics", max_frames=90, avatar="")
+        assert "motion-metrics" in cmd_mm and "/tmp/0-59.arrays.npz" in cmd_mm
 
 
 def test_upload_rejects_truncated_and_action_returns_409_when_busy():

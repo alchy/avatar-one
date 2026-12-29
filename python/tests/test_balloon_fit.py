@@ -8,7 +8,7 @@ from scipy.spatial.transform import Rotation
 
 from avatar_one.sdk.nn import model as FN
 from avatar_one.sdk.nn.balloon_fit import BalloonConfig, balloon_fit_frame, detect_scene_guards
-from avatar_one.sdk.nn.kin import Kin
+from avatar_one.sdk.body.kin import Kin
 
 
 def _make_standing_frame(kin: Kin):

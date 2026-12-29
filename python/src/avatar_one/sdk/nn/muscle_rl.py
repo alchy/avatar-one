@@ -1,4 +1,4 @@
-"""Fyzikální simulátor chůze s pseudo-svalstvem (síly mezi páry 3D bodů) + Reinforcement Learning (REINFORCE/PPO).
+"""Fyzikální simulátor chůze s pseudo-svalstvem (síly mezi páry 3D bodů) + Evolution Strategies policy search.
 
 Na základě naučeného referenčního klipu (`MotionClip`, např. `001-walk/1095-1155`):
   1. Definujeme 20 anatomických pseudo-svalů (tahové síly mezi páry 3D bodů: kyčle↔kolena, kolena↔kotníky,
@@ -7,9 +7,10 @@ Na základě naučeného referenčního klipu (`MotionClip`, např. `001-walk/10
        - gravitaci (9.81 m/s²) + obrácené kyvadlo trupu (`tau_grav = m*g*(com_xz - cop_xz)`),
        - pružinovo-tlumicí kontakt chodidel se zemí + Coulombovo tření,
        - svalové síly `F_m = a_m * F_max * f_L(L_m) * f_V(dL_m)` přenesené na klouby a dopředný impuls kroku.
-  3. RL policy (`MusclePolicyNet`) se učí aktivace pseudo-svalů `a_t ∈ [0, 1]^M` tak, aby avatar:
-       - **nespadl** (`pelvis_y >= 0.55 m`, `|pitch| < 42°`, `|roll| < 42°`),
-       - **šel dál vpřed** (i za délku vstupního klipu, periodické navázání chůze!),
+  3. Antithetic Evolution Strategies policy search (`MusclePolicyNet`) hledá parametry aktivací pseudo-svalů
+     `a_t ∈ [0, 1]^M` + balančních momentů tak, aby avatar:
+       - **nespadl** (`pelvis_y >= 0.60 * y_pelvis_stand`, `|pitch| < 38°`, `|roll| < 38°`),
+       - **šel dál vpřed** (i za délku vstupního klipu, periodické navázání chůze po prodloužené CoM spline!),
        - šetřil svalovou energií a držel styl referenční chůze.
 """
 
@@ -261,8 +262,6 @@ class MuscleWalkEnv:
         hr = float(q_err[self.dix["hip_flexion_r"]]) if "hip_flexion_r" in self.dix else 0.0
         kl = float(q_err[self.dix["knee_flexion_l"]]) if "knee_flexion_l" in self.dix else 0.0
         kr = float(q_err[self.dix["knee_flexion_r"]]) if "knee_flexion_r" in self.dix else 0.0
-        lb = float(self.q[self.dix["lumbar_bend"]]) if "lumbar_bend" in self.dix else 0.0
-        lf = float(self.q[self.dix["lumbar_flexion"]]) if "lumbar_flexion" in self.dix else 0.0
 
         return np.array([
             self.rp[1] - self.y_root_stand,

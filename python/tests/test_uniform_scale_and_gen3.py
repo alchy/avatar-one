@@ -7,6 +7,7 @@ import pathlib
 
 import cv2
 import numpy as np
+import pytest
 import torch
 from scipy.spatial.transform import Rotation
 
@@ -26,7 +27,8 @@ from avatar_one.sdk.runtime.preview import _find_body_rig
 def test_fit_dqs_body_shape_lock_shape_only_optimizes_uniform_scale():
     """Při `lock_shape=True` zůstávají všechny kosti i obvody přesně 1.0 a mění se jen celková škála."""
     rig_p = _find_body_rig()
-    assert rig_p is not None
+    if rig_p is None:
+        pytest.skip("Chybí výchozí rig těla (default_body_rig.npz / base_rig.npz)")
     mesh = Mesh.from_rig(rig_p, coarse=True, device="cpu")
     t_len = 3
     q = np.zeros((t_len, 40), dtype=np.float32)

@@ -2,7 +2,8 @@
 # Search order:
 #   1. -DITHACA_LIB_DIR=<path>
 #   2. $ENV{ITHACA_LIB_DIR}
-#   3. ~/Projects/ithaca-lib
+#   3. Sibling ../../../ithaca-lib (next to avatar-one)
+#   4. ~/Projects/ithaca-lib
 
 function(_avatar_one_ithaca_valid dir out_var)
     if(EXISTS "${dir}/CMakeLists.txt" AND EXISTS "${dir}/include/ithaca/core/version.h")
@@ -18,6 +19,7 @@ if(ITHACA_LIB_DIR)
 elseif(DEFINED ENV{ITHACA_LIB_DIR} AND NOT "$ENV{ITHACA_LIB_DIR}" STREQUAL "")
     list(APPEND _candidates "$ENV{ITHACA_LIB_DIR}")
 else()
+    list(APPEND _candidates "${CMAKE_CURRENT_LIST_DIR}/../../../ithaca-lib")
     if(WIN32)
         set(_home "$ENV{USERPROFILE}")
     else()

@@ -9,18 +9,19 @@ Pořadí 2 chodidel (`contact_feet`): [L, R] (0/1).
 
 from __future__ import annotations
 
-import json
 import os
 import pathlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy.spatial.transform import Rotation, Slerp
 
+from avatar_one.sdk.contracts import MOTION_CLIP_FORMAT
+
 from .kinematics import Pose, keypoints_batch
 from .species import Template
 
-FORMAT = "ithaca-motion-clip/1"
+FORMAT = MOTION_CLIP_FORMAT
 CONTACT_PTS = ("heel_l", "toe_l", "heel_r", "toe_r")
 
 
@@ -63,6 +64,33 @@ class MotionClip:
         rc = (Rotation.from_matrix(self.ground_R.T) * Rotation.from_rotvec(self.root_rot)).as_rotvec()
         return pc, rc
 
+    def has_ground_transform(self) -> bool:
+        """True, pokud klip nese netriviální transformaci podlahy (`ground_R`, `ground_shift`, `ground_d`)."""
+        return (
+            not np.allclose(self.ground_R, np.eye(3), atol=1e-5)
+            or not np.allclose(self.ground_shift, 0.0, atol=1e-5)
+            or abs(float(self.ground_d)) > 1e-5
+        )
+
+    def in_camera_or_world_frame(self, has_world_extrinsics: bool = False) -> "MotionClip":
+        """Vrátí `MotionClip` v rámu odpovídajícím extrinzice kamery.
+
+        Pokud kamera nemá plnou světovou extrinziku (`not has_world_extrinsics`) a klip má
+        netriviální transformaci podlahy, převede kořen přes `to_camera_frame()` do SDK kamery-světa;
+        jinak vrátí `self`.
+        """
+        if not has_world_extrinsics and self.has_ground_transform():
+            pc, rc = self.to_camera_frame()
+            return replace(
+                self,
+                root_pos=pc,
+                root_rot=rc,
+                ground_R=np.eye(3),
+                ground_shift=np.zeros(3),
+                ground_d=0.0,
+            )
+        return self
+
     def camera_ground_plane(self) -> tuple[np.ndarray, float]:
         """Rovina podlahy (normal, d) v rámu kamery-světa: n·p_c + d = 0."""
         g_n_c = self.ground_R.T @ np.array([0.0, 1.0, 0.0])
@@ -104,29 +132,98 @@ class MotionClip:
 
     @classmethod
     def from_clip_npz(cls, npz_path: pathlib.Path | str, prefer_fit: bool = False) -> "MotionClip":
-        """Načte klip z `_cache/<hash>/clips/<start>-<end>.npz`."""
-        d = np.load(npz_path, allow_pickle=False)
-        files = set(d.files)
-        use_fit = prefer_fit and "q_fit" in files and "root_pos_fit" in files and "root_rot_fit" in files
-        q = np.asarray(d["q_fit" if use_fit else "q"], float)
-        rp = np.asarray(d["root_pos_fit" if use_fit else "root_pos"], float)
-        rr = np.asarray(d["root_rot_fit" if use_fit else "root_rot"], float)
-        if "ground_R" in files:
-            Rg = np.asarray(d["ground_R"], float)
-        elif "ground_n" in files:
-            n = np.asarray(d["ground_n"], float)
-            Rg = _align(n / np.maximum(np.linalg.norm(n), 1e-9), np.array([0.0, 1.0, 0.0]))
-        else:
-            Rg = np.eye(3)
-        sh = np.asarray(d["ground_shift"], float) if "ground_shift" in files else np.zeros(3)
-        gd = float(d["ground_d"]) if "ground_d" in files else 0.0
-        solver = str(d["fit_solver"]) if (use_fit and "fit_solver" in files) else ("old_fit" if use_fit else "track")
-        c_pts = np.asarray(d["contact_pts_fit"], np.uint8) if (use_fit and "contact_pts_fit" in files) else None
-        c_feet = np.asarray(d["contact_feet_fit"], np.uint8) if (use_fit and "contact_feet_fit" in files) else None
+        """Načte klip z `_cache/<hash>/clips/<start>-<end>.npz` nebo `segments/<start>-<end>.arrays.npz`."""
+        with np.load(npz_path, allow_pickle=False) as d:
+            files = set(d.files)
+            use_fit = prefer_fit and "q_fit" in files and "root_pos_fit" in files and "root_rot_fit" in files
+            if use_fit:
+                q = np.asarray(d["q_fit"], float)
+            elif "q" in files:
+                q = np.asarray(d["q"], float)
+            elif "q_track" in files:
+                q = np.asarray(d["q_track"], float)
+            elif "q_fit" in files:
+                q = np.asarray(d["q_fit"], float)
+            else:
+                if "frames" in files:
+                    n_t = int(len(d["frames"]))
+                elif "frame" in files:
+                    n_t = int(len(d["frame"]))
+                elif "kp2d_det" in files:
+                    n_t = int(len(d["kp2d_det"]))
+                else:
+                    raise KeyError(f"Missing 'q'/'q_fit'/'q_track' and frame keys in {npz_path}")
+                q = np.zeros((n_t, 40), dtype=float)
+
+            if use_fit:
+                rp = np.asarray(d["root_pos_fit"], float)
+            elif "root_pos" in files:
+                rp = np.asarray(d["root_pos"], float)
+            elif "root_pos_fit" in files:
+                rp = np.asarray(d["root_pos_fit"], float)
+            else:
+                rp = np.tile(np.array([0.0, 0.0, 2.8], dtype=float), (len(q), 1))
+
+            if use_fit:
+                rr = np.asarray(d["root_rot_fit"], float)
+            elif "root_rot" in files:
+                rr = np.asarray(d["root_rot"], float)
+            elif "root_rot_fit" in files:
+                rr = np.asarray(d["root_rot_fit"], float)
+            else:
+                rr = np.zeros((len(q), 3), dtype=float)
+
+            if "frames" in files:
+                fr = np.asarray(d["frames"], int)
+            elif "frame" in files:
+                fr = np.asarray(d["frame"], int)
+            else:
+                fr = np.arange(len(q), dtype=int)
+
+            fps = float(np.asarray(d["fps"], float).reshape(-1)[0]) if "fps" in files else 30.0
+
+            height = 1.70
+            if "height" in files:
+                h_arr = np.asarray(d["height"], float).reshape(-1)
+                if len(h_arr) > 0 and np.isfinite(h_arr[0]) and float(h_arr[0]) > 0.3:
+                    height = float(h_arr[0])
+
+            if "ground_R" in files:
+                Rg = np.asarray(d["ground_R"], float)
+            elif "ground_n" in files:
+                n = np.asarray(d["ground_n"], float)
+                Rg = _align(n / np.maximum(np.linalg.norm(n), 1e-9), np.array([0.0, 1.0, 0.0]))
+            else:
+                Rg = np.eye(3)
+            sh = np.asarray(d["ground_shift"], float).reshape(3) if "ground_shift" in files else np.zeros(3)
+            gd = float(np.asarray(d["ground_d"], float).reshape(-1)[0]) if "ground_d" in files else 0.0
+
+            if use_fit:
+                solver = str(np.asarray(d["fit_solver"]).reshape(-1)[0]) if "fit_solver" in files else "old_fit"
+            elif "solver" in files:
+                solver = str(np.asarray(d["solver"]).reshape(-1)[0])
+            else:
+                solver = "track"
+
+            if use_fit and "contact_pts_fit" in files:
+                c_pts = np.asarray(d["contact_pts_fit"], np.uint8)
+            elif "contact_pts" in files:
+                c_pts = np.asarray(d["contact_pts"], np.uint8)
+            else:
+                c_pts = None
+
+            if use_fit and "contact_feet_fit" in files:
+                c_feet = np.asarray(d["contact_feet_fit"], np.uint8)
+            elif "contact_feet" in files:
+                c_feet = np.asarray(d["contact_feet"], np.uint8)
+            else:
+                c_feet = None
+
         return cls(
-            frames=np.asarray(d["frames"], int),
-            fps=float(d["fps"]) if "fps" in files else 30.0,
+            frames=fr,
+            fps=fps,
             q=q, root_pos=rp, root_rot=rr,
+            height=height,
             ground_R=Rg, ground_shift=sh, ground_d=gd,
             contact_pts=c_pts, contact_feet=c_feet, solver=solver,
         )
@@ -135,8 +232,8 @@ class MotionClip:
         """Atomicky zapíše fitnuté pózy (`q_fit`, `root_pos_fit`, `root_rot_fit`, kontakty, `fit_solver`)
         zpět do existujícího klipu `.npz` (s interpolací mezer, pokud byl klip podvzorkovaný)."""
         p = pathlib.Path(npz_path)
-        d = np.load(p, allow_pickle=False)
-        clip = {k: d[k] for k in d.files}
+        with np.load(p, allow_pickle=False) as d:
+            clip = {k: d[k] for k in d.files}
         fr_all = np.asarray(clip["frames"], int)
         # Interpolace z `self.frames` na všechny snímky `fr_all`
         if len(self.frames) == len(fr_all) and np.array_equal(self.frames, fr_all):
@@ -183,34 +280,34 @@ def load_a4_warm_start(
     p = pathlib.Path(nn_npz_path)
     if not p.exists():
         return None
-    d = np.load(p, allow_pickle=False)
-    files = set(d.files)
-    if "frame" not in files:
-        return None
-    fr_src = np.asarray(d["frame"], int)
-    if len(fr_src) < 2:
-        return None
+    with np.load(p, allow_pickle=False) as d:
+        files = set(d.files)
+        if "frame" not in files:
+            return None
+        fr_src = np.asarray(d["frame"], int)
+        if len(fr_src) < 2:
+            return None
 
-    if "q_ref" in files and "root_pos_ref" in files and "root_rot_ref" in files:
-        q_src = np.asarray(d["q_ref"], float)
-        rp_src = np.asarray(d["root_pos_ref"], float)
-        rr_src = np.asarray(d["root_rot_ref"], float)
-        source_tag = "a4_refined"
-    elif "q" in files and "root_pos" in files and "root_rot" in files:
-        q_all = np.asarray(d["q"], float)
-        rp_all = np.asarray(d["root_pos"], float)
-        rr_all = np.asarray(d["root_rot"], float)
-        if q_all.ndim == 3:
-            vyb = np.asarray(d["vyber"], int) if "vyber" in files else np.zeros(len(fr_src), int)
-            t_idx = np.arange(len(fr_src))
-            q_src = q_all[vyb, t_idx]
-            rp_src = rp_all[vyb, t_idx]
-            rr_src = rr_all[vyb, t_idx]
+        if "q_ref" in files and "root_pos_ref" in files and "root_rot_ref" in files:
+            q_src = np.asarray(d["q_ref"], float)
+            rp_src = np.asarray(d["root_pos_ref"], float)
+            rr_src = np.asarray(d["root_rot_ref"], float)
+            source_tag = "a4_refined"
+        elif "q" in files and "root_pos" in files and "root_rot" in files:
+            q_all = np.asarray(d["q"], float)
+            rp_all = np.asarray(d["root_pos"], float)
+            rr_all = np.asarray(d["root_rot"], float)
+            if q_all.ndim == 3:
+                vyb = np.asarray(d["vyber"], int) if "vyber" in files else np.zeros(len(fr_src), int)
+                t_idx = np.arange(len(fr_src))
+                q_src = q_all[vyb, t_idx]
+                rp_src = rp_all[vyb, t_idx]
+                rr_src = rr_all[vyb, t_idx]
+            else:
+                q_src, rp_src, rr_src = q_all, rp_all, rr_all
+            source_tag = "a4_viterbi"
         else:
-            q_src, rp_src, rr_src = q_all, rp_all, rr_all
-        source_tag = "a4_viterbi"
-    else:
-        return None
+            return None
 
     # Interpolace na požadované `target_frames`
     tf = np.asarray(target_frames, int)

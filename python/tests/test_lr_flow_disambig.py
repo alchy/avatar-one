@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import numpy as np
+import pytest
 import torch
 from scipy.spatial.transform import Rotation
 
+from avatar_one.sdk.body.kin import Kin
+from avatar_one.sdk.body.mesh import Mesh
 from avatar_one.sdk.nn import model as FN
 from avatar_one.sdk.nn.infer import _find_coarse_rig
-from avatar_one.sdk.nn.kin import Kin
 from avatar_one.sdk.nn.lr_flow_disambig import (
     _GROUP_LEGS,
     _triangle_groups,
@@ -16,7 +18,6 @@ from avatar_one.sdk.nn.lr_flow_disambig import (
     rasterize_mesh_flow,
     swap_limb_dofs,
 )
-from avatar_one.sdk.nn.mesh import Mesh
 
 
 def test_swap_limb_dofs_involution_and_disjoint() -> None:
@@ -64,7 +65,7 @@ def test_rasterize_mesh_flow_zbuffer_front_occludes_back() -> None:
 def test_disambiguate_lr_recovers_swapped_legs_and_skips_frontal() -> None:
     rig_p = _find_coarse_rig()
     if rig_p is None:
-        return
+        pytest.skip("Chybí výchozí rig těla pro DQS mesh")
 
     kin = Kin()
     mesh = Mesh.from_rig(rig_p, coarse=True, device="cpu")

@@ -62,6 +62,7 @@ def test_no_backward_layer_imports() -> None:
                 "avatar_one.sdk.nn",
                 "avatar_one.sdk.head_bridge",
                 "avatar_one.sdk.runtime",
+                "avatar_one.sdk.export",
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",
             ),
@@ -76,6 +77,7 @@ def test_no_backward_layer_imports() -> None:
                 "avatar_one.sdk.nn",
                 "avatar_one.sdk.head_bridge",
                 "avatar_one.sdk.runtime",
+                "avatar_one.sdk.export",
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",
             ),
@@ -89,6 +91,7 @@ def test_no_backward_layer_imports() -> None:
                 "avatar_one.sdk.nn",
                 "avatar_one.sdk.head_bridge",
                 "avatar_one.sdk.runtime",
+                "avatar_one.sdk.export",
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",
             ),
@@ -101,6 +104,7 @@ def test_no_backward_layer_imports() -> None:
                 "avatar_one.sdk.nn",
                 "avatar_one.sdk.head_bridge",
                 "avatar_one.sdk.runtime",
+                "avatar_one.sdk.export",
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",
             ),
@@ -112,6 +116,7 @@ def test_no_backward_layer_imports() -> None:
                 "avatar_one.sdk.nn",
                 "avatar_one.sdk.head_bridge",
                 "avatar_one.sdk.runtime",
+                "avatar_one.sdk.export",
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",
             ),
@@ -122,6 +127,7 @@ def test_no_backward_layer_imports() -> None:
                 "avatar_one.sdk.fit",
                 "avatar_one.sdk.head_bridge",
                 "avatar_one.sdk.runtime",
+                "avatar_one.sdk.export",
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",
             ),
@@ -132,6 +138,7 @@ def test_no_backward_layer_imports() -> None:
                 "avatar_one.sdk.nn",
                 "avatar_one.sdk.head_bridge",
                 "avatar_one.sdk.runtime",
+                "avatar_one.sdk.export",
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",
             ),
@@ -155,6 +162,7 @@ def test_no_backward_layer_imports() -> None:
                 "avatar_one.sdk.fit",
                 "avatar_one.sdk.nn",
                 "avatar_one.sdk.runtime",
+                "avatar_one.sdk.export",
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",
             ),
@@ -162,6 +170,7 @@ def test_no_backward_layer_imports() -> None:
         (
             PKG_ROOT / "sdk" / "runtime",
             (
+                "avatar_one.sdk.export",
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",
             ),
@@ -169,6 +178,8 @@ def test_no_backward_layer_imports() -> None:
         (
             PKG_ROOT / "sdk" / "export",
             (
+                "avatar_one.sdk.fit",
+                "avatar_one.sdk.nn",
                 "avatar_one.sdk.workflow",
                 "avatar_one.web",
             ),
@@ -327,6 +338,8 @@ def test_body_and_physics_layer_shims_backward_compat() -> None:
 
 
 LEGACY_SHIM_MODULES: frozenset[str] = frozenset({
+    "avatar_one.sdk.body.assets",
+    "avatar_one.sdk.head.bank",
     "avatar_one.sdk.nn.kin",
     "avatar_one.sdk.nn.mesh",
     "avatar_one.sdk.nn.masks",
@@ -346,6 +359,15 @@ LEGACY_SHIM_MODULES: frozenset[str] = frozenset({
     "avatar_one.sdk.extract",
     "avatar_one.sdk.extract.video",
 })
+
+SHIM_COMPAT_TEST_FILES: frozenset[str] = frozenset({
+    "test_architecture.py",
+    "test_head_layer.py",
+    "test_perception_and_refine_layers.py",
+    "test_head_bridge.py",
+})
+
+MAX_TEST_FILE_LINES = 600
 
 
 def test_no_internal_shim_imports_in_production_code() -> None:
@@ -375,3 +397,34 @@ def test_no_internal_shim_imports_in_production_code() -> None:
                         if cand in LEGACY_SHIM_MODULES:
                             violations.append(f"{rel}:{node.lineno} from {node.module} import {alias.name}")
     assert not violations, f"Produkční kód stále importuje legacy shimy: {violations}"
+
+
+def test_no_shim_imports_in_non_compat_tests_and_test_line_budget() -> None:
+    """Běžné testy (mimo dedikované shim-compat testy) nesmí importovat legacy shimy a mají `< 600` řádků."""
+    tests_dir = REPO / "python" / "tests"
+    shim_violations: list[str] = []
+    line_violations: list[str] = []
+
+    for fp in sorted(tests_dir.glob("test_*.py")):
+        n_lines = len(fp.read_text(encoding="utf-8").splitlines())
+        if n_lines >= MAX_TEST_FILE_LINES:
+            line_violations.append(f"{fp.name}: {n_lines} řádků (limit < {MAX_TEST_FILE_LINES})")
+        if fp.name in SHIM_COMPAT_TEST_FILES:
+            continue
+        tree = ast.parse(fp.read_text(encoding="utf-8"), filename=str(fp))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in LEGACY_SHIM_MODULES:
+                        shim_violations.append(f"{fp.name}:{node.lineno} import {alias.name}")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module in LEGACY_SHIM_MODULES:
+                    shim_violations.append(f"{fp.name}:{node.lineno} from {node.module} import ...")
+                else:
+                    for alias in node.names:
+                        cand = f"{node.module}.{alias.name}"
+                        if cand in LEGACY_SHIM_MODULES:
+                            shim_violations.append(f"{fp.name}:{node.lineno} from {node.module} import {alias.name}")
+
+    assert not line_violations, f"Monolitické testovací soubory (>= {MAX_TEST_FILE_LINES} řádků): {line_violations}"
+    assert not shim_violations, f"Testy mimo SHIM_COMPAT_TEST_FILES importují legacy shimy: {shim_violations}"

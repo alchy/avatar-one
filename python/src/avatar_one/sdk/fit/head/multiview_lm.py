@@ -14,7 +14,7 @@ from scipy.ndimage import distance_transform_edt
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
-from avatar_one.sdk.head.bank import HeadPoseTrack
+from avatar_one.sdk.core.head_bank import HeadPoseTrack
 from avatar_one.sdk.head.basis import HeadDeformBasis, count_flipped_triangles
 
 

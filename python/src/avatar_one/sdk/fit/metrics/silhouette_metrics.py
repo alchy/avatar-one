@@ -180,13 +180,23 @@ def rasterize_pose_capsules(
     return canvas > 0
 
 
-def _lookup_mask(container, t_idx: int, frame_id: int) -> np.ndarray | None:
+def _dict_has_sequential_indices(d: dict, n_total: int | None = None) -> bool:
+    """True only when dict keys are dense `0..N-1` sequential indices (not sparse frame numbers)."""
+    if not d:
+        return False
+    n = len(d) if n_total is None else int(n_total)
+    if len(d) != n:
+        return False
+    return all(k in d for k in range(n))
+
+
+def _lookup_mask(container, t_idx: int, frame_id: int, n_total: int | None = None) -> np.ndarray | None:
     if container is None:
         return None
     if isinstance(container, dict):
         if frame_id in container:
             return container[frame_id]
-        if t_idx in container:
+        if t_idx in container and _dict_has_sequential_indices(container, n_total):
             return container[t_idx]
         return None
     arr = np.asarray(container) if isinstance(container, np.ndarray) else None
@@ -208,6 +218,29 @@ def rasterize_clip_silhouettes(
     faces: np.ndarray | None = None,
 ) -> dict[int, np.ndarray]:
     """Vyrasterizuje 2D siluety avatara pro snímky pokryté `masks` (DQS mesh přes `dqs_raster` nebo kapsle)."""
+    cam_seq = [cameras] if isinstance(cameras, Camera) else (list(cameras) if cameras is not None else [])
+    has_ground = (
+        not np.allclose(clip.ground_R, np.eye(3), atol=1e-5)
+        or not np.allclose(clip.ground_shift, 0.0, atol=1e-5)
+        or abs(float(clip.ground_d)) > 1e-5
+    )
+    if has_ground and (not cam_seq or all(np.allclose(c.t, 0.0, atol=1e-5) for c in cam_seq)):
+        cam_res = clip.to_camera_frame()
+        if isinstance(cam_res, MotionClip):
+            clip = cam_res
+        else:
+            from dataclasses import replace
+
+            rp_c, rr_c = cam_res
+            clip = replace(
+                clip,
+                root_pos=rp_c,
+                root_rot=rr_c,
+                ground_R=np.eye(3),
+                ground_shift=np.zeros(3),
+                ground_d=0.0,
+            )
+
     out: dict[int, np.ndarray] = {}
     use_dqs = (
         vertices is not None
@@ -218,7 +251,7 @@ def rasterize_clip_silhouettes(
     f_arr = np.asarray(faces, dtype=np.int64) if use_dqs else None
     for t in range(clip.T):
         fi = int(clip.frames[t])
-        gt_m = _lookup_mask(masks, t, fi)
+        gt_m = _lookup_mask(masks, t, fi, n_total=clip.T)
         if gt_m is None:
             continue
         hm, wm = np.asarray(gt_m).shape[:2]
@@ -266,10 +299,11 @@ def evaluate_silhouette_sequence(
     else:
         fr_list = list(range(len(gt_masks)))
 
+    n_fr = len(fr_list)
     rows: list[dict[str, float]] = []
     for t_idx, fi in enumerate(fr_list):
-        mk = _lookup_mask(gt_masks, t_idx, fi)
-        av = _lookup_mask(proj_masks, t_idx, fi)
+        mk = _lookup_mask(gt_masks, t_idx, fi, n_total=n_fr)
+        av = _lookup_mask(proj_masks, t_idx, fi, n_total=n_fr)
         if mk is None or av is None:
             continue
         mk_b = np.asarray(mk) > 0

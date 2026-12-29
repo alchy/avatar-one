@@ -47,10 +47,31 @@ def bake_body_texture(
 ) -> BodyBakeResult:
     """Zapeče 1024×1024 (nebo 2048×2048) fotorealistickou UV texturu celého 3D těla z více pohledů videa.
 
-    Používá per-view barevnou/expoziční normalizaci, měkkou Tukey robustní fúzi proti stínům/vlasům/pozadí,
+    Používá per-view barevnou/expoziční normalizaci, měkkou gaussovskou robustní fúzi proti stínům/vlasům/pozadí,
     víceúrovňové pull-push doplnění nepokrytých oblastí a mip-safe dilataci UV ostrovů.
     """
     torch.set_num_threads(4)
+    has_ground = (
+        not np.allclose(clip.ground_R, np.eye(3), atol=1e-5)
+        or not np.allclose(clip.ground_shift, 0.0, atol=1e-5)
+        or abs(float(clip.ground_d)) > 1e-5
+    )
+    if has_ground and len(cams) > 0 and np.allclose(cams[0].t, 0.0, atol=1e-5):
+        cam_res = clip.to_camera_frame()
+        if isinstance(cam_res, MotionClip):
+            clip = cam_res
+        else:
+            from dataclasses import replace
+
+            rp_c, rr_c = cam_res
+            clip = replace(
+                clip,
+                root_pos=rp_c,
+                root_rot=rr_c,
+                ground_R=np.eye(3),
+                ground_shift=np.zeros(3),
+                ground_d=0.0,
+            )
     sanitize_fn = _resolve_facade_attr("sanitize_body_shape", _default_sanitize_body_shape)
     load_rig_fn = _resolve_facade_attr("_load_full_rig_and_uv", _default_load_rig_uv)
     rasterize_fn = _resolve_facade_attr("_rasterize_uv_atlas", _rasterize_uv_atlas)

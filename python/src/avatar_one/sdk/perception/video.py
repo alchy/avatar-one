@@ -22,42 +22,46 @@ from typing import Callable
 
 import cv2
 import numpy as np
+from scipy.spatial.transform import Rotation
 
 _LOG = logging.getLogger(__name__)
 N_DOF_DEFAULT = 40
+_PELVIS_HEIGHT_M = 0.92
+_HEAD_HEIGHT_M = 1.52
 
 
-# Canonical 25 keypoint order matching templates/species/human-rig.json (and human-ragdoll.json)
+# Canonical 25 keypoint order matching templates/species/human-rig.json 1:1
 RAGDOLL_25_NAMES: tuple[str, ...] = (
     "nose", "eye_l", "eye_r", "ear_l", "ear_r", "head_top", "neck",
     "shoulder_l", "shoulder_r", "elbow_l", "elbow_r", "wrist_l", "wrist_r",
+    "hand_tip_l", "hand_tip_r",
     "hip_l", "hip_r", "knee_l", "knee_r", "ankle_l", "ankle_r",
-    "heel_l", "heel_r", "toe_l", "toe_r", "hand_l", "hand_r",
+    "heel_l", "heel_r", "toe_l", "toe_r",
 )
 
-# Direct index map from COCO-WholeBody (133 keypoints) to RAGDOLL_25
+# Direct index map (ragdoll_idx -> coco133_idx) from COCO-WholeBody (133 keypoints) to RAGDOLL_25
 _COCO133_TO_RAGDOLL: dict[int, int] = {
     0: 0,    # nose
     1: 1,    # eye_l
     2: 2,    # eye_r
     3: 3,    # ear_l
     4: 4,    # ear_r
-    7: 5,    # shoulder_l
-    8: 6,    # shoulder_r
-    9: 7,    # elbow_l
-    10: 8,   # elbow_r
-    11: 9,   # wrist_l
-    12: 10,  # wrist_r
-    13: 11,  # hip_l
-    14: 12,  # hip_r
-    15: 13,  # knee_l
-    16: 14,  # knee_r
-    17: 15,  # ankle_l
-    18: 16,  # ankle_r
-    19: 19,  # heel_l (COCO-WholeBody 19 = left_heel)
-    20: 22,  # heel_r (COCO-WholeBody 22 = right_heel)
-    21: 17,  # toe_l  (COCO-WholeBody 17 = left_big_toe)
-    22: 20,  # toe_r  (COCO-WholeBody 20 = right_big_toe)
+    7: 5,    # shoulder_l (COCO 5 = left_shoulder)
+    8: 6,    # shoulder_r (COCO 6 = right_shoulder)
+    9: 7,    # elbow_l    (COCO 7 = left_elbow)
+    10: 8,   # elbow_r    (COCO 8 = right_elbow)
+    11: 9,   # wrist_l    (COCO 9 = left_wrist)
+    12: 10,  # wrist_r    (COCO 10 = right_wrist)
+    15: 11,  # hip_l      (COCO 11 = left_hip)
+    16: 12,  # hip_r      (COCO 12 = right_hip)
+    17: 13,  # knee_l     (COCO 13 = left_knee)
+    18: 14,  # knee_r     (COCO 14 = right_knee)
+    19: 15,  # ankle_l    (COCO 15 = left_ankle)
+    20: 16,  # ankle_r    (COCO 16 = right_ankle)
+    21: 19,  # heel_l     (COCO-WholeBody 19 = left_heel)
+    22: 22,  # heel_r     (COCO-WholeBody 22 = right_heel)
+    23: 17,  # toe_l      (COCO-WholeBody 17 = left_big_toe)
+    24: 20,  # toe_r      (COCO-WholeBody 20 = right_big_toe)
 }
 
 
@@ -107,20 +111,31 @@ def map_wholebody133_to_ragdoll25(
         out_xy[5] = eye_mid + up * (1.35 * iod)
         out_sc[5] = 0.75 * min(out_sc[1], out_sc[2])
 
-    # Hand centers from WholeBody hand landmarks (91..111 left, 112..132 right) or wrist fallback
-    if n_in >= 133:
-        for r_idx, sl, w_idx in ((23, slice(91, 112), 11), (24, slice(112, 133), 12)):
+    # Hand tips (13=hand_tip_l, 14=hand_tip_r) from WholeBody fingertips / hand landmarks or wrist+forearm fallback
+    for r_idx, tip_ids, sl, w_idx, e_idx in (
+        (13, (99, 103, 107), slice(91, 112), 11, 9),
+        (14, (120, 124, 128), slice(112, 133), 12, 10),
+    ):
+        if n_in >= 133:
+            tip_idx = np.asarray(tip_ids, dtype=int)
+            tip_sc = scores[tip_idx]
+            tip_ok = tip_sc > 0.2
             hs = scores[sl]
-            ok = hs > 0.2
-            if np.any(ok):
-                out_xy[r_idx] = np.mean(kpts[sl][ok, :2], axis=0)
-                out_sc[r_idx] = float(np.mean(hs[ok]))
-            else:
-                out_xy[r_idx] = out_xy[w_idx]
-                out_sc[r_idx] = out_sc[w_idx] * 0.5
-    else:
-        out_xy[23], out_sc[23] = out_xy[11], out_sc[11] * 0.5
-        out_xy[24], out_sc[24] = out_xy[12], out_sc[12] * 0.5
+            hand_ok = hs > 0.2
+            if np.any(tip_ok):
+                out_xy[r_idx] = np.mean(kpts[tip_idx][tip_ok, :2], axis=0)
+                out_sc[r_idx] = float(np.mean(tip_sc[tip_ok]))
+                continue
+            if np.any(hand_ok):
+                out_xy[r_idx] = np.mean(kpts[sl][hand_ok, :2], axis=0)
+                out_sc[r_idx] = float(np.mean(hs[hand_ok]))
+                continue
+        if out_sc[w_idx] > 0.2 and out_sc[e_idx] > 0.2:
+            out_xy[r_idx] = out_xy[w_idx] + 0.55 * (out_xy[w_idx] - out_xy[e_idx])
+            out_sc[r_idx] = 0.5 * min(out_sc[w_idx], out_sc[e_idx])
+        else:
+            out_xy[r_idx] = out_xy[w_idx]
+            out_sc[r_idx] = out_sc[w_idx] * 0.5
 
     return out_xy, out_sc
 
@@ -245,29 +260,114 @@ def extract_video_segment(
     cam_cy = np.full((T,), cy, dtype=np.float32)
 
     # Neutral/2D-initialized 3D motion & camera-extrinsics defaults so freshly extracted
-    # segments work seamlessly with downstream fit-motion / preview / scan-clips.
+    # segments work seamlessly with downstream fit-motion / fit-head / preview / scan-clips.
+    # In Y-up SDK world frame (`R_cw = diag(-1, -1, 1)`), pelvis sits ~0.92 m above root and
+    # `root_rot = [0, pi, 0]` faces the camera.
     q_init = np.zeros((T, N_DOF_DEFAULT), dtype=np.float32)
-    root_rot = np.zeros((T, 3), dtype=np.float32)
+    root_rot = np.tile(np.array([0.0, math.pi, 0.0], dtype=np.float32), (T, 1))
     R_cw_0 = np.diag([-1.0, -1.0, 1.0]).astype(np.float32)
-    t_cw_0 = np.array([0.0, 0.95, 0.0], dtype=np.float32)
-    R_cw = np.broadcast_to(R_cw_0[None, :, :], (T, 3, 3)).copy()
-    t_cw = np.broadcast_to(t_cw_0[None, :], (T, 3)).copy()
     ground_R = np.eye(3, dtype=np.float32)
     ground_d = np.zeros((1,), dtype=np.float32)
 
-    root_pos = np.tile(np.array([0.0, 0.95, 2.8], dtype=np.float32), (T, 1))
+    z_frames = np.full((T,), 2.8, dtype=np.float64)
+    pel_cam = np.zeros((T, 3), dtype=np.float64)
+    has_pel = np.zeros((T,), dtype=bool)
     for t in range(T):
-        if sc_clean[t, 13] > 0.2 and sc_clean[t, 14] > 0.2:
-            hip_uv = 0.5 * (kp_clean[t, 13] + kp_clean[t, 14])
-            z_est = 2.8
-            if sc_clean[t, 7] > 0.2 and sc_clean[t, 8] > 0.2:
+        z_est = 2.8
+        has_hips = sc_clean[t, 15] > 0.2 and sc_clean[t, 16] > 0.2
+        has_sh = sc_clean[t, 7] > 0.2 and sc_clean[t, 8] > 0.2
+        has_ank = sc_clean[t, 19] > 0.2 and sc_clean[t, 20] > 0.2
+        if has_hips:
+            hip_uv = 0.5 * (kp_clean[t, 15] + kp_clean[t, 16])
+            if has_sh:
                 sh_uv = 0.5 * (kp_clean[t, 7] + kp_clean[t, 8])
                 torso_px = float(np.linalg.norm(sh_uv - hip_uv))
                 if torso_px > 20.0:
                     z_est = float(np.clip(0.50 * fy / torso_px, 1.2, 8.0))
+            elif has_ank:
+                ank_uv = 0.5 * (kp_clean[t, 19] + kp_clean[t, 20])
+                leg_px = float(np.linalg.norm(ank_uv - hip_uv))
+                if leg_px > 30.0:
+                    z_est = float(np.clip(0.85 * fy / leg_px, 1.2, 8.0))
             x_c = (float(hip_uv[0]) - cx) * z_est / max(fx, 1.0)
             y_c = (float(hip_uv[1]) - cy) * z_est / max(fy, 1.0)
-            root_pos[t] = np.array([-x_c, 0.95 - y_c, z_est], dtype=np.float32)
+            pel_cam[t] = (x_c, y_c, z_est)
+            has_pel[t] = True
+        elif has_sh:
+            sh_uv = 0.5 * (kp_clean[t, 7] + kp_clean[t, 8])
+            sh_w_px = float(np.linalg.norm(kp_clean[t, 7] - kp_clean[t, 8]))
+            if sh_w_px > 18.0:
+                z_est = float(np.clip(0.36 * fx / sh_w_px, 0.8, 8.0))
+            x_c = (float(sh_uv[0]) - cx) * z_est / max(fx, 1.0)
+            y_c = (float(sh_uv[1]) - cy) * z_est / max(fy, 1.0) + 0.50
+            pel_cam[t] = (x_c, y_c, z_est)
+            has_pel[t] = True
+        z_frames[t] = z_est
+
+    cam_h = float(_PELVIS_HEIGHT_M + float(np.median(pel_cam[has_pel, 1]))) if np.any(has_pel) else _PELVIS_HEIGHT_M
+    t_cw_0 = np.array([0.0, cam_h, 0.0], dtype=np.float32)
+    R_cw = np.broadcast_to(R_cw_0[None, :, :], (T, 3, 3)).copy()
+    t_cw = np.broadcast_to(t_cw_0[None, :], (T, 3)).copy()
+
+    root_pos = np.tile(np.array([0.0, 0.0, 2.8], dtype=np.float32), (T, 1))
+    for t in range(T):
+        if has_pel[t]:
+            x_c, y_c, z_est = pel_cam[t]
+            # Pelvis world Y = cam_h - y_c; root sits _PELVIS_HEIGHT_M (~0.92 m) below pelvis -> floor Y ~ 0
+            root_pos[t] = np.array([-x_c, cam_h - _PELVIS_HEIGHT_M - y_c, z_est], dtype=np.float32)
+
+    # Approximate per-frame 6-DOF head pose in OpenCV camera coordinates for `fit-head` / `scale_fit`
+    head_pos_cam = np.zeros((T, 3), dtype=np.float32)
+    head_rot_cam = np.zeros((T, 3), dtype=np.float32)
+    r_head_base = np.diag([1.0, -1.0, -1.0])  # local (+X left, +Y up, +Z nose) -> OpenCV (+x right, -y up, -z toward cam)
+    for t in range(T):
+        z_h = float(z_frames[t])
+        has_eyes = sc_clean[t, 1] > 0.2 and sc_clean[t, 2] > 0.2
+        has_ears = sc_clean[t, 3] > 0.25 and sc_clean[t, 4] > 0.25
+        has_nose = sc_clean[t, 0] > 0.2
+        if has_eyes and not has_pel[t]:
+            iod_px = float(np.linalg.norm(kp_clean[t, 1] - kp_clean[t, 2]))
+            if iod_px > 8.0:
+                z_h = float(np.clip(0.063 * fx / iod_px, 0.35, 8.0))
+
+        head_uv: np.ndarray | None = None
+        if has_ears:
+            head_uv = 0.5 * (kp_clean[t, 3] + kp_clean[t, 4])
+        elif has_eyes:
+            eye_mid = 0.5 * (kp_clean[t, 1] + kp_clean[t, 2])
+            if has_nose:
+                head_uv = 0.5 * (eye_mid + kp_clean[t, 0])
+            else:
+                iod_px = max(float(np.linalg.norm(kp_clean[t, 1] - kp_clean[t, 2])), 10.0)
+                head_uv = eye_mid + np.array([0.0, 0.45 * iod_px], dtype=np.float32)
+        elif has_nose:
+            head_uv = kp_clean[t, 0]
+
+        if head_uv is not None:
+            hx_c = (float(head_uv[0]) - cx) * z_h / max(fx, 1.0)
+            hy_c = (float(head_uv[1]) - cy) * z_h / max(fy, 1.0)
+            head_pos_cam[t] = np.array([hx_c, hy_c, z_h], dtype=np.float32)
+        else:
+            p_head_w = root_pos[t].astype(np.float64) + np.array([0.0, _HEAD_HEIGHT_M, 0.0])
+            head_pos_cam[t] = (R_cw_0 @ p_head_w + t_cw_0).astype(np.float32)
+
+        dyaw = 0.0
+        droll = 0.0
+        if has_nose and has_ears:
+            mid_u = 0.5 * float(kp_clean[t, 3, 0] + kp_clean[t, 4, 0])
+            span_u = max(0.5 * abs(float(kp_clean[t, 3, 0] - kp_clean[t, 4, 0])), 8.0)
+            dyaw = float(math.asin(np.clip((float(kp_clean[t, 0, 0]) - mid_u) / (1.15 * span_u), -0.90, 0.90)))
+        elif has_nose and has_eyes:
+            mid_u = 0.5 * float(kp_clean[t, 1, 0] + kp_clean[t, 2, 0])
+            span_u = max(abs(float(kp_clean[t, 1, 0] - kp_clean[t, 2, 0])), 8.0)
+            dyaw = float(math.asin(np.clip((float(kp_clean[t, 0, 0]) - mid_u) / (0.95 * span_u), -0.75, 0.75)))
+        if has_eyes:
+            du = float(kp_clean[t, 1, 0] - kp_clean[t, 2, 0])
+            dv = float(kp_clean[t, 1, 1] - kp_clean[t, 2, 1])
+            if du > 6.0:
+                droll = float(np.clip(math.atan2(-dv, du), -0.5, 0.5))
+        r_hc = r_head_base @ Rotation.from_euler("yz", [dyaw, droll]).as_matrix()
+        head_rot_cam[t] = Rotation.from_matrix(r_hc).as_rotvec().astype(np.float32)
 
     seg_name = f"{int(frames_arr[0])}-{int(frames_arr[-1])}"
     meta_dir = pathlib.Path(out_meta_root) / vp.stem
@@ -282,6 +382,8 @@ def extract_video_segment(
         q=q_init,
         root_pos=root_pos,
         root_rot=root_rot,
+        head_pos_cam=head_pos_cam,
+        head_rot_cam=head_rot_cam,
         R_cw=R_cw,
         t_cw=t_cw,
         ground_R=ground_R,

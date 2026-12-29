@@ -155,32 +155,32 @@ def estimate_head_scale_from_video(
             notes=("arrays.npz nenalezen — použit 3D objemový prior",),
         )
 
-    arr = np.load(ap, allow_pickle=True)
-    if "head_pos_cam" not in arr or "head_rot_cam" not in arr or "cam_fx" not in arr:
-        return HeadScaleReport(
-            scale_final=round(s_prior, 4),
-            scale_silhouette=None,
-            scale_kp2d=None,
-            scale_volume_prior=round(s_prior, 4),
-            head_height_cm=round(h_raw * s_prior * 100.0, 2),
-            head_depth_cm=round(d_raw * s_prior * 100.0, 2),
-            head_to_stature_pct=round(h_raw * s_prior / max(stature_m, 0.5) * 100.0, 2),
-            frames_used=0,
-            frames_total=0,
-            mad_pct=0.0,
-            confidence=0.0,
-            notes=("arrays.npz neobsahuje head_pos_cam / cam_fx — použit 3D objemový prior",),
-        )
+    with np.load(ap, allow_pickle=True) as arr:
+        if "head_pos_cam" not in arr or "head_rot_cam" not in arr or "cam_fx" not in arr:
+            return HeadScaleReport(
+                scale_final=round(s_prior, 4),
+                scale_silhouette=None,
+                scale_kp2d=None,
+                scale_volume_prior=round(s_prior, 4),
+                head_height_cm=round(h_raw * s_prior * 100.0, 2),
+                head_depth_cm=round(d_raw * s_prior * 100.0, 2),
+                head_to_stature_pct=round(h_raw * s_prior / max(stature_m, 0.5) * 100.0, 2),
+                frames_used=0,
+                frames_total=0,
+                mad_pct=0.0,
+                confidence=0.0,
+                notes=("arrays.npz neobsahuje head_pos_cam / cam_fx — použit 3D objemový prior",),
+            )
 
-    frames_arr = np.asarray(arr["frame"], dtype=np.int64)
-    head_pos_cam = np.asarray(arr["head_pos_cam"], dtype=np.float64)
-    head_rot_cam = np.asarray(arr["head_rot_cam"], dtype=np.float64)
-    cam_fx = np.asarray(arr["cam_fx"], dtype=np.float64)
-    cam_fy = np.asarray(arr["cam_fy"], dtype=np.float64)
-    cam_cx = np.asarray(arr["cam_cx"], dtype=np.float64)
-    cam_cy = np.asarray(arr["cam_cy"], dtype=np.float64)
-    kp2d_det = np.asarray(arr["kp2d_det"], dtype=np.float64) if "kp2d_det" in arr else None
-    kp2d_score = np.asarray(arr["kp2d_det_score"], dtype=np.float64) if "kp2d_det_score" in arr else None
+        frames_arr = np.asarray(arr["frame"], dtype=np.int64)
+        head_pos_cam = np.asarray(arr["head_pos_cam"], dtype=np.float64)
+        head_rot_cam = np.asarray(arr["head_rot_cam"], dtype=np.float64)
+        cam_fx = np.asarray(arr["cam_fx"], dtype=np.float64)
+        cam_fy = np.asarray(arr["cam_fy"], dtype=np.float64)
+        cam_cx = np.asarray(arr["cam_cx"], dtype=np.float64)
+        cam_cy = np.asarray(arr["cam_cy"], dtype=np.float64)
+        kp2d_det = np.asarray(arr["kp2d_det"], dtype=np.float64) if "kp2d_det" in arr else None
+        kp2d_score = np.asarray(arr["kp2d_det_score"], dtype=np.float64) if "kp2d_det_score" in arr else None
     T_total = len(frames_arr)
 
     hy_min, hy_max = float(vh[:, 1].min()), float(vh[:, 1].max())
@@ -222,10 +222,10 @@ def estimate_head_scale_from_video(
     sil_weights: list[float] = []
 
     if mp is not None and mp.is_file():
-        mdata = np.load(mp, allow_pickle=True)
-        m_frames = np.asarray(mdata["frame"], dtype=np.int64)
-        m_masks = mdata["mask"]
-        m_skins = mdata["skin"] if "skin" in mdata else None
+        with np.load(mp, allow_pickle=True) as mdata:
+            m_frames = np.asarray(mdata["frame"], dtype=np.int64)
+            m_masks = np.asarray(mdata["mask"])
+            m_skins = np.asarray(mdata["skin"]) if "skin" in mdata else None
         f_to_idx = {int(f): idx for idx, f in enumerate(m_frames)}
         H_m, W_m = int(m_masks.shape[1]), int(m_masks.shape[2])
 

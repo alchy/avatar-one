@@ -135,14 +135,26 @@ void HeadFitEditorApp::enforceWeldLock() {
     rt_max_seam_gap_mm_ = 0.f;
     for (const auto& grp : weld_groups_) {
         float sx = 0.f, sy = 0.f, sz = 0.f;
-        for (const auto& r : grp) {
-            const auto& p = r.is_head ? head_pos_ : body_pos_;
-            if (3 * static_cast<size_t>(r.idx) + 2 >= p.size()) continue;
-            sx += p[3 * r.idx + 0];
-            sy += p[3 * r.idx + 1];
-            sz += p[3 * r.idx + 2];
+        int valid_n = 0;
+        for (size_t a = 0; a < grp.size(); ++a) {
+            const auto& ra = grp[a];
+            const auto& pa = ra.is_head ? head_pos_ : body_pos_;
+            if (3 * static_cast<size_t>(ra.idx) + 2 >= pa.size()) continue;
+            const HeadFitVec3f va{pa[3 * ra.idx + 0], pa[3 * ra.idx + 1], pa[3 * ra.idx + 2]};
+            sx += va.x;
+            sy += va.y;
+            sz += va.z;
+            ++valid_n;
+            for (size_t b = a + 1; b < grp.size(); ++b) {
+                const auto& rb = grp[b];
+                const auto& pb = rb.is_head ? head_pos_ : body_pos_;
+                if (3 * static_cast<size_t>(rb.idx) + 2 >= pb.size()) continue;
+                const HeadFitVec3f vb{pb[3 * rb.idx + 0], pb[3 * rb.idx + 1], pb[3 * rb.idx + 2]};
+                rt_max_seam_gap_mm_ = std::max(rt_max_seam_gap_mm_, norm3(va - vb) * 1000.f);
+            }
         }
-        const float inv = 1.f / static_cast<float>(grp.size());
+        if (valid_n == 0) continue;
+        const float inv = 1.f / static_cast<float>(valid_n);
         const float mx = sx * inv, my = sy * inv, mz = sz * inv;
         for (const auto& r : grp) {
             auto& p = r.is_head ? head_pos_ : body_pos_;

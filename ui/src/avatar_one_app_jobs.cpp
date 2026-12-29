@@ -11,19 +11,71 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace avatar_one::ui {
 
 namespace {
 
-std::vector<std::string> buildInferArgs(const ClipEntry& c, const std::string& out_json) {
+std::vector<std::string> buildInferArgs(
+    const ClipEntry& c,
+    const std::string& out_json,
+    const char* avatar_id,
+    const std::string& head_bank_dir) {
     std::vector<std::string> args = {"infer-nn", "--arrays", c.arrays_path, "--refine", "50", "--out", out_json};
     if (!c.video_path.empty()) {
         args.push_back("--video");
         args.push_back(c.video_path);
     }
+    if (avatar_id != nullptr && avatar_id[0] != '\0') {
+        args.push_back("--avatar");
+        args.push_back(avatar_id);
+    }
+    if (!head_bank_dir.empty()) {
+        args.push_back("--head-bank");
+        args.push_back(head_bank_dir);
+    }
     return args;
+}
+
+bool extractJsonStrField(std::string_view buf, std::string_view quoted_key, std::string& out) {
+    size_t pos = buf.find(quoted_key);
+    if (pos == std::string_view::npos) return false;
+    pos += quoted_key.size();
+    while (pos < buf.size() && (buf[pos] == ' ' || buf[pos] == '\t' || buf[pos] == '\r' || buf[pos] == '\n')) ++pos;
+    if (pos >= buf.size() || buf[pos] != ':') return false;
+    ++pos;
+    while (pos < buf.size() && (buf[pos] == ' ' || buf[pos] == '\t' || buf[pos] == '\r' || buf[pos] == '\n')) ++pos;
+    if (pos >= buf.size() || buf[pos] != '"') return false;
+    ++pos;
+    const size_t start = pos;
+    while (pos < buf.size() && buf[pos] != '"') {
+        if (buf[pos] == '\\') return false;  // fall back if escaped
+        ++pos;
+    }
+    if (pos >= buf.size()) return false;  // truncated across chunk boundary
+    out.assign(buf.substr(start, pos - start));
+    return true;
+}
+
+bool extractJsonBoolField(std::string_view buf, std::string_view quoted_key, bool& out) {
+    size_t pos = buf.find(quoted_key);
+    if (pos == std::string_view::npos) return false;
+    pos += quoted_key.size();
+    while (pos < buf.size() && (buf[pos] == ' ' || buf[pos] == '\t' || buf[pos] == '\r' || buf[pos] == '\n')) ++pos;
+    if (pos >= buf.size() || buf[pos] != ':') return false;
+    ++pos;
+    while (pos < buf.size() && (buf[pos] == ' ' || buf[pos] == '\t' || buf[pos] == '\r' || buf[pos] == '\n')) ++pos;
+    if (pos + 4 <= buf.size() && buf.substr(pos, 4) == "true") {
+        out = true;
+        return true;
+    }
+    if (pos + 5 <= buf.size() && buf.substr(pos, 5) == "false") {
+        out = false;
+        return true;
+    }
+    return false;
 }
 
 bool isPreviewRefreshAction(const std::string& tag) {
@@ -38,7 +90,7 @@ bool isPreviewRefreshAction(const std::string& tag) {
 std::string actionDisplayName(const std::string& tag) {
     if (tag == "fit-motion") return "Spacetime/1 Motion Fit";
     if (tag == "infer-nn") return "FitNet Neural Inference";
-    if (tag == "fit-body") return "Body Shape & Proportions Fit";
+    if (tag == "fit-body") return "Celková uniformní škála & gesta";
     if (tag == "bake-body") return "Body UV Texture Bake";
     if (tag == "fit-head") return "3D Head & 4K UV Fit";
     if (tag == "render-head") return "Head Mimic Render";
@@ -82,17 +134,63 @@ bool AvatarOneApp::isClipCacheFresh(const ClipEntry& c) const {
         !std::filesystem::is_regular_file(cache_dir / "preview_mesh.bin", ec)) {
         return false;
     }
+    const bool need_video = !c.video_path.empty() && std::filesystem::is_regular_file(c.video_path, ec);
+    if (need_video && !std::filesystem::is_directory(cache_dir / "aligned_frames", ec)) {
+        return false;
+    }
     try {
-        std::ifstream ifs(cache_json);
+        std::ifstream ifs(cache_json, std::ios::binary);
         if (!ifs) return false;
+
+        // 1) Fast check on first 4096 bytes (0 DOM allocation on GUI thread)
+        char head_buf[4096];
+        ifs.read(head_buf, sizeof(head_buf));
+        const auto head_n = ifs.gcount();
+        if (head_n <= 0) return false;
+        std::string_view head_sv(head_buf, static_cast<size_t>(head_n));
+        const size_t first_ch = head_sv.find_first_not_of(" \t\r\n");
+        if (first_ch == std::string_view::npos || head_sv[first_ch] != '{') return false;
+
+        std::string h;
+        bool has_ov = false;
+        bool found_hash = extractJsonStrField(head_sv, "\"pipeline_hash\"", h);
+        if (found_hash && h != pipeline_hash_) return false;
+        bool found_ov = !need_video || extractJsonBoolField(head_sv, "\"has_video_overlay\"", has_ov);
+        if (need_video && found_ov && !has_ov) return false;
+        if (found_hash && found_ov) return !h.empty();
+
+        // 2) Stream-scan 64 KB chunks with 128-byte overlap before falling back to full JSON DOM parse
+        constexpr size_t kChunkSz = 65536;
+        constexpr size_t kOverlap = 128;
+        std::string window(head_sv.substr(head_sv.size() > kOverlap ? head_sv.size() - kOverlap : 0));
+        std::vector<char> chunk(kChunkSz);
+        while (ifs.read(chunk.data(), static_cast<std::streamsize>(kChunkSz)) || ifs.gcount() > 0) {
+            const size_t got = static_cast<size_t>(ifs.gcount());
+            window.append(chunk.data(), got);
+            if (!found_hash) {
+                found_hash = extractJsonStrField(window, "\"pipeline_hash\"", h);
+                if (found_hash && h != pipeline_hash_) return false;
+            }
+            if (!found_ov) {
+                found_ov = extractJsonBoolField(window, "\"has_video_overlay\"", has_ov);
+                if (found_ov && !has_ov) return false;
+            }
+            if (found_hash && found_ov) return !h.empty();
+            if (window.size() > kOverlap) {
+                window.erase(0, window.size() - kOverlap);
+            }
+        }
+
+        // 3) Fallback to full JSON parse only if keys were not matched by fast substring scan
+        const auto fsz = std::filesystem::file_size(cache_json, ec);
+        if (ec || fsz > 4ULL * 1024ULL * 1024ULL) return false;
+        ifs.clear();
+        ifs.seekg(0, std::ios::beg);
         const auto j = nlohmann::json::parse(ifs, nullptr, false);
         if (j.is_discarded() || !j.is_object()) return false;
-        const std::string h = j.value("pipeline_hash", std::string{});
+        h = j.value("pipeline_hash", std::string{});
         if (h.empty() || h != pipeline_hash_) return false;
-        if (!c.video_path.empty() && std::filesystem::is_regular_file(c.video_path, ec)) {
-            if (!j.value("has_video_overlay", false)) return false;
-            if (!std::filesystem::is_directory(cache_dir / "aligned_frames", ec)) return false;
-        }
+        if (need_video && !j.value("has_video_overlay", false)) return false;
         return true;
     } catch (...) {
         return false;
@@ -151,7 +249,8 @@ void AvatarOneApp::pumpStaleRecomputeQueue() {
             loading_clip_label_ = c.name;
             clearActivePreview();
         }
-        startAction("infer-nn", buildInferArgs(c, cache_json));
+        const std::string hb = (head_mod_ != nullptr) ? head_mod_->activeBankDir() : std::string{};
+        startAction("infer-nn", buildInferArgs(c, cache_json, currentAvatarId(), hb));
         return;
     }
 }
@@ -195,7 +294,8 @@ void AvatarOneApp::selectClipEntry(int idx, bool busy, bool force_rebuild) {
         clearActivePreview();
         if (!busy) {
             active_recompute_clip_idx_ = idx;
-            startAction("infer-nn", buildInferArgs(c, preview_json_path_));
+            const std::string hb = (head_mod_ != nullptr) ? head_mod_->activeBankDir() : std::string{};
+            startAction("infer-nn", buildInferArgs(c, preview_json_path_, currentAvatarId(), hb));
         } else {
             stale_recompute_queue_.push_front(idx);
         }
@@ -258,6 +358,19 @@ void AvatarOneApp::onJobFinished() {
             selectClipEntry(catalog_.selected_index, /*busy=*/false);
         }
     } else if (isPreviewRefreshAction(active_action_tag_)) {
+        if (exit_code == 0) {
+            if (active_action_tag_ == "fit-motion" || active_action_tag_ == "fit-body") {
+                preview_json_path_ = resolvePath("data/derived/editor/preview_frames.json");
+                preview_mesh_bin_path_ = resolvePath("data/derived/editor/preview_mesh.bin");
+                preview_mesh_json_path_ = resolvePath("data/derived/editor/preview_mesh.json");
+            } else if (active_action_tag_ == "train-muscle-rl") {
+                preview_json_path_ = resolvePath("data/derived/editor/muscle_rl/preview.json");
+                preview_mesh_bin_path_ = resolvePath("data/derived/editor/muscle_rl/preview_mesh.bin");
+                preview_mesh_json_path_ = resolvePath("data/derived/editor/muscle_rl/preview_mesh.json");
+            } else if (active_action_tag_ == "render-head") {
+                head_view_mode_ = 1;
+            }
+        }
         const bool is_bg_other_clip =
             (active_action_tag_ == "infer-nn") &&
             (active_recompute_clip_idx_ >= 0) &&
@@ -358,8 +471,26 @@ void AvatarOneApp::pollControlApi() {
                 }
             }
             if (c.id == "infer-nn") {
+                const std::string hb = (head_mod_ != nullptr) ? head_mod_->activeBankDir() : std::string{};
+                if (sel != nullptr && !sel->arrays_path.empty()) {
+                    args = buildInferArgs(*sel, preview_json_path_, currentAvatarId(), hb);
+                } else {
+                    args.push_back("--out");
+                    args.push_back(preview_json_path_);
+                    args.push_back("--avatar");
+                    args.push_back(currentAvatarId());
+                    if (!hb.empty()) {
+                        args.push_back("--head-bank");
+                        args.push_back(hb);
+                    }
+                }
+            } else if (c.id == "train-muscle-rl") {
+                if (sel != nullptr && !sel->arrays_path.empty()) {
+                    args.push_back("--arrays");
+                    args.push_back(sel->arrays_path);
+                }
                 args.push_back("--out");
-                args.push_back(preview_json_path_);
+                args.push_back(resolvePath("data/derived/editor/muscle_rl/preview.json"));
             } else if (c.id == "run-behavior") {
                 args.push_back("--program");
                 args.push_back(resolvePath("examples/behaviors/studio_welcome.json"));

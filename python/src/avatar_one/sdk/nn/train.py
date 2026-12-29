@@ -15,6 +15,7 @@ from avatar_one.sdk.body.kin import Kin, rotvec_to_R
 from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.nn import losses as L
 from avatar_one.sdk.nn import model as FN
+from avatar_one.sdk.nn.model_sttr import build_cnn_mask_crops
 from avatar_one.sdk.nn.refine import _posture_prior_losses, _vertical_balance_loss, clean_detections
 from avatar_one.sdk.physics.contour_slices import exp_frame_aggregate
 from avatar_one.sdk.physics.losses import (
@@ -42,50 +43,60 @@ def prepare_clip_inputs(
     is_cnn: bool = False,
     device="cpu",
     frames: np.ndarray | None = None,
-) -> dict[str, torch.Tensor]:
-    """Převede 2D detekce a kameru na vstupní tenzory pro FitNet (s nulováním toku přes díry a mezery snímků)."""
+    masks: dict[int, np.ndarray] | None = None,
+    mask_scale: float = 1.0,
+    crop_hw: tuple[int, int] | None = None,
+    is_adaptive: bool = False,
+) -> dict:
+    """Převede 2D detekce a kameru na vstupní tenzory pro FitNet (1:1 sjednoceno mezi tréninkem a inferencí)."""
     ix = {n: i for i, n in enumerate(kin.kp_names)}
     T = len(kp2d)
-    f_t = np.broadcast_to(np.asarray(f_t, np.float32), (T,))
-    cx_t = np.broadcast_to(np.asarray(cx_t, np.float32), (T,))
-    cy_t = np.broadcast_to(np.asarray(cy_t, np.float32), (T,))
-    kp_c, w_c = clean_detections(kp2d, score, ix)
+    fr = np.arange(T, dtype=np.int32) if frames is None else np.asarray(frames, dtype=np.int32)
+    f_t = np.broadcast_to(np.asarray(f_t, dtype=np.float32), (T,)).copy()
+    cx_t = np.broadcast_to(np.asarray(cx_t, dtype=np.float32), (T,)).copy()
+    cy_t = np.broadcast_to(np.asarray(cy_t, dtype=np.float32), (T,)).copy()
+    kp_c, w_c = clean_detections(kp2d, score, ix, img_w=width, img_h=height)
     flow = np.zeros_like(kp_c)
     fl_m = np.zeros_like(w_c, dtype=np.float32)
     if T > 1:
-        if frames is not None:
-            fr_diff = np.diff(np.asarray(frames, dtype=np.int64))
-            pos_d = fr_diff[fr_diff > 0]
-            f_step = max(1, int(round(float(np.median(pos_d))))) if len(pos_d) else 1
-            no_gap = (fr_diff > 0) & (fr_diff <= f_step)
-        else:
-            no_gap = np.ones(T - 1, dtype=bool)
+        fr_diff = np.diff(fr.astype(np.int64))
+        pos_d = fr_diff[fr_diff > 0]
+        f_step = max(1, int(round(float(np.median(pos_d))))) if len(pos_d) else 1
+        no_gap = (fr_diff > 0) & (fr_diff <= f_step)
         fl_m[:-1] = ((w_c[:-1] > 0) & (w_c[1:] > 0) & no_gap[:, None]).astype(np.float32)
         flow[:-1] = np.where(fl_m[:-1, :, None] > 0, kp_c[1:] - kp_c[:-1], 0.0)
+    max_dim = max(float(width), float(height), 1.0)
+    scale_f = min(1.0, (2.5 * max_dim) / max(float(np.median(f_t)), 1.0))
+    f_nn = (f_t * scale_f).astype(np.float32)
     rays = np.stack([
-        (kp_c[..., 0] - cx_t[:, None]) / np.maximum(f_t[:, None], 1.0),
-        (kp_c[..., 1] - cy_t[:, None]) / np.maximum(f_t[:, None], 1.0),
+        (kp_c[..., 0] - cx_t[:, None]) / np.maximum(f_nn[:, None], 1.0),
+        (kp_c[..., 1] - cy_t[:, None]) / np.maximum(f_nn[:, None], 1.0),
     ], -1) * (w_c > 0)[..., None]
-    fl = np.clip(flow / np.maximum(f_t[:, None, None], 1.0) * 100.0 * fl_m[..., None], -10.0, 10.0)
+    fl = np.clip(flow / np.maximum(f_nn[:, None, None], 1.0) * 100.0 * fl_m[..., None], -10.0, 10.0)
     kp_in = torch.tensor(np.concatenate([rays, w_c[..., None], fl], -1).reshape(1, T, -1), dtype=torch.float32, device=device)
 
     cam0 = np.array([
-        math.log(max(float(f_t[0]) / max(height, 1.0), 1e-3)), math.log(0.1), 1.0,
+        math.log(max(float(f_nn[0]) / max(height, 1.0), 1e-3)), math.log(0.1), 1.0,
         1.0 / 1.7, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, width / max(height, 1.0),
     ], dtype=np.float32)
     stab = np.zeros((T, 4), dtype=np.float32)
-    stab[:, 0] = np.log(np.maximum(f_t, 1.0) / max(float(f_t[0]), 1.0))
+    stab[:, 0] = np.log(np.maximum(f_nn, 1.0) / max(float(f_nn[0]), 1.0))
     stab[:, 1] = (cx_t - cx_t[0]) / max(height, 1.0)
     stab[:, 2] = (cy_t - cy_t[0]) / max(height, 1.0)
     cam_in = torch.tensor(np.concatenate([np.repeat(cam0[None], T, 0), stab], -1)[None], dtype=torch.float32, device=device)
     shape_in = torch.zeros(1, len(FN.SHAPE_IN), dtype=torch.float32, device=device)
-    im_in = torch.zeros(1, T, len(FN.IMG_CH), *FN.CROP, dtype=torch.float32, device=device) if is_cnn \
-        else torch.zeros(1, T, FN.D_VEC_IMG, dtype=torch.float32, device=device)
+    if is_cnn:
+        eff_crop = crop_hw if crop_hw is not None else ((128, 128) if is_adaptive else FN.CROP)
+        im_in = build_cnn_mask_crops(fr, rays, w_c, f_nn, cx_t, cy_t, masks, mask_scale, crop_hw=eff_crop, device=device)
+    else:
+        im_in = torch.zeros(1, T, FN.D_VEC_IMG, dtype=torch.float32, device=device)
     return {
         "kp_in": kp_in, "im_in": im_in, "cam_in": cam_in, "shape_in": shape_in,
         "kp2d": torch.tensor(kp_c, dtype=torch.float32, device=device),
         "w2d": torch.tensor(w_c, dtype=torch.float32, device=device),
+        "kp_c": kp_c, "w_c": w_c,
         "f_t": torch.tensor(f_t, dtype=torch.float32, device=device),
+        "f_nn": f_nn, "scale_f": float(scale_f), "frames": fr,
         "cx_t": torch.tensor(cx_t, dtype=torch.float32, device=device),
         "cy_t": torch.tensor(cy_t, dtype=torch.float32, device=device),
         "img_w": float(max(width, 1.0)),
@@ -161,22 +172,11 @@ def mirror_motion_clip(clip: MotionClip, kin: Kin) -> MotionClip:
         cf = np.asarray(clip.contact_feet)
         c_feet_mir = cf[:, [1, 0]].copy() if cf.ndim == 2 and cf.shape[1] == 2 else cf.copy()
 
-    meta = dict(clip.meta)
-    meta["mirrored"] = not bool(meta.get("mirrored", False))
+    meta = {**clip.meta, "mirrored": not bool(clip.meta.get("mirrored", False))}
     return MotionClip(
-        frames=clip.frames.copy(),
-        fps=float(clip.fps),
-        q=q_mir,
-        root_pos=rp_mir,
-        root_rot=rr_mir,
-        height=float(clip.height),
-        ground_R=gR_mir,
-        ground_shift=gsh_mir,
-        ground_d=float(clip.ground_d),
-        contact_pts=c_pts_mir,
-        contact_feet=c_feet_mir,
-        solver=clip.solver,
-        meta=meta,
+        frames=clip.frames.copy(), fps=float(clip.fps), q=q_mir, root_pos=rp_mir, root_rot=rr_mir,
+        height=float(clip.height), ground_R=gR_mir, ground_shift=gsh_mir, ground_d=float(clip.ground_d),
+        contact_pts=c_pts_mir, contact_feet=c_feet_mir, solver=clip.solver, meta=meta,
     )
 
 
@@ -197,19 +197,11 @@ def concat_orig_and_mirror_clip(clip: MotionClip, kin: Kin) -> MotionClip:
 
     meta = {**clip.meta, "orig_and_mirror": True, "orig_frames": int(clip.T), "mirror_shift_x": dx_m, "mirror_shift_z": dz_m}
     return MotionClip(
-        frames=np.concatenate([clip.frames, clip.frames], axis=0),
-        fps=float(clip.fps),
-        q=np.concatenate([clip.q, clip_m.q], axis=0),
-        root_pos=np.concatenate([rp_orig, rp_mir], axis=0),
-        root_rot=np.concatenate([clip.root_rot, clip_m.root_rot], axis=0),
-        height=float(clip.height),
-        ground_R=clip.ground_R.copy(),
-        ground_shift=clip.ground_shift.copy(),
-        ground_d=float(clip.ground_d),
-        contact_pts=c_pts,
-        contact_feet=c_feet,
-        solver=f"{clip.solver}+mirror",
-        meta=meta,
+        frames=np.concatenate([clip.frames, clip.frames], axis=0), fps=float(clip.fps),
+        q=np.concatenate([clip.q, clip_m.q], axis=0), root_pos=np.concatenate([rp_orig, rp_mir], axis=0),
+        root_rot=np.concatenate([clip.root_rot, clip_m.root_rot], axis=0), height=float(clip.height),
+        ground_R=clip.ground_R.copy(), ground_shift=clip.ground_shift.copy(), ground_d=float(clip.ground_d),
+        contact_pts=c_pts, contact_feet=c_feet, solver=f"{clip.solver}+mirror", meta=meta,
     )
 
 
@@ -233,7 +225,14 @@ def mirror_clip_inputs(inputs: dict, kin: Kin) -> dict:
     w2d_m = w2d[:, kp_perm].copy()
     cx_m = img_w - cx_t
 
-    out = prepare_clip_inputs(kp2d_m, w2d_m, f_t, cx_m, cy_t, kin, width=img_w, height=img_h, is_cnn=is_cnn, device=dev)
+    fr = inputs.get("frames")
+    crop_hw = tuple(inputs["im_in"].shape[-2:]) if is_cnn else None
+    out = prepare_clip_inputs(
+        kp2d_m, w2d_m, f_t, cx_m, cy_t, kin, width=img_w, height=img_h,
+        is_cnn=is_cnn, device=dev, frames=fr, crop_hw=crop_hw,
+    )
+    if is_cnn:
+        out["im_in"] = inputs["im_in"].flip(-1).clone()
     if "R_cw" in inputs and "t_cw" in inputs:
         Mx = torch.diag(torch.tensor([-1.0, 1.0, 1.0], dtype=torch.float32, device=dev))
         out["R_cw"] = Mx @ inputs["R_cw"] @ Mx
@@ -243,22 +242,15 @@ def mirror_clip_inputs(inputs: dict, kin: Kin) -> dict:
 
 def reverse_motion_clip(clip: MotionClip) -> MotionClip:
     """Časově obrácený `MotionClip` (couvání / reverzní pohyb pro tréninkovou augmentaci s 1/2 vahou)."""
-    meta = dict(clip.meta)
-    meta["reversed"] = not bool(meta.get("reversed", False))
+    meta = {**clip.meta, "reversed": not bool(clip.meta.get("reversed", False))}
     return MotionClip(
-        frames=clip.frames[::-1].copy(),
-        fps=float(clip.fps),
-        q=np.asarray(clip.q)[::-1].copy(),
-        root_pos=np.asarray(clip.root_pos)[::-1].copy(),
-        root_rot=np.asarray(clip.root_rot)[::-1].copy(),
-        height=float(clip.height),
-        ground_R=clip.ground_R.copy(),
-        ground_shift=clip.ground_shift.copy(),
+        frames=clip.frames[::-1].copy(), fps=float(clip.fps), q=np.asarray(clip.q)[::-1].copy(),
+        root_pos=np.asarray(clip.root_pos)[::-1].copy(), root_rot=np.asarray(clip.root_rot)[::-1].copy(),
+        height=float(clip.height), ground_R=clip.ground_R.copy(), ground_shift=clip.ground_shift.copy(),
         ground_d=float(clip.ground_d),
         contact_pts=np.asarray(clip.contact_pts)[::-1].copy() if clip.contact_pts is not None else None,
         contact_feet=np.asarray(clip.contact_feet)[::-1].copy() if clip.contact_feet is not None else None,
-        solver=clip.solver,
-        meta=meta,
+        solver=clip.solver, meta=meta,
     )
 
 
@@ -275,7 +267,15 @@ def reverse_clip_inputs(inputs: dict, kin: Kin) -> dict:
     cx_t = inputs["cx_t"].detach().cpu().numpy()[::-1].copy()
     cy_t = inputs["cy_t"].detach().cpu().numpy()[::-1].copy()
 
-    out = prepare_clip_inputs(kp2d, w2d, f_t, cx_t, cy_t, kin, width=img_w, height=img_h, is_cnn=is_cnn, device=dev)
+    fr = inputs.get("frames")
+    fr_rev = (-np.asarray(fr, dtype=np.int64)[::-1]).astype(np.int32) if fr is not None else None
+    crop_hw = tuple(inputs["im_in"].shape[-2:]) if is_cnn else None
+    out = prepare_clip_inputs(
+        kp2d, w2d, f_t, cx_t, cy_t, kin, width=img_w, height=img_h,
+        is_cnn=is_cnn, device=dev, frames=fr_rev, crop_hw=crop_hw,
+    )
+    if is_cnn:
+        out["im_in"] = inputs["im_in"].flip(1).clone()
     if "R_cw" in inputs and "t_cw" in inputs:
         out["R_cw"] = inputs["R_cw"].flip(0).clone()
         out["t_cw"] = inputs["t_cw"].flip(0).clone()
@@ -468,56 +468,71 @@ def _ragdoll_kin() -> Kin:
     return _RAG_KIN
 
 
-def _load_clip_sample(item, kin: Kin, is_cnn: bool, device="cpu") -> tuple[dict[str, torch.Tensor], MotionClip]:
+def _load_clip_sample(item, kin: Kin, is_cnn: bool, device="cpu", is_adaptive: bool = False) -> tuple[dict[str, torch.Tensor], MotionClip]:
     """Převod jedné položky `clips` (cesta na `.arrays.npz`, dict nebo `(MotionClip, kp2d, score, cam)`) na vstupy + MotionClip."""
     if isinstance(item, (str, os.PathLike)):
         p = pathlib.Path(item)
-        z = np.load(p, allow_pickle=False)
-        files = set(z.files)
-        q_fit = z["q_fit"] if "q_fit" in files else (z["q_track"] if "q_track" in files else z["q"])
-        T = len(q_fit)
-        fr = z["frame"] if "frame" in files else np.arange(T, dtype=np.int32)
-        rp = z["root_pos_fit"] if "root_pos_fit" in files else (z["root_pos"] if "root_pos" in files else np.zeros((T, 3), np.float32))
-        rr = z["root_rot_fit"] if "root_rot_fit" in files else (z["root_rot"] if "root_rot" in files else np.zeros((T, 3), np.float32))
-        H_clip = float(np.asarray(z["height"]).reshape(-1)[0]) if "height" in files else 1.7
-        sid = ""
-        if "skeleton_id" in files:
-            sv = z["skeleton_id"]
-            sv0 = sv.item() if sv.ndim == 0 else (sv.reshape(-1)[0] if sv.size else "")
-            sid = sv0.decode("utf-8", "ignore") if isinstance(sv0, (bytes, np.bytes_)) else str(sv0)
+        with np.load(p, allow_pickle=False) as z:
+            files = set(z.files)
+            q_fit = np.asarray(z["q_fit"] if "q_fit" in files else (z["q_track"] if "q_track" in files else z["q"]))
+            T = len(q_fit)
+            fr = np.asarray(z["frame"]) if "frame" in files else np.arange(T, dtype=np.int32)
+            rp = np.asarray(z["root_pos_fit"] if "root_pos_fit" in files else (z["root_pos"] if "root_pos" in files else np.zeros((T, 3), np.float32)))
+            rr = np.asarray(z["root_rot_fit"] if "root_rot_fit" in files else (z["root_rot"] if "root_rot" in files else np.zeros((T, 3), np.float32)))
+            H_clip = float(np.asarray(z["height"]).reshape(-1)[0]) if "height" in files else 1.7
+            sid = ""
+            if "skeleton_id" in files:
+                sv = z["skeleton_id"]
+                sv0 = sv.item() if sv.ndim == 0 else (sv.reshape(-1)[0] if sv.size else "")
+                sid = sv0.decode("utf-8", "ignore") if isinstance(sv0, (bytes, np.bytes_)) else str(sv0)
+            c_pts = np.asarray(z["contact_pts"]) if "contact_pts" in files else None
+            c_feet = np.asarray(z["contact_feet"]) if "contact_feet" in files else None
+            fps_val = float(z["fps"]) if "fps" in files else 30.0
+            kp2d = np.asarray(z["kp2d_det"][..., :2] if "kp2d_det" in files else z["kp2d"][..., :2])
+            sc = np.asarray(z["kp2d_det_score"]) if "kp2d_det_score" in files else np.isfinite(kp2d).all(-1).astype(np.float32)
+            f_t = np.asarray(z["cam_fx"]) if "cam_fx" in files else np.full(T, 1200.0, np.float32)
+            cx_t = np.asarray(z["cam_cx"]) if "cam_cx" in files else np.full(T, 960.0, np.float32)
+            cy_t = np.asarray(z["cam_cy"]) if "cam_cy" in files else np.full(T, 540.0, np.float32)
+            rcw_np = np.asarray(z["R_cw"], float)[:T] if {"R_cw", "t_cw"} <= files else None
+            tcw_np = np.asarray(z["t_cw"], float)[:T] if {"R_cw", "t_cw"} <= files else None
+            hw_tup = (
+                (np.asarray(z["head_rot_world"], float), np.asarray(z["head_rot_cam"], float),
+                 np.asarray(z["head_pos_world"], float), np.asarray(z["head_pos_cam"], float))
+                if (rcw_np is None and {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= files) else None
+            )
         if getattr(kin.t, "id", "") == "human-ragdoll-avatar" and sid != "human-ragdoll-avatar":
             from scipy.spatial.transform import Rotation as _Rot
 
             R_fit = _Rot.from_rotvec(np.asarray(rr, dtype=np.float64)).as_matrix()
             pel_w = _ragdoll_kin().root_to_pelvis(R_fit, np.asarray(rp, dtype=np.float64), H_clip)
             rp = kin.pelvis_to_root(R_fit, pel_w, H_clip).astype(np.float32)
-        c_pts = z["contact_pts"] if "contact_pts" in files else None
-        c_feet = z["contact_feet"] if "contact_feet" in files else None
         mc = MotionClip(
-            frames=fr, fps=float(z["fps"]) if "fps" in files else 30.0,
+            frames=fr, fps=fps_val,
             q=q_fit, root_pos=rp, root_rot=rr, height=H_clip,
             contact_pts=c_pts, contact_feet=c_feet, solver="spacetime/1",
             meta={"has_world_root": ("root_rot_fit" in files or "root_rot" in files)},
         )
-        kp2d = z["kp2d_det"][..., :2] if "kp2d_det" in files else z["kp2d"][..., :2]
-        sc = z["kp2d_det_score"] if "kp2d_det_score" in files else np.isfinite(kp2d).all(-1).astype(np.float32)
-        f_t = z["cam_fx"] if "cam_fx" in files else np.full(T, 1200.0, np.float32)
-        cx_t = z["cam_cx"] if "cam_cx" in files else np.full(T, 960.0, np.float32)
-        cy_t = z["cam_cy"] if "cam_cy" in files else np.full(T, 540.0, np.float32)
         est_w = max(64.0, float(np.median(cx_t)) * 2.0)
         est_h = max(64.0, float(np.median(cy_t)) * 2.0)
+        masks_c, m_scale = None, 1.0
+        if is_cnn:
+            from avatar_one.sdk.nn.infer import _load_clip_masks_from_cache
+
+            stem = p.parent.parent.name if p.parent.name == "segments" else p.parent.name
+            masks_c, m_scale = _load_clip_masks_from_cache(stem, fr, kp2d, sc)
         inp = prepare_clip_inputs(
-            kp2d, sc, f_t, cx_t, cy_t, kin, width=est_w, height=est_h, is_cnn=is_cnn, device=device, frames=fr
+            kp2d, sc, f_t, cx_t, cy_t, kin, width=est_w, height=est_h, is_cnn=is_cnn, device=device,
+            frames=fr, masks=masks_c, mask_scale=m_scale, is_adaptive=is_adaptive,
         )
-        if {"R_cw", "t_cw"} <= files:
-            inp["R_cw"] = torch.tensor(np.asarray(z["R_cw"], float)[:T], dtype=torch.float32, device=device)
-            inp["t_cw"] = torch.tensor(np.asarray(z["t_cw"], float)[:T], dtype=torch.float32, device=device)
-        elif {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= files:
+        if rcw_np is not None and tcw_np is not None:
+            inp["R_cw"] = torch.tensor(rcw_np, dtype=torch.float32, device=device)
+            inp["t_cw"] = torch.tensor(tcw_np, dtype=torch.float32, device=device)
+        elif hw_tup is not None:
             from scipy.spatial.transform import Rotation as _Rot
-            R_hw = _Rot.from_rotvec(np.asarray(z["head_rot_world"], float)).as_matrix()
-            R_hc = _Rot.from_rotvec(np.asarray(z["head_rot_cam"], float)).as_matrix()
+            R_hw = _Rot.from_rotvec(hw_tup[0]).as_matrix()
+            R_hc = _Rot.from_rotvec(hw_tup[1]).as_matrix()
             R_cw = np.einsum("tij,tkj->tik", R_hc, R_hw)
-            t_cw = np.asarray(z["head_pos_cam"], float) - np.einsum("tij,tj->ti", R_cw, np.asarray(z["head_pos_world"], float))
+            t_cw = hw_tup[3] - np.einsum("tij,tj->ti", R_cw, hw_tup[2])
             inp["R_cw"] = torch.tensor(R_cw, dtype=torch.float32, device=device)
             inp["t_cw"] = torch.tensor(t_cw, dtype=torch.float32, device=device)
         return inp, mc
@@ -530,12 +545,12 @@ def _load_clip_sample(item, kin: Kin, is_cnn: bool, device="cpu") -> tuple[dict[
         f_t = item.get("f_t", np.full(T, 1200.0, np.float32))
         cx_t = item.get("cx_t", np.full(T, 960.0, np.float32))
         cy_t = item.get("cy_t", np.full(T, 540.0, np.float32))
-        inp = prepare_clip_inputs(kp2d, sc, f_t, cx_t, cy_t, kin, is_cnn=is_cnn, device=device)
+        inp = prepare_clip_inputs(kp2d, sc, f_t, cx_t, cy_t, kin, is_cnn=is_cnn, device=device, frames=mc.frames, is_adaptive=is_adaptive)
         return inp, mc
 
     mc, kp2d, sc, cam = item
     f_t, cx_t, cy_t = cam
-    inp = prepare_clip_inputs(kp2d, sc, f_t, cx_t, cy_t, kin, is_cnn=is_cnn, device=device)
+    inp = prepare_clip_inputs(kp2d, sc, f_t, cx_t, cy_t, kin, is_cnn=is_cnn, device=device, frames=mc.frames, is_adaptive=is_adaptive)
     return inp, mc
 
 
@@ -640,45 +655,34 @@ def train_on_clips(
         ck_meta = {"variant": variant}
 
     is_cnn = variant.endswith("cnn")
-    base_samples = [_load_clip_sample(c, kin, is_cnn=is_cnn, device=device) for c in clips]
+    is_adaptive = bool(getattr(model, "adaptive_pool", False)) or variant.startswith("sttr")
+    base_samples = [_load_clip_sample(c, kin, is_cnn=is_cnn, device=device, is_adaptive=is_adaptive) for c in clips]
     samples: list[tuple[dict[str, torch.Tensor], MotionClip, float]] = []
-    expanded_weights: list[float] | None = [] if (clip_weights is not None and len(clip_weights) == len(base_samples)) else None
+    has_custom_w = clip_weights is not None and len(clip_weights) == len(base_samples)
+    expanded_weights: list[float] = []
     rw = max(0.05, float(reverse_weight))
     for i_s, (inp_s, mc_s) in enumerate(base_samples):
-        w_base = float(clip_weights[i_s]) if expanded_weights is not None else 1.0
-        # 1) Originál (váha 1.0)
+        w_base = max(float(clip_weights[i_s]), 1e-3) if has_custom_w else 1.0
         samples.append((inp_s, mc_s, 1.0))
-        if expanded_weights is not None:
-            expanded_weights.append(w_base)
-        # 2) Zrcadlově otočený L <-> R (váha 1.0)
-        if mirror_augment:
-            inp_m = mirror_clip_inputs(inp_s, kin)
-            mc_m = mirror_motion_clip(mc_s, kin)
+        expanded_weights.append(w_base)
+        inp_m, mc_m = (mirror_clip_inputs(inp_s, kin), mirror_motion_clip(mc_s, kin)) if mirror_augment else (None, None)
+        if inp_m is not None and mc_m is not None:
             samples.append((inp_m, mc_m, 1.0))
-            if expanded_weights is not None:
-                expanded_weights.append(w_base)
-        else:
-            inp_m, mc_m = None, None
-        # 3) Reverzní pohyb / couvání originálu (váha 1/2)
+            expanded_weights.append(w_base)
         if reverse_augment:
             samples.append((reverse_clip_inputs(inp_s, kin), reverse_motion_clip(mc_s), rw))
-            if expanded_weights is not None:
-                expanded_weights.append(w_base * rw)
-            # 4) Reverzní pohyb / couvání zrcadla (váha 1/2)
+            expanded_weights.append(w_base)
             if inp_m is not None and mc_m is not None:
                 samples.append((reverse_clip_inputs(inp_m, kin), reverse_motion_clip(mc_m), rw))
-                if expanded_weights is not None:
-                    expanded_weights.append(w_base * rw)
-    if expanded_weights is not None and len(expanded_weights) == len(samples):
-        w_arr = np.maximum(np.asarray(expanded_weights, dtype=np.float64), 1e-3)
-        probs = w_arr / w_arr.sum()
-    else:
-        w_arr = np.asarray([s[2] for s in samples], dtype=np.float64)
-        probs = w_arr / w_arr.sum()
+                expanded_weights.append(w_base)
+    w_arr = np.maximum(np.asarray(expanded_weights, dtype=np.float64), 1e-3)
+    probs = w_arr / w_arr.sum()
+    non_uniform_probs = has_custom_w and (float(np.ptp(w_arr)) > 1e-6 * float(w_arr.max()))
 
     if float(backbone_lr_scale) != 1.0:
-        head_p = [p for n, p in model.named_parameters() if n.startswith(("hyp.", "bones.", "contact."))]
-        core_p = [p for n, p in model.named_parameters() if not n.startswith(("hyp.", "bones.", "contact."))]
+        head_pf = ("hyp.", "hyp0.", "hyp_ief.", "bones.", "contact.")
+        head_p = [p for n, p in model.named_parameters() if n.startswith(head_pf)]
+        core_p = [p for n, p in model.named_parameters() if not n.startswith(head_pf)]
         b_lr = float(lr) * float(backbone_lr_scale)
         opt = torch.optim.Adam([{"params": head_p, "lr": float(lr), "base_lr": float(lr)}, {"params": core_p, "lr": b_lr, "base_lr": b_lr}])
     else:
@@ -688,10 +692,8 @@ def train_on_clips(
     from collections import deque
 
     history: list[dict[str, float]] = []
-    # Adaptivní round-robin přes videa: pokud loss na aktuálním videu začne stoupat, video se okamžitě
-    # vymění a zařadí zpět na konec fronty, aby se v dalším kole zase nasadilo!
     rr_queue: deque[int] = deque(int(i) for i in rng.permutation(len(samples)))
-    cur_idx = rr_queue.popleft()
+    cur_idx = int(rng.choice(len(samples), p=probs)) if non_uniform_probs else rr_queue.popleft()
     streak = 0
     prev_loss_on_cur: float | None = None
     rr_switches = 0
@@ -704,7 +706,6 @@ def train_on_clips(
             pg["lr"] = float(pg.get("base_lr", lr)) * scale
 
         inp, mc, lw_s = samples[cur_idx]
-        # Warm-up physics podle skutečně provedených kroků optimizéru (stav Adamu; nový Adam -> od 0)
         metrics = train_step_teacher(
             model, opt, inp, mc, kin, w_q=w_q, w_contact=w_contact, w_reproj=w_reproj, loss_weight=lw_s,
             physics_warmup_steps=physics_warmup_steps,
@@ -722,8 +723,16 @@ def train_on_clips(
             (round_robin_on_rise and loss_rose) or (streak >= max_st) or (not round_robin_on_rise)
         )
         if should_switch:
-            rr_queue.append(cur_idx)
-            cur_idx = rr_queue.popleft()
+            if non_uniform_probs:
+                p_draw = probs.copy()
+                if loss_rose:
+                    p_draw[cur_idx] = 0.0
+                    p_sum = float(p_draw.sum())
+                    p_draw = (p_draw / p_sum) if p_sum > 0.0 else probs
+                cur_idx = int(rng.choice(len(samples), p=p_draw))
+            else:
+                rr_queue.append(cur_idx)
+                cur_idx = rr_queue.popleft()
             streak = 0
             prev_loss_on_cur = None
             rr_switches += 1
@@ -744,22 +753,11 @@ def train_on_clips(
         p_out = pathlib.Path(ckpt_out)
         p_out.parent.mkdir(parents=True, exist_ok=True)
         payload = {
-            **ck_meta,
-            "variant": variant,
+            **ck_meta, "variant": variant,
             "state": {k: v.detach().cpu() for k, v in model.state_dict().items()},
-            "m2": {
-                "steps": int(steps),
-                "lr": float(lr),
-                "n_clips": len(samples),
-                "loss_start": history[0]["total"],
-                "loss_end": history[-1]["total"],
-            },
-            "cumulative": {
-                "total_steps": total_steps,
-                "runs": runs,
-                "n_unique_clips": len(all_ids),
-                "trained_clip_ids": all_ids,
-            },
+            "m2": {"steps": int(steps), "lr": float(lr), "n_clips": len(samples),
+                   "loss_start": history[0]["total"], "loss_end": history[-1]["total"]},
+            "cumulative": {"total_steps": total_steps, "runs": runs, "n_unique_clips": len(all_ids), "trained_clip_ids": all_ids},
         }
         tmp = p_out.with_suffix(p_out.suffix + ".tmp")
         torch.save(payload, tmp)
@@ -767,16 +765,9 @@ def train_on_clips(
         out_path = str(p_out)
 
     return {
-        "steps": int(steps),
-        "total_steps": total_steps,
-        "runs": runs,
-        "n_clips": len(samples),
-        "n_unique_clips": len(all_ids),
-        "resumed_from": resumed_from,
-        "loss_start": history[0]["total"],
-        "loss_end": history[-1]["total"],
-        "rr_switches": rr_switches,
-        "rr_rise_switches": rr_rise_switches,
-        "ckpt_out": out_path,
-        "history": history,
+        "steps": int(steps), "total_steps": total_steps, "runs": runs,
+        "n_clips": len(samples), "n_unique_clips": len(all_ids), "resumed_from": resumed_from,
+        "loss_start": history[0]["total"], "loss_end": history[-1]["total"],
+        "rr_switches": rr_switches, "rr_rise_switches": rr_rise_switches,
+        "ckpt_out": out_path, "history": history,
     }

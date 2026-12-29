@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from avatar_one.sdk.head.bank import FORMAT, HeadBank, HeadPoseTrack
+from avatar_one.sdk.core.head_bank import FORMAT, HeadBank, HeadPoseTrack
 from avatar_one.sdk.head.basis import (
     AnchorSpec,
     HeadDeformBasis,
@@ -22,7 +22,7 @@ from avatar_one.sdk.head.expression import (
     estimate_eye_centers,
 )
 from avatar_one.sdk.head.fourier_graft import GraftResult, graft_head_to_body
-from avatar_one.sdk.head.ithm import match_head_skin_to_body, write_ithm_v1
+from avatar_one.sdk.head.ithm import compute_smooth_vertex_normals, match_head_skin_to_body, write_ithm_v1
 from avatar_one.sdk.head.loader import (
     DEFAULT_AVATAR_BANKS_ROOT,
     default_avatar_banks_root,
@@ -96,6 +96,7 @@ __all__ = [
     "bake_head_texture_direct",
     "band_metrics",
     "boundary_loops",
+    "compute_smooth_vertex_normals",
     "compute_volume_prior_scale",
     "count_flipped_triangles",
     "cut_function",

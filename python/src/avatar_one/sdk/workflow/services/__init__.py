@@ -47,6 +47,18 @@ from .fit_service import (  # noqa: E402
     FitMotionConfig,
     run_fit_motion,
 )
+from .head_service import (  # noqa: E402
+    FitHeadConfig,
+    FitHeadStitchConfig,
+    RenderHeadConfig,
+    run_fit_head,
+    run_fit_head_stitch,
+    run_render_head,
+)
+from .metrics_service import (  # noqa: E402
+    MotionMetricsConfig,
+    run_motion_metrics,
+)
 from .nn_service import (  # noqa: E402
     GenMotionConfig,
     InferNnConfig,
@@ -57,27 +69,53 @@ from .nn_service import (  # noqa: E402
     run_train_muscle_rl,
     run_train_nn,
 )
+from .runtime_service import (  # noqa: E402
+    ExportPreviewConfig,
+    RunBehaviorConfig,
+    RuntimeDemoConfig,
+    ScanClipsConfig,
+    run_behavior_program,
+    run_export_preview,
+    run_runtime_demo,
+    run_scan_clips,
+)
 
 __all__ = [
     "BakeBodyConfig",
     "ExportGlbConfig",
+    "ExportPreviewConfig",
     "ExportVideoConfig",
     "FitBodyConfig",
+    "FitHeadConfig",
+    "FitHeadStitchConfig",
     "FitMotionConfig",
     "GenMotionConfig",
     "ImportVideoConfig",
     "InferNnConfig",
+    "MotionMetricsConfig",
+    "RenderHeadConfig",
+    "RunBehaviorConfig",
+    "RuntimeDemoConfig",
+    "ScanClipsConfig",
     "ServiceResult",
     "TrainMuscleRlConfig",
     "TrainNnConfig",
     "run_bake_body",
+    "run_behavior_program",
     "run_export_glb",
+    "run_export_preview",
     "run_export_video",
     "run_fit_body",
+    "run_fit_head",
+    "run_fit_head_stitch",
     "run_fit_motion",
     "run_gen_motion",
     "run_import_video",
     "run_infer_nn",
+    "run_motion_metrics",
+    "run_render_head",
+    "run_runtime_demo",
+    "run_scan_clips",
     "run_train_muscle_rl",
     "run_train_nn",
 ]

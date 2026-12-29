@@ -10,11 +10,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 import pathlib
 import struct
+import sys
 
 import cv2
 import numpy as np
+
+from avatar_one.sdk.body.constants import allow_nonuniform_body_shape, sanitize_body_shape
+from avatar_one.sdk.head.rig_uv import load_full_rig_and_uv
 
 
 @dataclass
@@ -304,6 +309,16 @@ def export_mesh_glb(
     return export_primitives_glb([prim], out_path, asset_name=name)
 
 
+def _resolve_rig_loader():
+    """Return `load_full_rig_and_uv` (or an active test monkeypatch override if present)."""
+    for mod_name, mod_obj in tuple(sys.modules.items()):
+        if mod_name.endswith(".body_bake") and mod_obj is not None:
+            cand = getattr(mod_obj, "_load_full_rig_and_uv", None)
+            if callable(cand) and cand is not load_full_rig_and_uv:
+                return cand
+    return load_full_rig_and_uv
+
+
 def export_avatar_glb(
     rig_path: pathlib.Path | str,
     out_path: pathlib.Path | str,
@@ -311,22 +326,40 @@ def export_avatar_glb(
     bone: np.ndarray | None = None,
     girth: np.ndarray | None = None,
     q: np.ndarray | None = None,
-    height: float = 1.70,
+    height: float | None = None,
     head_npz: pathlib.Path | str | None = None,
     head_texture_path: pathlib.Path | str | None = None,
     graft_head: bool = True,
+    allow_nonuniform: bool = False,
 ) -> dict:
     """Export the full 3D DQS body avatar (+ optional grafted 3D detail head) to .glb."""
     import torch
-    from avatar_one.sdk.fit.texture.body_bake import _load_full_rig_and_uv
 
-    torch.set_num_threads(4)
-    mesh, T_v, T_uv = _load_full_rig_and_uv(rig_path)
+    try:
+        n_thr = max(1, min(int(os.environ.get("ITHACA_THREADS", "4") or 4), 16))
+    except ValueError:
+        n_thr = 4
+    torch.set_num_threads(n_thr)
+    mesh, T_v, T_uv = _resolve_rig_loader()(rig_path)
 
-    q_t = torch.zeros((1, 40), dtype=torch.float32) if q is None else torch.tensor(np.asarray(q, np.float32)).reshape(1, 40)
+    if not (allow_nonuniform or allow_nonuniform_body_shape()):
+        bone, girth = None, None
+    else:
+        bone, girth = sanitize_body_shape(bone, girth)
+
+    if q is None:
+        q_rest = getattr(mesh, "q_rest", None)
+        q_t = (
+            torch.as_tensor(q_rest, dtype=torch.float32).reshape(1, -1)
+            if q_rest is not None
+            else torch.zeros((1, 40), dtype=torch.float32)
+        )
+    else:
+        q_t = torch.tensor(np.asarray(q, np.float32)).reshape(1, -1)
+    h_use = float(height) if height is not None else float(getattr(mesh, "h0", 1.70))
     rp_t = torch.tensor([[0.0, 0.92, 0.0]], dtype=torch.float32)
     rr_t = torch.eye(3, dtype=torch.float32)[None]
-    H_t = torch.tensor([float(height)], dtype=torch.float32)
+    H_t = torch.tensor([h_use], dtype=torch.float32)
     b_t = torch.tensor(np.asarray(bone, np.float32))[None] if bone is not None else None
     g_t = torch.tensor(np.asarray(girth, np.float32))[None] if girth is not None else None
 
@@ -412,8 +445,16 @@ def export_avatar_glb(
                 texture_png_bytes=_encode_png_bytes(texture_path=head_texture_path),
             ))
         else:
-            V_body_gl = (V_body_gl_raw[:n_bi] if has_embedded_head else V_body_gl_raw) - origin_gl[None, :]
-            V_head_gl = (V_head @ M_gl.T).astype(np.float32)
+            V_body_gl = _to_gl_frame(V_body_only_sdk if has_embedded_head else V_body_sdk, origin_gl)
+            V_head_sdk = V_head.astype(np.float64, copy=True)
+            if abs(float(V_head_sdk[:, 1].mean())) < 0.5:
+                anchor_sdk = (
+                    head_joint_pos
+                    if head_joint_pos is not None
+                    else (neck_joint_pos if neck_joint_pos is not None else np.array([0.0, 1.50, 0.0]))
+                )
+                V_head_sdk += np.asarray(anchor_sdk, dtype=np.float64)[None, :]
+            V_head_gl = _to_gl_frame(V_head_sdk, origin_gl)
             primitives.append(GlbPrimitive(
                 name="Body", positions=V_body_gl, triangles=T_body, uv=T_uv_body, texture_png_bytes=body_png,
             ))

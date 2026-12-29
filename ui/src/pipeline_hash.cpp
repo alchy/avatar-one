@@ -134,12 +134,17 @@ std::filesystem::path resolveActiveBodyRig(const std::filesystem::path& root) {
 }  // namespace
 
 std::string computePipelineFingerprint(const std::string& repo_root) {
-    static constexpr const char* kFiles[5] = {
-        "python/src/avatar_one/sdk/nn/refine.py",
+    static constexpr const char* kFiles[10] = {
         "python/src/avatar_one/sdk/nn/infer.py",
-        "python/src/avatar_one/sdk/nn/masks.py",
-        "python/src/avatar_one/sdk/fit/contour_slices.py",
-        "python/src/avatar_one/sdk/runtime/preview.py",
+        "python/src/avatar_one/sdk/nn/model.py",
+        "python/src/avatar_one/sdk/nn/model_sttr.py",
+        "python/src/avatar_one/sdk/nn/refine_stages/segment.py",
+        "python/src/avatar_one/sdk/nn/refine_stages/silhouette.py",
+        "python/src/avatar_one/sdk/nn/refine_stages/head_eye_seating.py",
+        "python/src/avatar_one/sdk/perception/masks.py",
+        "python/src/avatar_one/sdk/physics/contour_slices.py",
+        "python/src/avatar_one/sdk/runtime/preview_stages/exporter.py",
+        "python/src/avatar_one/sdk/runtime/preview_stages/render_2d3d.py",
     };
 
     const std::filesystem::path root =
@@ -160,7 +165,26 @@ std::string computePipelineFingerprint(const std::string& repo_root) {
     }
     fnvFeedSep(h);
 
-    fnvFeedChunkedBinary(h, root / "data/derived/editor/fitnet_teacher.pt");
+    std::filesystem::path ckpt;
+    const std::string raw_ckpt = trimEnv("AVATAR_ONE_FITNET_CKPT");
+    if (!raw_ckpt.empty()) {
+        const auto cand = expandUserPath(raw_ckpt);
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(cand, ec)) {
+            ckpt = cand;
+        }
+    }
+    if (ckpt.empty()) {
+        ckpt = root / "data/derived/editor/fitnet_teacher.pt";
+    }
+    fnvFeedChunkedBinary(h, ckpt);
+    fnvFeedSep(h);
+
+    const std::string nu = toLowerAscii(trimEnv("AVATAR_ONE_NONUNIFORM_SHAPE"));
+    if (nu == "1" || nu == "true" || nu == "yes" || nu == "on") {
+        static constexpr char kNuFlag[] = "nonuniform=1";
+        fnvFeedBytes(h, kNuFlag, static_cast<std::streamsize>(sizeof(kNuFlag) - 1));
+    }
 
     char out[24];
     std::snprintf(out, sizeof(out), "%016llx", static_cast<unsigned long long>(h));

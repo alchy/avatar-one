@@ -56,7 +56,33 @@ HeadFitEditorApp::HeadFitEditorApp(
 }
 
 HeadFitEditorApp::~HeadFitEditorApp() {
+    cancel_.store(true);
     if (worker_.joinable()) worker_.join();
+}
+
+void HeadFitEditorApp::releaseTextures() {
+    auto rel = [&](ImageId& id) {
+        if (id.valid()) {
+            services_.images().release(id);
+            id = {};
+        }
+    };
+    rel(body_tex_);
+    rel(body_bump_);
+    rel(head_tex_);
+    rel(head_bump_);
+}
+
+void HeadFitEditorApp::onShutdown() {
+    cancel_.store(true);
+    if (worker_.joinable()) worker_.join();
+    if (viewport_) {
+        if (body_layer_ != 0) { viewport_->removeMesh(body_layer_); body_layer_ = 0; }
+        if (head_layer_ != 0) { viewport_->removeMesh(head_layer_); head_layer_ = 0; }
+        if (mandrel_layer_ != 0) { viewport_->removeMesh(mandrel_layer_); mandrel_layer_ = 0; }
+        viewport_.reset();
+    }
+    releaseTextures();
 }
 
 void HeadFitEditorApp::setCameraNeckFront() {
@@ -164,6 +190,7 @@ void HeadFitEditorApp::triggerRebuild(bool save_fitted) {
     const std::string py = python_exe_;
     const std::string root = repo_root_;
     const std::string odir = out_dir_;
+    cancel_.store(false);
     busy_.store(true);
     {
         std::lock_guard<std::mutex> lk(status_mtx_);
@@ -213,7 +240,7 @@ void HeadFitEditorApp::triggerRebuild(bool save_fitted) {
         const auto st = proc.start(spec);
         if (st.ok()) {
             FileLineSink sink(log_path);
-            const auto res = proc.wait(sink, nullptr);
+            const auto res = proc.wait(sink, &cancel_);
             rc = res.ok() ? res.value().code : -1;
         } else {
             std::ofstream err_ofs(log_path, std::ios::trunc);
@@ -226,7 +253,7 @@ void HeadFitEditorApp::triggerRebuild(bool save_fitted) {
                               : "Chyba při výpočtu (viz last_run.log)";
         }
         busy_.store(false);
-        if (rc == 0) reload_pending_.store(true);
+        if (rc == 0 && !cancel_.load()) reload_pending_.store(true);
     });
 }
 
@@ -289,6 +316,7 @@ void HeadFitEditorApp::loadMeshesAndMetrics() {
 
     if (body_layer_ != 0) { viewport_->removeMesh(body_layer_); body_layer_ = 0; }
     if (head_layer_ != 0) { viewport_->removeMesh(head_layer_); head_layer_ = 0; }
+    releaseTextures();
 
     auto loadLayer = [&](const std::string& bin_path, const std::string& json_path, MeshClip& clip,
                          std::vector<float>& base_pos, std::vector<float>& cur_pos,

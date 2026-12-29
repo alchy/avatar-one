@@ -251,20 +251,23 @@ TEST_CASE("WorkflowRunner live scan-clips and export-preview produce parseable i
 #endif
     WorkflowRunner runner(cfg);
     WorkflowState st;
-    const auto res = runner.runSync({"scan-clips"}, &st);
+    const auto tmp_clips = std::filesystem::temp_directory_path() / "avatar_one_ui_test_clips_index.json";
+    std::error_code ec;
+    std::filesystem::remove(tmp_clips, ec);
+    const auto res = runner.runSync({"scan-clips", "--out", tmp_clips.string()}, &st);
     CHECK(res.exit_code == 0);
 
-    const auto clips_path = std::filesystem::path(cfg.repo_root) / "data/derived/editor/clips_index.json";
-    REQUIRE(std::filesystem::exists(clips_path));
+    REQUIRE(std::filesystem::exists(tmp_clips));
     ClipCatalog cat;
-    REQUIRE(cat.loadFromFile(clips_path.string()));
+    const bool loaded_clips = cat.loadFromFile(tmp_clips.string());
+    std::filesystem::remove(tmp_clips, ec);
+    REQUIRE(loaded_clips);
     if (!cat.clips.empty() && !cat.clips[0].arrays_path.empty()) {
         const auto tmp_prev = std::filesystem::temp_directory_path() / "avatar_one_ui_test_preview.json";
         const auto res2 = runner.runSync({"export-preview", "--arrays", cat.clips[0].arrays_path, "--out", tmp_prev.string()}, &st);
         CHECK(res2.exit_code == 0);
         PreviewClip clip;
         const bool ok = clip.loadFromFile(tmp_prev.string());
-        std::error_code ec;
         std::filesystem::remove(tmp_prev, ec);
         REQUIRE(ok);
         CHECK(clip.frameCount() > 0);
@@ -521,10 +524,14 @@ TEST_CASE("Cross-language pipeline_hash: C++ computePipelineFingerprint matches 
     std::error_code ec;
     std::filesystem::remove_all(tmp_repo, ec);
     std::filesystem::create_directories(tmp_repo / "data/derived/editor", ec);
-    std::filesystem::create_directories(tmp_repo / "python/src/avatar_one/sdk/nn", ec);
+    std::filesystem::create_directories(tmp_repo / "python/src/avatar_one/sdk/nn/refine_stages", ec);
     {
-        std::ofstream f(tmp_repo / "python/src/avatar_one/sdk/nn/refine.py", std::ios::binary);
-        f << "# synthetic refine\n";
+        std::ofstream f(tmp_repo / "python/src/avatar_one/sdk/nn/infer.py", std::ios::binary);
+        f << "# synthetic infer\n";
+    }
+    {
+        std::ofstream f2(tmp_repo / "python/src/avatar_one/sdk/nn/refine_stages/segment.py", std::ios::binary);
+        f2 << "# synthetic refine segment\n";
     }
     {
         std::ofstream ckpt(tmp_repo / "data/derived/editor/fitnet_teacher.pt", std::ios::binary);

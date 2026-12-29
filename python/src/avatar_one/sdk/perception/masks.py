@@ -8,24 +8,31 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import pathlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import cv2
 import numpy as np
 
+_LOG = logging.getLogger(__name__)
 MASK_CACHE_VER = 2  # B6/4d3c999: verze keše masks.npz (starší soubory bez ver mají ver=0 a přepočítají se)
+
+
+def _resolve_cache_file(cache_path: str | os.PathLike | None) -> pathlib.Path | None:
+    if not cache_path:
+        return None
+    p = pathlib.Path(cache_path)
+    p = (p / "masks.npz") if p.is_dir() else p
+    return p if p.is_file() else None
 
 
 def mask_cache_version(cache_path: str | os.PathLike | None) -> int:
     """Vrátí uloženou verzi `ver` z `masks.npz` (0 = neexistuje nebo starý formát bez `ver`)."""
-    if not cache_path:
-        return 0
-    p = pathlib.Path(cache_path)
-    if p.is_dir():
-        p = p / "masks.npz"
-    if not p.is_file():
+    p = _resolve_cache_file(cache_path)
+    if p is None:
         return 0
     try:
         with np.load(p, allow_pickle=False) as z:
@@ -36,18 +43,13 @@ def mask_cache_version(cache_path: str | os.PathLike | None) -> int:
 
 def mask_cache_is_fresh(cache_path: str | os.PathLike | None) -> bool:
     """True pokud `masks.npz` existuje, obsahuje pole `mask` a má `ver >= MASK_CACHE_VER`."""
-    if not cache_path:
-        return False
-    p = pathlib.Path(cache_path)
-    if p.is_dir():
-        p = p / "masks.npz"
-    if not p.is_file():
+    p = _resolve_cache_file(cache_path)
+    if p is None:
         return False
     try:
         with np.load(p, allow_pickle=False) as z:
-            if "ver" not in z.files or "mask" not in z.files:
-                return False
-            return int(np.asarray(z["ver"]).reshape(-1)[0]) >= MASK_CACHE_VER
+            return ("ver" in z.files and "mask" in z.files
+                    and int(np.asarray(z["ver"]).reshape(-1)[0]) >= MASK_CACHE_VER)
     except Exception:
         return False
 
@@ -63,9 +65,7 @@ class ForegroundMasks:
 
 
 def find_mask_cache(
-    video_stem: str,
-    cache_dir: str | os.PathLike | None = None,
-    require_fresh: bool = False,
+    video_stem: str, cache_dir: str | os.PathLike | None = None, require_fresh: bool = False,
 ) -> pathlib.Path | None:
     """Najde předpočítaný `masks.npz` pro `video_stem` (upřednostní aktuální `ver >= MASK_CACHE_VER`)."""
     from avatar_one.sdk.core.paths import mask_cache_candidates
@@ -74,9 +74,7 @@ def find_mask_cache(
     for p in existing:
         if mask_cache_is_fresh(p):
             return p
-    if require_fresh:
-        return None
-    return existing[0] if existing else None
+    return None if require_fresh else (existing[0] if existing else None)
 
 
 def find_u2net_onnx(onnx_path: str | os.PathLike | None = None) -> pathlib.Path | None:
@@ -127,17 +125,12 @@ def segment_person_onnx(bgr: np.ndarray, session, keep_all_components: bool = Fa
     return _clean_largest_component(mask_u8)
 
 
-def segment_person_opencv(
-    bgr: np.ndarray,
-    hint_mask: np.ndarray | None = None,
-) -> tuple[np.ndarray, str]:
+def segment_person_opencv(bgr: np.ndarray, hint_mask: np.ndarray | None = None) -> tuple[np.ndarray, str]:
     """Fallback bez ONNX: přesný ořez na studiovém pozadí (`bg_std < 20`), jinak GrabCut."""
     H, W = bgr.shape[:2]
     corners = np.concatenate([
-        bgr[:12, :12].reshape(-1, 3),
-        bgr[:12, -12:].reshape(-1, 3),
-        bgr[-12:, :12].reshape(-1, 3),
-        bgr[-12:, -12:].reshape(-1, 3),
+        bgr[:12, :12].reshape(-1, 3), bgr[:12, -12:].reshape(-1, 3),
+        bgr[-12:, :12].reshape(-1, 3), bgr[-12:, -12:].reshape(-1, 3),
     ], axis=0).astype(np.float32)
     bg_med = np.median(corners, axis=0)
     bg_std = float(np.std(corners))
@@ -177,11 +170,7 @@ def segment_person_opencv(
         return np.zeros((H, W), dtype=bool), "grabcut"
 
 
-def extract_mask_contours(
-    mask: np.ndarray,
-    min_hole_area: float = 24.0,
-    smooth_win: int = 3,
-) -> list[np.ndarray]:
+def extract_mask_contours(mask: np.ndarray, min_hole_area: float = 24.0, smooth_win: int = 3) -> list[np.ndarray]:
     """Extrahuje vnější obrys i vnitřní díry (např. mezeru mezi rukou a pasem) přes `cv2.RETR_CCOMP`."""
     m_u8 = (np.asarray(mask) > 0).astype(np.uint8) * 255
     contours, hier = cv2.findContours(m_u8, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
@@ -243,17 +232,11 @@ def compute_mask_iou(mask_a: np.ndarray, mask_b: np.ndarray) -> float:
 
 
 def filter_disconnected_by_pose(
-    mask: np.ndarray,
-    kp2d: np.ndarray | None,
-    scale: float = 1.0,
-    radius: int = 6,
-    score: np.ndarray | None = None,
-    min_score: float = 0.30,
+    mask: np.ndarray, kp2d: np.ndarray | None, scale: float = 1.0, radius: int = 6,
+    score: np.ndarray | None = None, min_score: float = 0.30,
 ) -> np.ndarray:
     """Odstraní nespojité komponenty masky mimo ragdoll kostru (svítidla, stativy, vodoznaky, 2. osoba).
-
-    Ponechá pouze souvislé 8-komponenty obsahující alespoň 1 validní 2D kloub (`score >= min_score`)
-    v toleranci `radius` px. Portováno z `ithaca-avatar4` (07901e9 + 1fbafdf + 4366f7e).
+    Ponechá souvislé 8-komponenty obsahující alespoň 1 validní 2D kloub (`score >= min_score`) v `radius` px.
     """
     m = np.asarray(mask) > 0
     if kp2d is None or not m.any():
@@ -269,11 +252,7 @@ def filter_disconnected_by_pose(
         kp[sc[: len(kp)] < float(min_score)] = np.nan
     elif raw_kp.ndim == 2 and raw_kp.shape[-1] >= 3:
         kp[raw_kp[:, 2] < float(min_score)] = np.nan
-    finite = (
-        np.isfinite(kp[:, 0]) & np.isfinite(kp[:, 1])
-        & (kp[:, 0] > 0) & (kp[:, 0] < w)
-        & (kp[:, 1] > 0) & (kp[:, 1] < h)
-    )
+    finite = np.isfinite(kp[:, 0]) & np.isfinite(kp[:, 1]) & (kp[:, 0] > 0) & (kp[:, 0] < w) & (kp[:, 1] > 0) & (kp[:, 1] < h)
     pts = kp[finite]
     if len(pts) < 4:
         return m
@@ -281,30 +260,80 @@ def filter_disconnected_by_pose(
     rad = max(1, int(radius))
     for x, y in pts:
         ix, iy = int(round(float(x))), int(round(float(y)))
-        patch = labels[max(0, iy - rad):min(h, iy + rad + 1), max(0, ix - rad):min(w, ix + rad + 1)]
-        for lb in np.unique(patch):
+        for lb in np.unique(labels[max(0, iy - rad):min(h, iy + rad + 1), max(0, ix - rad):min(w, ix + rad + 1)]):
             if lb > 0:
                 hits[int(lb)] += 1
     if hits[1:].max() == 0:
         return m
     keep_ids = np.nonzero(hits >= 1)[0]
     keep_ids = keep_ids[keep_ids > 0]
-    if len(keep_ids) == 0:
-        return m
-    return np.isin(labels, keep_ids)
+    return np.isin(labels, keep_ids) if len(keep_ids) > 0 else m
+
+
+def _load_mask_array_with_outline(mz, cache_p: pathlib.Path, prefer_outline: bool = True) -> np.ndarray:
+    """Vrátí pole masek z otevřeného `masks.npz` s volitelným `outline.npz` a kontrolou pokrytí."""
+    m_arr = np.asarray(mz["mask"])
+    op = cache_p.with_name("outline.npz")
+    if prefer_outline and op.is_file():
+        try:
+            with np.load(op, allow_pickle=True) as oz:
+                if "mask" in oz.files:
+                    om = oz["mask"]
+                    if len(om) >= len(m_arr):
+                        om_sub = om[: len(m_arr)]
+                        rm_cov, om_cov = float(m_arr.mean()), float(om_sub.mean())
+                        mode = str(oz["mode"].item()) if "mode" in oz.files else ""
+                        lo_r = 0.20 if mode in ("temporal", "stabilized", "repair") else 0.50
+                        hi_r = 1.65 if mode == "repair" else 1.50
+                        if 0.008 <= om_cov < 0.45 and (rm_cov <= 1e-6 or lo_r * rm_cov <= om_cov <= hi_r * rm_cov):
+                            m_arr = np.array(om_sub, copy=True)
+        except Exception as exc:
+            _LOG.warning("Selhalo načtení outline.npz (%s): %s", op, exc)
+    return m_arr
+
+
+def load_cached_clip_masks(
+    video_stem: str,
+    frames: Sequence[int] | np.ndarray,
+    kp2d_det: np.ndarray | None = None,
+    kp2d_score: np.ndarray | None = None,
+    cache_dir: str | os.PathLike | None = None,
+) -> tuple[dict[int, np.ndarray] | None, float]:
+    """Načte předpočítané masky klipu z `masks.npz` (+ `outline.npz` s kontrolou pokrytí) pouze pro čtení."""
+    if not video_stem or len(frames) == 0:
+        return None, 1.0
+    mp = find_mask_cache(video_stem, cache_dir=cache_dir)
+    if mp is None or not mp.is_file():
+        return None, 1.0
+    try:
+        with np.load(mp, allow_pickle=False) as mz:
+            if "mask" not in mz.files:
+                return None, 1.0
+            m_arr = _load_mask_array_with_outline(mz, mp, prefer_outline=True)
+            fr_m = mz["frame"].astype(int) if "frame" in mz.files else np.arange(len(m_arr), dtype=int)
+            sc = float(mz["scale"]) if "scale" in mz.files else 1.0
+            ix_m = {int(f): i for i, f in enumerate(fr_m)}
+            out: dict[int, np.ndarray] = {}
+            for ti, fi in enumerate(frames):
+                fi_i = int(fi)
+                if fi_i not in ix_m:
+                    continue
+                mf = np.asarray(m_arr[ix_m[fi_i]]) > 0
+                if kp2d_det is not None and ti < len(kp2d_det):
+                    sc_t = kp2d_score[ti] if (kp2d_score is not None and ti < len(kp2d_score)) else None
+                    mf = filter_disconnected_by_pose(mf, kp2d_det[ti], scale=sc, score=sc_t)
+                out[fi_i] = mf
+            return (out, sc) if out else (None, 1.0)
+    except Exception as exc:
+        _LOG.warning("Selhalo načtení keše masek (%s): %s", mp, exc)
+        return None, 1.0
 
 
 def extract_foreground_masks(
-    video_path: str | os.PathLike,
-    frames: list[int] | np.ndarray,
-    max_width: int = 640,
-    prefer_outline: bool = True,
-    cache_dir: str | os.PathLike | None = None,
-    onnx_path: str | os.PathLike | None = None,
-    hint_masks: dict[int, np.ndarray] | None = None,
-    threads: int = 2,
-    video_stem: str | None = None,
-    kp2d_by_frame: dict[int, np.ndarray] | None = None,
+    video_path: str | os.PathLike, frames: list[int] | np.ndarray, max_width: int = 640,
+    prefer_outline: bool = True, cache_dir: str | os.PathLike | None = None,
+    onnx_path: str | os.PathLike | None = None, hint_masks: dict[int, np.ndarray] | None = None,
+    threads: int = 2, video_stem: str | None = None, kp2d_by_frame: dict[int, np.ndarray] | None = None,
     auto_rebuild: bool = True,
 ) -> ForegroundMasks:
     """Extrahuje čisté masky popředí pro zadané snímky videa (`cache -> ONNX u2net_human_seg -> OpenCV`)."""
@@ -326,22 +355,8 @@ def extract_foreground_masks(
     if cache_usable and cache_p is not None:
         try:
             with np.load(cache_p, allow_pickle=False) as mz:
-                fr_arr = mz["frame"].astype(int) if "frame" in mz.files else np.arange(len(mz["mask"]), dtype=int)
-                m_arr = mz["mask"]
-                op = cache_p.with_name("outline.npz")
-                if prefer_outline and op.is_file():
-                    oz = np.load(op, allow_pickle=True)
-                    om = oz["mask"]
-                    if len(om) >= len(m_arr):
-                        om_sub = om[:len(m_arr)]
-                        rm_cov = float(m_arr.mean())
-                        om_cov = float(om_sub.mean())
-                        mode = str(oz["mode"].item()) if "mode" in oz.files else ""
-                        lo_ratio = 0.20 if mode in ("temporal", "stabilized", "repair") else 0.50
-                        hi_ratio = 1.65 if mode == "repair" else 1.50
-                        # Ochrana proti rozbitému outline.npz na nestudiových videích (ac8b82b + 07901e9)
-                        if 0.008 <= om_cov < 0.45 and (rm_cov <= 1e-6 or lo_ratio * rm_cov <= om_cov <= hi_ratio * rm_cov):
-                            m_arr = om_sub
+                m_arr = _load_mask_array_with_outline(mz, cache_p, prefer_outline=prefer_outline)
+                fr_arr = mz["frame"].astype(int) if "frame" in mz.files else np.arange(len(m_arr), dtype=int)
                 ix = {int(f): i for i, f in enumerate(fr_arr)}
                 sc = float(mz["scale"]) if "scale" in mz.files else 1.0
                 hit_frames = [f for f in want if f in ix]
@@ -357,7 +372,8 @@ def extract_foreground_masks(
                         cached_masks[f] = mf
                     if len(cached_masks) == len(want):
                         return ForegroundMasks(cached_masks, sc, (W0, H0), "cache")
-        except Exception:
+        except Exception as exc:
+            _LOG.warning("Selhalo čtení keše masek (%s): %s", cache_p, exc)
             cached_masks = {}
 
     missing = [f for f in want if f not in cached_masks]
@@ -434,7 +450,8 @@ def extract_foreground_masks(
                         if len(old_m) > 0 and old_m.shape[1:] == (H, W):
                             for fi_o, mo in zip(old_fr, old_m):
                                 merged[int(fi_o)] = (np.asarray(mo) > 0)
-                except Exception:
+                except Exception as exc:
+                    _LOG.warning("Selhalo sloučení předchozí keše masek (%s): %s", local_cache, exc)
                     merged = {}
             for fi_n, mn in newly_computed.items():
                 if mn.shape == (H, W):
@@ -444,46 +461,30 @@ def extract_foreground_masks(
                 m_stack = np.stack([merged[k] for k in s_fr], axis=0).astype(bool)
                 tmp_p = local_cache.with_name("masks.tmp.npz")
                 np.savez_compressed(
-                    tmp_p,
-                    frame=np.asarray(s_fr, dtype=np.int32),
-                    mask=m_stack,
-                    scale=np.float32(scale),
-                    W=np.int32(W0),
-                    H=np.int32(H0),
-                    ver=np.int32(MASK_CACHE_VER),
+                    tmp_p, frame=np.asarray(s_fr, dtype=np.int32), mask=m_stack, scale=np.float32(scale),
+                    W=np.int32(W0), H=np.int32(H0), ver=np.int32(MASK_CACHE_VER),
                 )
                 tmp_p.replace(local_cache)
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("Selhal zápis keše masek pro %s: %s", stem, exc)
 
     return ForegroundMasks(masks=masks, scale=scale, src_size=(W0, H0), source=src_used)
 
 
 _LIMB_CHAINS: tuple[tuple[str, str, float], ...] = (
-    ("shoulder_l", "elbow_l", 0.025),
-    ("elbow_l", "wrist_l", 0.021),
-    ("shoulder_r", "elbow_r", 0.025),
-    ("elbow_r", "wrist_r", 0.021),
-    ("hip_l", "knee_l", 0.038),
-    ("knee_l", "ankle_l", 0.030),
-    ("hip_r", "knee_r", 0.038),
-    ("knee_r", "ankle_r", 0.030),
+    ("shoulder_l", "elbow_l", 0.025), ("elbow_l", "wrist_l", 0.021),
+    ("shoulder_r", "elbow_r", 0.025), ("elbow_r", "wrist_r", 0.021),
+    ("hip_l", "knee_l", 0.038), ("knee_l", "ankle_l", 0.030),
+    ("hip_r", "knee_r", 0.038), ("knee_r", "ankle_r", 0.030),
 )
 
 
 def complete_mask_missing_limbs(
-    mask: np.ndarray,
-    kp2d: np.ndarray,
-    score: np.ndarray,
-    ix: dict[str, int],
-    *,
-    scale: float = 1.0,
-    conf_thr: float = 0.50,
+    mask: np.ndarray, kp2d: np.ndarray, score: np.ndarray, ix: dict[str, int],
+    *, scale: float = 1.0, conf_thr: float = 0.50,
 ) -> np.ndarray:
-    """Doplní do binární masky končetinu vynechanou segmentací (např. holá paže proti béžové stěně),
-    pokud mají oba její 2D klouby vysokou jistotu (`>= conf_thr`), rodič navazuje na masku a dítě leží mimo masku.
-
-    Zero-regression: pokud jsou všechny spolehlivé klouby už uvnitř masky, vrací původní masku beze změny.
+    """Doplní do binární masky končetinu vynechanou segmentací, pokud mají oba její 2D klouby
+    vysokou jistotu (`>= conf_thr`), rodič navazuje na masku a dítě leží mimo masku.
     """
     mb = np.asarray(mask) > 0
     if not mb.any():
@@ -536,6 +537,6 @@ def complete_mask_missing_limbs(
 __all__ = [
     "ForegroundMasks", "MASK_CACHE_VER", "complete_mask_missing_limbs", "compute_mask_iou",
     "extract_foreground_masks", "extract_mask_contours", "extract_mask_spline",
-    "filter_disconnected_by_pose", "find_mask_cache", "find_u2net_onnx",
+    "filter_disconnected_by_pose", "find_mask_cache", "find_u2net_onnx", "load_cached_clip_masks",
     "mask_cache_is_fresh", "mask_cache_version", "segment_person_onnx", "segment_person_opencv",
 ]

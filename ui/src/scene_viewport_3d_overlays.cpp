@@ -53,13 +53,14 @@ void SceneViewport3D::updateAnalyticsOverlays(
         }
     }
 
+    float shift_x = 0.0f, shift_z = 0.0f;
+    if (show_analytics && controls.treadmill_mode) {
+        mesh_clip_.frameCenterXZ(fidx, shift_x, shift_z);
+    }
+
     if (show_analytics && !preview_clip.empty() && !preview_clip.edges.empty()) {
         const int p_idx = std::clamp(playback.frame_index, 0, preview_clip.frameCount() - 1);
         const auto& pfr = preview_clip.frames[static_cast<size_t>(p_idx)];
-        float shift_x = 0.0f, shift_z = 0.0f;
-        if (controls.treadmill_mode) {
-            mesh_clip_.frameCenterXZ(fidx, shift_x, shift_z);
-        }
         const ithaca::view::Rgba bone_col = (view_mode == ViewMode::Wireframe)
                                                 ? ithaca::view::Rgba{0.98f, 0.80f, 0.28f, 0.92f}
                                                 : ithaca::view::Rgba{0.28f, 0.96f, 0.62f, 0.85f};
@@ -80,10 +81,6 @@ void SceneViewport3D::updateAnalyticsOverlays(
     }
 
     if (show_analytics && !preview_clip.joint_splines.empty()) {
-        float shift_x = 0.0f, shift_z = 0.0f;
-        if (controls.treadmill_mode) {
-            mesh_clip_.frameCenterXZ(fidx, shift_x, shift_z);
-        }
         for (size_t si = 0; si < preview_clip.joint_splines.size(); ++si) {
             const auto& sp = preview_clip.joint_splines[si];
             const size_t n_pts = sp.points.size();
@@ -156,14 +153,12 @@ void SceneViewport3D::updateAnalyticsOverlays(
 
     std::vector<ithaca::view3d::PointMarker> fp_markers;
     if (show_analytics && !preview_clip.footprints.empty()) {
-        const float cx = controls.treadmill_mode ? 0.0f : preview_clip.center_x;
-        const float cz = controls.treadmill_mode ? 0.0f : preview_clip.center_z;
         fp_markers.reserve(preview_clip.footprints.size());
         uint32_t pid = 100;
         for (const auto& fm : preview_clip.footprints) {
             ithaca::view3d::PointMarker pm;
             pm.id = pid++;
-            pm.position = {fm.x - cx - ox, 0.006f, fm.z - cz - oz};
+            pm.position = {fm.x - shift_x, 0.006f, fm.z - shift_z};
             if (fm.slip_mm > 15.0f) {
                 pm.color = {0.95f, 0.25f, 0.28f, 0.95f};
             } else if (fm.foot == 0) {

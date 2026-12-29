@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from .species import template_sha8
+
 D = np.radians
 
 
@@ -104,9 +106,8 @@ class Anatomy:
             r.append(0.2 * max(abs(cb - tb) - D(15), 0.0))  # krk navazuje na hrudník
         if tf is not None and cfl is not None:
             r.append(0.15 * max(abs(cfl - tf) - D(25), 0.0))
-        ct, an = g("cervical_twist"), g("atlanto_nod")
-        cf = g("cervical_flexion")
-        if cf is not None and an is not None:
+        an = g("atlanto_nod")
+        if cfl is not None and an is not None:
             r.append(0.2 * max(abs(an) - D(15), 0.0))
         # krajní polohy: per-side okraj omezený vzdáleností od neutrálu (0), aby neutrál měl vždy 0 penalizaci
         span = self.hi - self.lo
@@ -140,11 +141,17 @@ class Anatomy:
         return out
 
 
-_CACHE: dict = {}
+_CACHE: dict[tuple, Anatomy] = {}
+
+
+def _cache_key(t) -> tuple:
+    dof_names = tuple(getattr(t, "dof_names", None) or (d.name for d in getattr(t, "dofs", ())))
+    sha = getattr(t, "sha8", "") or (template_sha8(t) if hasattr(t, "segments") else "")
+    return (str(getattr(t, "id", "")), str(sha), len(dof_names), dof_names)
 
 
 def for_template(t, q_rest=None) -> Anatomy:
-    k = id(t)
+    k = _cache_key(t)
     if k not in _CACHE:
         _CACHE[k] = Anatomy(t, q_rest)
     elif q_rest is not None:  # klidová póza avatara má přednost (rytmus lopatky od klidu)

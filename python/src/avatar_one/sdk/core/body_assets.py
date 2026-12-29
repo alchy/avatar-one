@@ -2,18 +2,20 @@
 
 Dva druhy rigu:
 
-- **base rig** (`base_rig.npz`): původní 20 191-vrcholová quad DQS síť s per-corner UV (`F`, `uv`, `loop_vert`).
-  Je to *vstup* řetězce: přišití hlavy (`head_bridge`), UV bake textury těla, export GLB a náhledy.
-- **final body rig** (`default_body_rig.npz`): nové anatomické tělo (přišité nohy, ruce, zkrácený krk).
-  Trojúhelníková síť `V/T/W/UV` + hrubá varianta `*_coarse` a `n_body`
-  (prvních `n_body` vrcholů je tělo, zbytek hlava). Vedle leží ITHM meshe `default_body.bin` a `default_head.bin`.
+- **final body rig** (`default_body_rig.npz`, výchozí): 59 929-vrcholové anatomické tělo
+  s odhaleným anatomickým krkem, přišitýma nohama a rukama. Trojúhelníková síť `V/T/W/UV`
+  + hrubá varianta `*_coarse` a `n_body` (prvních `n_body` vrcholů je tělo, zbytek hlava).
+  Vedle leží ITHM meshe `default_body.bin` a `default_head.bin`.
+- **base rig** (`base_rig.npz`): původní 20 191-vrcholová quad DQS síť s per-corner UV (`F`, `uv`, `loop_vert`)
+  pro legacy přišití hlavy, UV bake textury těla a zpětnou kompatibilitu (`AVATAR_ONE_BODY=base`).
 
 Pořadí hledání (první existující vyhrává):
 
-1. explicitní proměnná prostředí (`AVATAR_ONE_BASE_RIG`, `AVATAR_ONE_BODY_RIG`),
-2. lokální `data/derived/avatar/_base/` v tomto repu (+ `data/models/` pro base rig).
+1. explicitní proměnná prostředí (`AVATAR_ONE_BODY_RIG`, `AVATAR_ONE_BASE_RIG`),
+2. lokální `data/derived/avatar/_base/` v aktivním `data_dir(repo_root)` (+ `data/models/` pro base rig).
 
-Každý projekt nese vlastní kopii současného těla – žádné čtení ze sesterských rep za běhu.
+Tělové assety jsou 100 % lokální v tomto repozitáři (žádné čtení těla ze sesterských rep);
+volitelný read-only fallback pro externí video/klip/masková metadata řídí `AVATAR_ONE_DISABLE_SIBLING_FALLBACK`.
 
 `AVATAR_ONE_BODY=base` vypne použití finálního těla (vše jede na base rigu).
 """
@@ -23,7 +25,7 @@ from __future__ import annotations
 import os
 import pathlib
 
-from avatar_one.sdk.core.paths import BASE_DIR, MODELS_DIR, REPO_ROOT, env_file
+from avatar_one.sdk.core.paths import default_species_template, derived_dir, env_file, models_dir
 
 BASE_RIG_NAME = "base_rig.npz"
 BODY_RIG_NAME = "default_body_rig.npz"
@@ -35,20 +37,24 @@ def _env_path(name: str) -> pathlib.Path | None:
     return env_file(name)
 
 
-def base_rig_candidates() -> list[pathlib.Path]:
-    return [BASE_DIR / BASE_RIG_NAME, MODELS_DIR / BASE_RIG_NAME]
+def _base_dir(repo_root: str | os.PathLike | None = None) -> pathlib.Path:
+    return derived_dir(repo_root) / "avatar" / "_base"
 
 
-def body_rig_candidates() -> list[pathlib.Path]:
-    return [BASE_DIR / BODY_RIG_NAME]
+def base_rig_candidates(repo_root: str | os.PathLike | None = None) -> list[pathlib.Path]:
+    return [_base_dir(repo_root) / BASE_RIG_NAME, models_dir(repo_root) / BASE_RIG_NAME]
 
 
-def find_base_rig() -> pathlib.Path | None:
+def body_rig_candidates(repo_root: str | os.PathLike | None = None) -> list[pathlib.Path]:
+    return [_base_dir(repo_root) / BODY_RIG_NAME]
+
+
+def find_base_rig(repo_root: str | os.PathLike | None = None) -> pathlib.Path | None:
     """Původní quad DQS rig (`base_rig.npz`) nebo `None`."""
     env = _env_path("AVATAR_ONE_BASE_RIG")
     if env is not None:
         return env
-    for p in base_rig_candidates():
+    for p in base_rig_candidates(repo_root):
         if p.is_file():
             return p
     return None
@@ -58,27 +64,27 @@ def final_body_enabled() -> bool:
     return os.environ.get("AVATAR_ONE_BODY", "").strip().lower() not in ("base", "old", "0", "off")
 
 
-def find_final_body_rig() -> pathlib.Path | None:
+def find_final_body_rig(repo_root: str | os.PathLike | None = None) -> pathlib.Path | None:
     """Nové anatomické tělo (`default_body_rig.npz`) nebo `None` (i když je vypnuté přes `AVATAR_ONE_BODY=base`)."""
     if not final_body_enabled():
         return None
     env = _env_path("AVATAR_ONE_BODY_RIG")
     if env is not None:
         return env
-    for p in body_rig_candidates():
+    for p in body_rig_candidates(repo_root):
         if p.is_file():
             return p
     return None
 
 
-def find_body_rig() -> pathlib.Path | None:
+def find_body_rig(repo_root: str | os.PathLike | None = None) -> pathlib.Path | None:
     """Rig pro pózu/fit: finální tělo, pokud existuje, jinak base rig."""
-    return find_final_body_rig() or find_base_rig()
+    return find_final_body_rig(repo_root) or find_base_rig(repo_root)
 
 
-def find_final_body_meshes() -> tuple[pathlib.Path, pathlib.Path | None] | None:
+def find_final_body_meshes(repo_root: str | os.PathLike | None = None) -> tuple[pathlib.Path, pathlib.Path | None] | None:
     """ITHM meshe finálního těla `(default_body.bin, default_head.bin | None)` vedle `default_body_rig.npz`."""
-    rig = find_final_body_rig()
+    rig = find_final_body_rig(repo_root)
     if rig is None:
         return None
     body = rig.with_name(BODY_BIN_NAME)
@@ -99,25 +105,10 @@ def is_final_body_rig(path: str | os.PathLike) -> bool:
 def resolve_pipeline_skeleton_and_rig(repo_root: str | os.PathLike) -> tuple[pathlib.Path, pathlib.Path | None]:
     """Deterministické dohledání aktivní šablony kostry a rigu vůči `repo_root` (1:1 s C++ `pipeline_hash.cpp`)."""
     root = pathlib.Path(repo_root)
-    raw_skel = os.environ.get("AVATAR_ONE_SKELETON", "").strip()
-    mode = raw_skel.lower()
-    if mode in ("", "rig", "human-rig", "human-ragdoll-avatar"):
-        skel_p = root / "templates" / "species" / "human-rig.json"
-    elif mode in ("ragdoll", "human-ragdoll"):
-        skel_p = root / "templates" / "species" / "human-ragdoll.json"
-    else:
-        skel_p = pathlib.Path(raw_skel).expanduser()
+    try:
+        skel_p = default_species_template(root)
+    except ValueError:
+        skel_p = pathlib.Path(os.environ.get("AVATAR_ONE_SKELETON", "").strip()).expanduser()
 
-    cands: list[pathlib.Path] = []
-    if final_body_enabled():
-        raw_br = os.environ.get("AVATAR_ONE_BODY_RIG", "").strip()
-        if raw_br:
-            cands.append(pathlib.Path(raw_br).expanduser())
-        cands.append(root / "data" / "derived" / "avatar" / "_base" / BODY_RIG_NAME)
-    raw_base = os.environ.get("AVATAR_ONE_BASE_RIG", "").strip()
-    if raw_base:
-        cands.append(pathlib.Path(raw_base).expanduser())
-    cands.append(root / "data" / "derived" / "avatar" / "_base" / BASE_RIG_NAME)
-    cands.append(root / "data" / "models" / BASE_RIG_NAME)
-    rig_p = next((p for p in cands if p.is_file()), None)
+    rig_p = find_body_rig(root)
     return skel_p, rig_p

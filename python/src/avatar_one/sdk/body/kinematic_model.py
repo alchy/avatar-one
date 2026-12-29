@@ -173,8 +173,8 @@ class KinematicModel:
         kp_scale = sf[self.kp_seg][:, None]
         K = O_kp + np.einsum("tkij,kj->tki", R_kp, self.kp_off * height * kp_scale)
 
-        # Těžiště
-        seg_coms = O + np.einsum("tsij,sj->tsi", R, self.seg_com_local * height)  # (T, n_seg, 3)
+        # Těžiště (lokální posun těžiště se škáluje s délkou kosti `sf`, shodně s `Kin`)
+        seg_coms = O + np.einsum("tsij,sj->tsi", R, self.seg_com_local * height * sf[:, None])  # (T, n_seg, 3)
         com = np.einsum("tsi,s->ti", seg_coms, self.seg_mass) / self.total_mass
 
         return {

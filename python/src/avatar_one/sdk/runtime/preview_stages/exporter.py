@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import pathlib
 
 import numpy as np
+
+_LOG = logging.getLogger(__name__)
 
 from avatar_one.sdk.body.kinematic_model import KinematicModel
 from avatar_one.sdk.contracts import PREVIEW_FORMAT
@@ -231,7 +234,8 @@ def export_clip_preview(
                 from avatar_one.sdk.head import estimate_head_ratio_from_masks
 
                 target_head_ratio = estimate_head_ratio_from_masks(render_stats.get("gt_masks"))
-            except Exception:
+            except Exception as exc:
+                _LOG.warning("Head ratio estimation from masks failed: %s", exc)
                 target_head_ratio = None
 
             mesh_bin_p = out_dir_p / "preview_mesh.bin"
@@ -244,8 +248,8 @@ def export_clip_preview(
                 arrays_path=arrays_npz,
             )
             mesh_meta_file = str(mesh_bin_p.with_suffix(".json").resolve())
-        except Exception:
-            pass
+        except Exception as exc:
+            _LOG.warning("Preview mesh/textured sequence export skipped: %s", exc)
 
     pts_v = np.einsum("ij,tkj->tki", M_view, pts_world)
     Aw_v = np.einsum("ij,tcj->tci", M_view, Aw_world)

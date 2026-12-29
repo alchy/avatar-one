@@ -67,7 +67,7 @@ def run_gen_motion(cfg: GenMotionConfig | None = None, /, **overrides: Any) -> S
 
     c = dataclasses.replace(cfg or GenMotionConfig(), **overrides) if overrides else (cfg or GenMotionConfig())
     repo = pathlib.Path(c.repo)
-    tpl = _default_template()
+    tpl = _default_template(repo)
     kin = Kin(template=tpl, device="cpu")
     explicit_ckpt = _opt_path(c.ckpt)
     ckpt_p = find_default_motion_gen_checkpoint(str(explicit_ckpt) if explicit_ckpt is not None else None)
@@ -136,7 +136,7 @@ def run_train_muscle_rl(cfg: TrainMuscleRlConfig | None = None, /, **overrides: 
 
     c = dataclasses.replace(cfg or TrainMuscleRlConfig(), **overrides) if overrides else (cfg or TrainMuscleRlConfig())
     repo = pathlib.Path(c.repo)
-    tpl = _default_template()
+    tpl = _default_template(repo)
     npz_p = pathlib.Path(c.arrays)
     ref_clip = _load_clip_from_arrays_npz(npz_p)
     emit_event("muscle_rl.init", "running", 0.1,

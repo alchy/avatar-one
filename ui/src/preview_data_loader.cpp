@@ -237,6 +237,7 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
             for (const auto& fr : j["frames"]) {
                 if (!fr.is_object()) continue;
                 PreviewFrame pf;
+                pf.source_frame = getInt(fr, "frame", idx);
                 pf.t_s = static_cast<float>(getNum(fr, "t_s", static_cast<double>(idx) / parsed.fps));
 
                 const nlohmann::json* jarr = nullptr;
@@ -345,6 +346,8 @@ bool PreviewClip::parseFromJson(const std::string& json_text) {
                 eg.end_frame = getInt(g, "end_frame", getInt(g, "frame_end", eg.start_frame + 30));
                 eg.t_start_s = static_cast<float>(getNum(g, "t_start_s", getNum(g, "start_s", 0.0)));
                 eg.t_end_s = static_cast<float>(getNum(g, "t_end_s", getNum(g, "end_s", 0.0)));
+                const float dur_s = static_cast<float>(getNum(g, "duration_s", 0.0));
+                if (eg.t_end_s <= 0.0f && dur_s > 0.0f) eg.t_end_s = eg.t_start_s + dur_s;
                 eg.confidence = static_cast<float>(getNum(g, "confidence", getNum(g, "score", 1.0)));
                 parsed.gestures.push_back(std::move(eg));
             }
@@ -463,6 +466,9 @@ bool PreviewClip::loadFromFile(const std::string& path) {
 bool ExtractedGestureList::parseFromJson(const std::string& json_text) {
     try {
         const auto j = nlohmann::json::parse(json_text);
+        if (j.is_object() && !hasCompatibleFormat(j, contracts::kGestureLibFormat)) {
+            return false;
+        }
         const nlohmann::json* arr = nullptr;
         if (j.is_object() && j.contains("gestures") && j["gestures"].is_array()) {
             arr = &j["gestures"];
@@ -481,6 +487,8 @@ bool ExtractedGestureList::parseFromJson(const std::string& json_text) {
             eg.end_frame = getInt(g, "end_frame", getInt(g, "frame_end", eg.start_frame + 30));
             eg.t_start_s = static_cast<float>(getNum(g, "t_start_s", getNum(g, "start_s", 0.0)));
             eg.t_end_s = static_cast<float>(getNum(g, "t_end_s", getNum(g, "end_s", 0.0)));
+            const float dur_s = static_cast<float>(getNum(g, "duration_s", 0.0));
+            if (eg.t_end_s <= 0.0f && dur_s > 0.0f) eg.t_end_s = eg.t_start_s + dur_s;
             eg.confidence = static_cast<float>(getNum(g, "confidence", getNum(g, "score", 1.0)));
             items.push_back(std::move(eg));
         }

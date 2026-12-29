@@ -147,21 +147,25 @@ class Mesh:
         Kinematika se vždy staví ze šablony zapečené v rigu (kanonická kostra).
         """
         rp = pathlib.Path(rig_path)
-        d = np.load(rp, allow_pickle=False)
-        kin = cls._kin_from_rig(d, device)
-        if "T" in d.files and "F" not in d.files:
-            sfx = "_coarse" if (coarse and "V_coarse" in d.files) else ""
-            m = cls(d["V" + sfx], d["W" + sfx], d["T" + sfx], d["q_rest"], float(d["height"]), kin, device=device)
-            m.UV = np.asarray(d["UV" + sfx], np.float32) if ("UV" + sfx) in d.files else None
-            m.n_body = int(d["n_body"]) if (not sfx and "n_body" in d.files) else None
+        with np.load(rp, allow_pickle=False) as d:
+            kin = cls._kin_from_rig(d, device)
+            if "T" in d.files and "F" not in d.files:
+                sfx = "_coarse" if (coarse and "V_coarse" in d.files) else ""
+                m = cls(d["V" + sfx], d["W" + sfx], d["T" + sfx], d["q_rest"], float(d["height"]), kin, device=device)
+                m.UV = np.asarray(d["UV" + sfx], np.float32) if ("UV" + sfx) in d.files else None
+                m.n_body = int(d["n_body"]) if (not sfx and "n_body" in d.files) else None
+                m.rig_path = rp
+                return m
+            n = min(N_COARSE, len(d["V"])) if coarse else len(d["V"])
+            bm = rp.with_name("base_mesh.npz")
+            if coarse and bm.exists():
+                with np.load(bm, allow_pickle=False) as bmd:
+                    F = np.asarray(bmd["F"])
+            else:
+                F = np.asarray(d["F"])
+            m = cls(d["V"][:n], d["W"][:n], F, d["q_rest"], float(d["height"]), kin, device=device)
             m.rig_path = rp
             return m
-        n = min(N_COARSE, len(d["V"])) if coarse else len(d["V"])
-        bm = rp.with_name("base_mesh.npz")
-        F = np.load(bm)["F"] if (coarse and bm.exists()) else d["F"]
-        m = cls(d["V"][:n], d["W"][:n], F, d["q_rest"], float(d["height"]), kin, device=device)
-        m.rig_path = rp
-        return m
 
     @staticmethod
     def _kin_from_rig(d, device) -> Kin:
@@ -173,8 +177,8 @@ class Mesh:
 
     @classmethod
     def default(cls, coarse: bool = True, device="cpu") -> "Mesh | None":
-        """Výchozí tělo: finální anatomické (`default_body_rig.npz`), jinak `base_rig.npz` (viz `body.assets`)."""
-        from avatar_one.sdk.body.assets import find_body_rig
+        """Výchozí tělo: finální anatomické (`default_body_rig.npz`), jinak `base_rig.npz` (viz `core.body_assets`)."""
+        from avatar_one.sdk.core.body_assets import find_body_rig
 
         rp = find_body_rig()
         return cls.from_rig(rp, coarse=coarse, device=device) if rp is not None else None

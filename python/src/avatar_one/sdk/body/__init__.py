@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from avatar_one.sdk.body.assets import (
+from avatar_one.sdk.core.body_assets import (
     find_base_rig,
     find_body_rig,
     find_final_body_meshes,

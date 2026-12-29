@@ -23,6 +23,7 @@ from avatar_one.sdk.workflow.cli_fit import (
 )
 from avatar_one.sdk.workflow.cli_head import (
     _cmd_fit_head,
+    _cmd_fit_head_stitch,
     _cmd_render_head,
 )
 from avatar_one.sdk.workflow.cli_helpers import (  # noqa: F401
@@ -88,7 +89,7 @@ def main() -> None:
     p_fm.add_argument("--no-preview", action="store_true", help="Přeskočí generování preview_frames.json")
     p_fm.add_argument("--out", type=str, default="")
 
-    p_fb = sub.add_parser("fit-body", help="Fit proporcí postavy + extrakce knihovny gest")
+    p_fb = sub.add_parser("fit-body", help="Fit uniformní škály / 3D tvaru postavy + extrakce knihovny gest")
     p_fb.add_argument("--arrays", type=str, default="", help="Cesta ke vstupnímu .arrays.npz")
     p_fb.add_argument("--avatar-id", type=str, default="", help="Volitelné ID subjektu (izolovaný projekt v data/avatars/<id>)")
     p_fb.add_argument("--out-dir", type=str, default="")
@@ -109,6 +110,8 @@ def main() -> None:
     p_in.add_argument("--body-shape", type=str, default="", help="Volitelná cesta k body_shape.json")
     p_in.add_argument("--ckpt", type=str, default="", help="Volitelná cesta k .pt checkpointu FitNet")
     p_in.add_argument("--refine", type=int, default=35, help="Kroky refine.py (0 = surový FitNet)")
+    p_in.add_argument("--avatar", type=str, default="", help="Volitelný název (avatar_100/101/102) nebo cesta k UV textuře těla")
+    p_in.add_argument("--head-bank", type=str, default="", help="Volitelná cesta k bance hlavy (HEAD-IMPORTER.md / fitted_head)")
     p_in.add_argument("--out", type=str, default="", help="Výstupní preview_frames.json")
     p_in.add_argument("--progress-every", type=int, default=2, help="Interval živého náhledu iterací (kroky)")
     p_in.add_argument("--no-live-preview", action="store_true", help="Vypnout průběžné ukládání live_iter.png/json")
@@ -133,6 +136,15 @@ def main() -> None:
     p_rh.add_argument("--gaze-pitch", type=float, default=0.0)
     p_rh.add_argument("--size", type=int, default=512)
     p_rh.add_argument("--out", type=str, default="")
+
+    p_hs = sub.add_parser("fit-head-stitch", help="Hermite C1 + meridian spline přišití banky hlavy na tělový rig (ITHM v1)")
+    p_hs.add_argument("--bank-dir", type=str, default="")
+    p_hs.add_argument("--out-dir", type=str, default="")
+    p_hs.add_argument("--params-json", type=str, default="")
+    p_hs.add_argument("--scale-override", type=float, default=1.0)
+    p_hs.add_argument("--neck-y-offset-mm", type=float, default=0.0)
+    p_hs.add_argument("--save-fitted", type=str, default="")
+    p_hs.add_argument("--body-source", choices=("auto", "final", "base"), default="auto")
 
     p_bh = sub.add_parser("run-behavior", help="Spustí programovatelný scénář chování a výrazů (ithaca-behavior/1)")
     p_bh.add_argument("--program", type=str, default="", help="Cesta k JSON scénáři chování")
@@ -165,7 +177,7 @@ def main() -> None:
     p_glb.add_argument("--avatar-id", type=str, default="", help="Volitelné ID subjektu (izolovaný projekt v data/avatars/<id>)")
     p_glb.add_argument("--out", type=str, default="", help="Výstupní .glb soubor")
 
-    p_bb = sub.add_parser("bake-body", help="Zapeče 1K/2K UV texturu celého 3D těla (base_rig.npz) z turnaround videa")
+    p_bb = sub.add_parser("bake-body", help="Zapeče 360° 1K/2K UV texturu a bump mapu 3D těla (default_body_rig.npz / base_rig.npz)")
     p_bb.add_argument("--arrays", type=str, default="", help="Cesta k turnaround .arrays.npz")
     p_bb.add_argument("--video", type=str, default="", help="Volitelná cesta ke zdrojovému videu")
     p_bb.add_argument("--resolution", type=int, default=1024)
@@ -236,6 +248,7 @@ def main() -> None:
         "infer-nn": _cmd_infer_nn,
         "fit-head": _cmd_fit_head,
         "render-head": _cmd_render_head,
+        "fit-head-stitch": _cmd_fit_head_stitch,
         "run-behavior": _cmd_run_behavior,
         "runtime-demo": _cmd_runtime_demo,
         "import-video": _cmd_import_video,

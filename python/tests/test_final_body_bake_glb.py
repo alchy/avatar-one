@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 from scipy.spatial import cKDTree
 
-from avatar_one.sdk.body.assets import find_base_rig, find_body_rig, find_final_body_rig
+from avatar_one.sdk.core.body_assets import find_base_rig, find_body_rig, find_final_body_rig
 from avatar_one.sdk.core.camera import Camera
 from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.core.paths import DEFAULT_SPECIES_TEMPLATE
@@ -240,7 +240,7 @@ def test_real_default_body_rig_ithm_and_glb_if_present(tmp_path: pathlib.Path) -
     """End-to-end test přímo nad skutečným 59 929-vrcholovým `default_body_rig.npz` (pokud je v `data/`)."""
     rig_p = find_final_body_rig()
     if rig_p is None:
-        return
+        pytest.skip("default_body_rig.npz není v data/ k dispozici")
 
     mesh, T_all, T_uv_all = load_full_rig_and_uv(rig_p, body_only=False)
     _, T_body, T_uv_body = load_full_rig_and_uv(rig_p, body_only=True)

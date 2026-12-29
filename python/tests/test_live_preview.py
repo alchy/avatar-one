@@ -8,9 +8,9 @@ import pathlib
 import cv2
 import numpy as np
 
+from avatar_one.sdk.body.kin import Kin
 from avatar_one.sdk.nn import model as FN
 from avatar_one.sdk.nn.infer import predict_clip
-from avatar_one.sdk.nn.kin import Kin
 from avatar_one.sdk.nn.live_preview import LiveIterVisualizer
 
 

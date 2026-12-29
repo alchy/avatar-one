@@ -2,27 +2,10 @@
 
 from __future__ import annotations
 
-import pathlib
-import sys
-
 from avatar_one.sdk.core.paths import REPO_ROOT
-from avatar_one.sdk.workflow.cli_fit import _cmd_bake_body  # noqa: F401
-from avatar_one.sdk.workflow.cli_nn import _cmd_gen_motion  # noqa: F401
-from avatar_one.sdk.workflow.cli_runtime import _cmd_demo_tour  # noqa: F401
+from avatar_one.sdk.workflow.cli_helpers import get_workflow_repo
 
-_DEFAULT_REPO = REPO_ROOT
-REPO = _DEFAULT_REPO
-
-
-def _get_repo() -> pathlib.Path:
-    if REPO != _DEFAULT_REPO:
-        return REPO
-    main_mod = sys.modules.get("avatar_one.sdk.workflow.__main__")
-    if main_mod is not None:
-        main_repo = getattr(main_mod, "REPO", None)
-        if main_repo is not None and main_repo != _DEFAULT_REPO:
-            return main_repo
-    return REPO
+REPO = REPO_ROOT
 
 
 def _cmd_import_video(args) -> int:
@@ -36,7 +19,7 @@ def _cmd_import_video(args) -> int:
         stride=int(getattr(args, "stride", 1)),
         fov_deg=float(getattr(args, "fov", 0.0) or 0.0),
         out=getattr(args, "out", "") or None,
-        repo=_get_repo(),
+        repo=get_workflow_repo(REPO),
     )
     return run_import_video(cfg).exit_code
 
@@ -53,7 +36,7 @@ def _cmd_export_glb(args) -> int:
         no_graft=bool(getattr(args, "no_graft", False)),
         avatar_id=getattr(args, "avatar_id", "") or "",
         out=getattr(args, "out", "") or None,
-        repo=_get_repo(),
+        repo=get_workflow_repo(REPO),
     )
     return run_export_glb(cfg).exit_code
 
@@ -67,6 +50,6 @@ def _cmd_export_video(args) -> int:
         mode=str(getattr(args, "mode", "studio") or "studio"),
         yaw=float(getattr(args, "yaw", 0.0) or 0.0),
         out=getattr(args, "out", "") or None,
-        repo=_get_repo(),
+        repo=get_workflow_repo(REPO),
     )
     return run_export_video(cfg).exit_code

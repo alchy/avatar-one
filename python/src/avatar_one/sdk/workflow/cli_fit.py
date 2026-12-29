@@ -2,24 +2,10 @@
 
 from __future__ import annotations
 
-import pathlib
-import sys
-
 from avatar_one.sdk.core.paths import REPO_ROOT
+from avatar_one.sdk.workflow.cli_helpers import get_workflow_repo
 
-_DEFAULT_REPO = REPO_ROOT
-REPO = _DEFAULT_REPO
-
-
-def _get_repo() -> pathlib.Path:
-    if REPO != _DEFAULT_REPO:
-        return REPO
-    main_mod = sys.modules.get("avatar_one.sdk.workflow.__main__")
-    if main_mod is not None:
-        main_repo = getattr(main_mod, "REPO", None)
-        if main_repo is not None and main_repo != _DEFAULT_REPO:
-            return main_repo
-    return REPO
+REPO = REPO_ROOT
 
 
 def _cmd_fit_motion(args) -> int:
@@ -36,7 +22,7 @@ def _cmd_fit_motion(args) -> int:
         enable_physics=not bool(getattr(args, "no_physics", False)),
         enable_preview=not bool(getattr(args, "no_preview", False)),
         out=getattr(args, "out", "") or None,
-        repo=_get_repo(),
+        repo=get_workflow_repo(REPO),
     )
     return run_fit_motion(cfg).exit_code
 
@@ -48,7 +34,7 @@ def _cmd_fit_body(args) -> int:
         arrays=getattr(args, "arrays", "") or None,
         avatar_id=getattr(args, "avatar_id", "") or "",
         out_dir=getattr(args, "out_dir", "") or None,
-        repo=_get_repo(),
+        repo=get_workflow_repo(REPO),
     )
     return run_fit_body(cfg).exit_code
 
@@ -63,6 +49,6 @@ def _cmd_bake_body(args) -> int:
         views=int(getattr(args, "views", 14)),
         avatar_id=getattr(args, "avatar_id", "") or "",
         out=getattr(args, "out", "") or None,
-        repo=_get_repo(),
+        repo=get_workflow_repo(REPO),
     )
     return run_bake_body(cfg).exit_code

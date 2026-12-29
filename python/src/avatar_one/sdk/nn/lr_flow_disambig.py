@@ -43,7 +43,7 @@ _ARM_DOF_BASES: tuple[str, ...] = (
 )
 
 _LEG_KP_BASES: tuple[str, ...] = ("hip", "knee", "ankle", "heel", "toe")
-_ARM_KP_BASES: tuple[str, ...] = ("shoulder", "elbow", "wrist")
+_ARM_KP_BASES: tuple[str, ...] = ("shoulder", "elbow", "wrist", "hand_tip")
 
 # Sekce v `sdk/nn/mesh.py`: 0=hlava, 1=trup, 2/4=arm_l, 3/5=arm_r, 6/8=leg_l, 7/9=leg_r
 _GROUP_TORSO = 1

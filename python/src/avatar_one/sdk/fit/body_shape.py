@@ -2,7 +2,7 @@
 
 Využívá:
   1. Čistou segmentaci popředí z pozadí + spline vyhlazení obrysu (`extract_clean_silhouette`),
-  2. Diferencovatelný 5061-vrcholový DQS mesh (`avatar_one.sdk.body.mesh.Mesh`) přes více pohledů klipu,
+  2. Diferencovatelný 59 929-vrcholový / 6 871 coarse DQS mesh (`avatar_one.sdk.body.mesh.Mesh`) přes více pohledů klipu,
   3. 2D Signed Distance Field (SDF) obrysu + `F.grid_sample` na obrysových (silhouette-rim) vrcholech meshe:
      - vrcholy na okraji meshe (`|n_z| < 0.35`) jsou taženy přímo na `SDF = 0` (přesný obrys postavy),
      - všechny vrcholy jsou penalizovány, pokud vyčnívají mimo masku (`SDF > 0`).
@@ -276,8 +276,8 @@ def measure_tricolor_vertical_slices(
         ys_cand = kp2d_uv[:, 1]
         if np.isfinite(ys_cand[[7, 8]]).all() and y_top < float(np.mean(ys_cand[[7, 8]])) < y_bot:
             y_sh = float(np.mean(ys_cand[[7, 8]]))
-        if len(kp2d_uv) > 14 and np.isfinite(ys_cand[[13, 14]]).all():
-            yh_c = float(np.mean(ys_cand[[13, 14]]))
+        if len(kp2d_uv) > 16 and np.isfinite(ys_cand[[15, 16]]).all():
+            yh_c = float(np.mean(ys_cand[[15, 16]]))
             if y_sh + 0.12 * h_px < yh_c < y_bot:
                 y_hip = yh_c
 
@@ -403,6 +403,27 @@ def fit_dqs_body_shape(
     a zahrnuje člen pokrytí vnitřku siluety proti smršťování meshe dovnitř masky.
     """
     torch.set_num_threads(4)
+    has_ground = (
+        not np.allclose(clip.ground_R, np.eye(3), atol=1e-5)
+        or not np.allclose(clip.ground_shift, 0.0, atol=1e-5)
+        or abs(float(clip.ground_d)) > 1e-5
+    )
+    if has_ground and len(cams) > 0 and np.allclose(cams[0].t, 0.0, atol=1e-5):
+        cam_res = clip.to_camera_frame()
+        if isinstance(cam_res, MotionClip):
+            clip = cam_res
+        else:
+            from dataclasses import replace
+
+            rp_c, rr_c = cam_res
+            clip = replace(
+                clip,
+                root_pos=rp_c,
+                root_rot=rr_c,
+                ground_R=np.eye(3),
+                ground_shift=np.zeros(3),
+                ground_d=0.0,
+            )
     T = min(clip.T, len(cams), len(frames_bgr))
     sel = np.unique(np.linspace(0, max(T - 1, 0), min(n_views, T), dtype=int))
     K = len(sel)
@@ -601,8 +622,17 @@ def fit_dqs_body_shape(
         opt.step()
 
     with torch.no_grad():
-        girth_opt = torch.exp(torch.clamp(log_girth, min=g_lo, max=g_hi))
-        bone_opt = torch.exp(torch.clamp(log_bone, min=b_lo, max=b_hi))
+        girth_raw = torch.exp(torch.clamp(log_girth, min=g_lo, max=g_hi)).cpu().numpy()
+        bone_raw = torch.exp(torch.clamp(log_bone, min=b_lo, max=b_hi)).cpu().numpy()
+        if not lock_shape:
+            b_san, g_san = sanitize_body_shape(bone_raw, girth_raw)
+            bone_np = b_san if b_san is not None else bone_raw
+            girth_np = g_san if g_san is not None else girth_raw
+        else:
+            bone_np = bone_raw
+            girth_np = girth_raw
+        bone_opt = torch.as_tensor(bone_np, dtype=torch.float32)
+        girth_opt = torch.as_tensor(girth_np, dtype=torch.float32)
         scale_opt = float(torch.exp(torch.clamp(log_scale, min=s_lo, max=s_hi)).item()) if lock_shape else 1.0
         V_after = mesh.vertices(
             rr_s, rp_s, q_s, H_s * scale_opt,
@@ -632,8 +662,8 @@ def fit_dqs_body_shape(
         )
 
     return BodyShapeResult(
-        bone=bone_opt.cpu().numpy(),
-        girth=girth_opt.cpu().numpy(),
+        bone=bone_np,
+        girth=girth_np,
         iou_before=iou_b,
         iou_after=iou_a,
         outline_err_before_px=err_b,

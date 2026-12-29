@@ -9,6 +9,13 @@ let CLIP_CAT = 'all';
 let WF_SOURCES = [];
 let POLL_TIMER = null;
 
+(function syncHostFooter() {
+  const el = document.getElementById('status-right');
+  if (el && window.location && window.location.host) {
+    el.textContent = window.location.host;
+  }
+})();
+
 document.querySelectorAll('.step-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.step-btn').forEach(b => b.classList.remove('active'));
@@ -36,13 +43,15 @@ function mediaCard(m) {
 function renderStatus(s) {
   STATE = s;
   document.getElementById('git-pill').innerHTML = `<span class="dot"></span>${escHtml(s.git.branch)}@${escHtml(s.git.sha)}`;
-  document.getElementById('link-a4').href = s.peers.avatar4_url;
-  document.getElementById('link-a3').href = s.peers.legacy_a3_url;
+  const hostEl = document.getElementById('status-right');
+  if (hostEl && window.location && window.location.host) {
+    hostEl.textContent = window.location.host;
+  }
 
   const m = s.motion, h = s.head;
   document.getElementById('kpi-row').innerHTML = [
     kpi('3D Hlava (holdout)', h.holdout_lm_px != null ? `${h.holdout_lm_px} px` : '—', `${h.subject} · flips=${h.flips} · UV ${h.bake_coverage_pct ?? '—'} %`, h.holdout_lm_px != null && h.holdout_lm_px < 6),
-    kpi('3D Pohyb (spacetime/1)', m.iou_pct != null ? `IoU ${m.iou_pct} %` : '—', `${m.label} · kp=${m.kp_err_px ?? '—'} px · coll=${m.collision_mm ?? '—'} mm`, m.collision_mm === 0),
+    kpi('3D Pohyb & Silueta', m.iou_pct != null ? `IoU ${m.iou_pct} %` : '—', `${m.label} · kp=${m.kp_err_px ?? '—'} px · coll=${m.collision_mm ?? '—'} mm`, m.collision_mm === 0),
     kpi('3D Avataři & GLB', `${s.avatars.length} UV / ${s.exports.filter(e=>e.ext==='glb').length} GLB`, `2K textury 100/101/102 + binární glTF 2.0`, true),
     kpi('Katalog klipů', `${s.clips_summary.count}`, Object.entries(s.clips_summary.categories || {}).map(([k,v])=>`${k}:${v}`).join(' · ')),
   ].join('');
@@ -53,8 +62,8 @@ function renderStatus(s) {
   document.getElementById('motion-kpis').innerHTML = [
     kpi('Aktivní klip', m.label, `solver: ${m.solver} · ${m.n_frames} snímků`),
     kpi('Kolize (Self-Collision)', m.collision_mm != null ? `${m.collision_mm} mm` : '—', 'cíl: 0.0 mm', m.collision_mm === 0),
-    kpi('Skluz chodidel', m.foot_slip_mm != null ? `${m.foot_slip_mm} mm` : '—', `mapa stop: ${m.footprint_err_mm ?? '—'} mm`),
-    kpi('2D chyba kloubů', m.kp_err_px != null ? `${m.kp_err_px} px` : '—', `IoU: ${m.iou_pct ?? '—'} %`, true),
+    kpi('Skluz chodidel', m.foot_slip_mm != null ? `${m.foot_slip_mm} mm` : '—', `mapa stop: ${m.footprint_err_mm ?? '—'} mm · kroky: ${m.kroky_n ?? '—'}`),
+    kpi('2D chyba kloubů', m.kp_err_px != null ? `${m.kp_err_px} px` : '—', `IoU: ${m.iou_pct ?? '—'} % · ryv: ${m.ryv_ms3 ?? '—'}`, true),
   ].join('');
   document.getElementById('motion-gallery').innerHTML =
     [s.media.studio_gl, s.media.studio_compare, s.media.walkmap, s.media.neural_gl].map(mediaCard).join('');
@@ -109,10 +118,12 @@ function renderClipsTable() {
 async function runAction(action, params={}) {
   const msg = document.getElementById('action-msg');
   msg.textContent = `spouštím ${action}…`;
+  const src = getSelectedWorkflowSource();
+  const merged = Object.assign({}, src.arrays_path ? {arrays: src.arrays_path} : {}, params);
   try {
     const r = await fetch('/api/action', {
       method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({action, params}),
+      body: JSON.stringify({action, params: merged}),
     });
     const d = await r.json();
     msg.textContent = d.ok ? `hotovo: ${d.detail}` : `chyba: ${d.detail}`;

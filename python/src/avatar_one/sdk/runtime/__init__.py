@@ -41,6 +41,8 @@ VISEME_TO_MOUTH: dict[str, tuple[float, float, float]] = {
 
 GAZE_HINT_RAD: dict[str, tuple[float, float]] = {
     "user": (0.0, 0.0),
+    "left": (-0.22, 0.0),
+    "right": (0.22, 0.0),
     "up_think": (0.12, 0.22),
     "side_recall": (-0.28, 0.06),
     "down_check": (0.0, -0.22),
@@ -78,9 +80,15 @@ class RuntimeFrame:
 class AvatarRuntime:
     """Real-time řídicí smyčka avatara (tělo + hlava/mimika + mozek `AvatarIntent/1`)."""
 
-    def __init__(self, template: Template, clip: MotionClip | None = None, height: float = 1.70, foot_lock: bool = True):
+    def __init__(
+        self,
+        template: Template,
+        clip: MotionClip | None = None,
+        height: float | None = None,
+        foot_lock: bool = True,
+    ):
         self.t = template
-        self.height = float(height)
+        self.height = float(template.default_height if height is None else height)
         self.lo, self.hi = template.rom
         self.dix = {d.name: i for i, d in enumerate(template.dofs)}
         self.clip = clip
@@ -94,7 +102,7 @@ class AvatarRuntime:
             template.keypoint_index("ankle_r") if "ankle_r" in [k.name for k in template.keypoints] else -1,
         ]
         self._leg_dofs = [
-            [self.dix[n] for n in (f"hip_flexion_{s}", f"hip_adduction_{s}", f"knee_flexion_{s}") if n in self.dix]
+            [self.dix[n] for n in (f"hip_flexion_{s}", f"hip_abduction_{s}", f"knee_flexion_{s}") if n in self.dix]
             for s in ("l", "r")
         ]
 
@@ -441,7 +449,7 @@ def apply_foot_locking(
         template.keypoint_index("ankle_r") if "ankle_r" in knames else -1,
     ]
     leg_dofs = [
-        [dix[n] for n in (f"hip_flexion_{s}", f"hip_adduction_{s}", f"knee_flexion_{s}") if n in dix]
+        [dix[n] for n in (f"hip_flexion_{s}", f"hip_abduction_{s}", f"knee_flexion_{s}") if n in dix]
         for s in ("l", "r")
     ]
     c_feet = np.asarray(clip.contact_feet, dtype=bool) if clip.contact_feet is not None else np.zeros((T, 2), dtype=bool)

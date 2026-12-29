@@ -2,24 +2,10 @@
 
 from __future__ import annotations
 
-import pathlib
-import sys
-
 from avatar_one.sdk.core.paths import REPO_ROOT
+from avatar_one.sdk.workflow.cli_helpers import get_workflow_repo
 
-_DEFAULT_REPO = REPO_ROOT
-REPO = _DEFAULT_REPO
-
-
-def _get_repo() -> pathlib.Path:
-    if REPO != _DEFAULT_REPO:
-        return REPO
-    main_mod = sys.modules.get("avatar_one.sdk.workflow.__main__")
-    if main_mod is not None:
-        main_repo = getattr(main_mod, "REPO", None)
-        if main_repo is not None and main_repo != _DEFAULT_REPO:
-            return main_repo
-    return REPO
+REPO = REPO_ROOT
 
 
 def _cmd_train_nn(args) -> int:
@@ -34,7 +20,7 @@ def _cmd_train_nn(args) -> int:
         lr=float(getattr(args, "lr", 3e-4)),
         ckpt_in=getattr(args, "ckpt_in", "") or None,
         out=getattr(args, "out", "") or None,
-        repo=_get_repo(),
+        repo=get_workflow_repo(REPO),
     )
     return run_train_nn(cfg).exit_code
 
@@ -48,10 +34,12 @@ def _cmd_infer_nn(args) -> int:
         body_shape=getattr(args, "body_shape", "") or None,
         ckpt=getattr(args, "ckpt", "") or None,
         refine=int(getattr(args, "refine", 35)),
+        avatar=getattr(args, "avatar", "") or "",
+        head_bank=getattr(args, "head_bank", "") or None,
         out=getattr(args, "out", "") or None,
         progress_every=int(getattr(args, "progress_every", 2) or 2),
         live_preview=not bool(getattr(args, "no_live_preview", False)),
-        repo=_get_repo(),
+        repo=get_workflow_repo(REPO),
     )
     return run_infer_nn(cfg).exit_code
 
@@ -74,7 +62,7 @@ def _cmd_gen_motion(args) -> int:
         polish=int(getattr(args, "polish", 15)),
         avatar=getattr(args, "avatar", "") or "",
         out=getattr(args, "out", "") or None,
-        repo=_get_repo(),
+        repo=get_workflow_repo(REPO),
     )
     return run_gen_motion(cfg).exit_code
 
@@ -88,6 +76,6 @@ def _cmd_train_muscle_rl(args) -> int:
         steps=int(getattr(args, "steps", 120)),
         lr=float(getattr(args, "lr", 8e-3)),
         out=getattr(args, "out", "") or None,
-        repo=_get_repo(),
+        repo=get_workflow_repo(REPO),
     )
     return run_train_muscle_rl(cfg).exit_code

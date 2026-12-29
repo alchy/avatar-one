@@ -63,31 +63,14 @@ def assemble_normal_equations(
     q_: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
     """Sestaví bloky pásové matice normálních rovnic `(H_diag, H_off1, H_off2)`, gradient a celkovou cenu."""
-    T = len(q_)
-    D = km.D
-    cfg = ctx.cfg
-    height = ctx.height
-    dt = ctx.dt
-    cams = ctx.cams
-    kp_target = ctx.kp_target
-    kp_weight = ctx.kp_weight
-    person_h = ctx.person_h
-    sdfs = ctx.sdfs
-    flows = ctx.flows
-    g_n = ctx.g_n
-    g_d = ctx.g_d
-    P_horiz = ctx.P_horiz
-    foot_ki = ctx.foot_ki
-    still_scale = ctx.still_scale
-    head_top_ki = ctx.head_top_ki
+    T, D = len(q_), km.D
+    cfg, height, dt, cams = ctx.cfg, ctx.height, ctx.dt, ctx.cams
+    kp_target, kp_weight, person_h = ctx.kp_target, ctx.kp_weight, ctx.person_h
+    sdfs, flows, g_n, g_d, P_horiz = ctx.sdfs, ctx.flows, ctx.g_n, ctx.g_d, ctx.P_horiz
+    foot_ki, still_scale, head_top_ki = ctx.foot_ki, ctx.still_scale, ctx.head_top_ki
     max_tilt_rate_rad_s = ctx.max_tilt_rate_rad_s
-    head_dofs = ctx.head_dofs
-    torso_dofs = ctx.torso_dofs
-    tw_dofs = ctx.tw_dofs
-    anat = ctx.anat
-    mocap_prior = ctx.mocap_prior
-    col = ctx.col
-    col_pairs_caps = ctx.col_pairs_caps
+    head_dofs, torso_dofs, tw_dofs = ctx.head_dofs, ctx.torso_dofs, ctx.tw_dofs
+    anat, mocap_prior, col, col_pairs_caps = ctx.anat, ctx.mocap_prior, ctx.col, ctx.col_pairs_caps
 
     fk = km.fk_batch(rp, rr, q_, height)
     K = fk["K"]  # (T, n_kp, 3)

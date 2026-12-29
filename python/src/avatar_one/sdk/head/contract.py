@@ -1,4 +1,4 @@
-"""Datový kontrakt pro import zapečené hlavy (`HEAD-IMPORTER.md`, `ithaca-artifact` v1)."""
+"""Datový kontrakt pro import zapečené banky hlavy (`ithaca-avatar-project` v2 / `ithaca-artifact` v1)."""
 
 from __future__ import annotations
 

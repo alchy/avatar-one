@@ -9,9 +9,12 @@ import shutil
 
 import numpy as np
 
-from avatar_one.sdk.body.assets import find_base_rig, find_body_rig
 from avatar_one.sdk.contracts import CLIPS_FORMAT as CLIP_INDEX_FORMAT
-from avatar_one.sdk.core.body_assets import resolve_pipeline_skeleton_and_rig
+from avatar_one.sdk.core.body_assets import (
+    find_base_rig,
+    find_body_rig,
+    resolve_pipeline_skeleton_and_rig,
+)
 from avatar_one.sdk.core.paths import REPO_ROOT, find_video_for_meta
 
 
@@ -112,11 +115,16 @@ def _find_body_rig() -> pathlib.Path | None:
 
 
 _PIPELINE_HASH_FILES: tuple[str, ...] = (
-    "python/src/avatar_one/sdk/nn/refine.py",
     "python/src/avatar_one/sdk/nn/infer.py",
-    "python/src/avatar_one/sdk/nn/masks.py",
-    "python/src/avatar_one/sdk/fit/contour_slices.py",
-    "python/src/avatar_one/sdk/runtime/preview.py",
+    "python/src/avatar_one/sdk/nn/model.py",
+    "python/src/avatar_one/sdk/nn/model_sttr.py",
+    "python/src/avatar_one/sdk/nn/refine_stages/segment.py",
+    "python/src/avatar_one/sdk/nn/refine_stages/silhouette.py",
+    "python/src/avatar_one/sdk/nn/refine_stages/head_eye_seating.py",
+    "python/src/avatar_one/sdk/perception/masks.py",
+    "python/src/avatar_one/sdk/physics/contour_slices.py",
+    "python/src/avatar_one/sdk/runtime/preview_stages/exporter.py",
+    "python/src/avatar_one/sdk/runtime/preview_stages/render_2d3d.py",
 )
 
 
@@ -147,9 +155,14 @@ def compute_pipeline_fingerprint(repo_root: str | os.PathLike | None = None) -> 
     if rig_fp is not None and rig_fp.is_file():
         _feed_chunked(rig_fp, prefix=f"{rig_fp.name}:")
     _feed(b"\xff")
-    ckpt = root / "data/derived/editor/fitnet_teacher.pt"
+    raw_ckpt = os.environ.get("AVATAR_ONE_FITNET_CKPT", "").strip()
+    env_ckpt = pathlib.Path(raw_ckpt).expanduser() if raw_ckpt else None
+    ckpt = env_ckpt if (env_ckpt is not None and env_ckpt.is_file()) else (root / "data/derived/editor/fitnet_teacher.pt")
     if ckpt.is_file():
         _feed_chunked(ckpt)
+    _feed(b"\xff")
+    if os.environ.get("AVATAR_ONE_NONUNIFORM_SHAPE", "").strip().lower() in ("1", "true", "yes", "on"):
+        _feed(b"nonuniform=1")
     return f"{h:016x}"
 
 

@@ -94,6 +94,33 @@ def evaluate_motion_clip(
     """
     tpl = template if template is not None else _default_template()
     kp_names = [k.name for k in tpl.keypoints]
+    cam_seq = [cameras] if isinstance(cameras, Camera) else (list(cameras) if cameras is not None else [])
+    has_ground = (
+        not np.allclose(clip.ground_R, np.eye(3), atol=1e-5)
+        or not np.allclose(clip.ground_shift, 0.0, atol=1e-5)
+        or abs(float(clip.ground_d)) > 1e-5
+    )
+    eff_floor_n = floor_n
+    if has_ground and cam_seq and all(np.allclose(c.t, 0.0, atol=1e-5) for c in cam_seq):
+        g_r_orig = np.asarray(clip.ground_R, dtype=np.float64)
+        cam_res = clip.to_camera_frame()
+        if isinstance(cam_res, MotionClip):
+            clip = cam_res
+        else:
+            from dataclasses import replace
+
+            rp_c, rr_c = cam_res
+            clip = replace(
+                clip,
+                root_pos=rp_c,
+                root_rot=rr_c,
+                ground_R=np.eye(3),
+                ground_shift=np.zeros(3),
+                ground_d=0.0,
+            )
+        base_fn = np.array([0.0, 1.0, 0.0], dtype=np.float64) if floor_n is None else np.asarray(floor_n, dtype=np.float64)
+        eff_floor_n = g_r_orig.T @ base_fn
+
     X = np.concatenate([clip.root_pos, clip.root_rot, clip.q], axis=1)
     kp3d = keypoints_batch(tpl, X, clip.height)
 
@@ -104,13 +131,13 @@ def evaluate_motion_clip(
             cam = cameras if isinstance(cameras, Camera) else cameras[min(t, len(cameras) - 1)]
             kp2d_proj[t], _ = cam.project(kp3d[t])
 
-    mq = quality(kp3d, clip.frames, kp_names, fps=clip.fps, ref=ref_kp3d, floor_n=floor_n)
+    mq = quality(kp3d, clip.frames, kp_names, fps=clip.fps, ref=ref_kp3d, floor_n=eff_floor_n)
     kc = kinematics_and_contact_metrics(
         kp3d,
         clip.frames,
         kp_names,
         fps=clip.fps,
-        floor_n=floor_n,
+        floor_n=eff_floor_n,
         height=clip.height,
         kp2d_proj=kp2d_proj,
         kp2d_det=kp2d_det,

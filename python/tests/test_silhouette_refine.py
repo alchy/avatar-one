@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 import torch
 
+from avatar_one.sdk.body.mesh import Mesh
 from avatar_one.sdk.nn.infer import _find_coarse_rig
-from avatar_one.sdk.nn.mesh import Mesh
 from avatar_one.sdk.nn.refine import refine_shape_silhouette
 
 

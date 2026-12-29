@@ -14,6 +14,7 @@ Trénink i generování využívají sdílené fyzikální ztráty ze `sdk.physi
 
 from __future__ import annotations
 
+import logging
 import math
 import os
 import pathlib
@@ -36,6 +37,23 @@ from avatar_one.sdk.physics.losses import (
     standing_knee_ankle_loss_torch,
 )
 
+_LOG = logging.getLogger(__name__)
+
+
+def _baseline_pelvis_height(kin: Kin | None = None, height: float | None = None) -> float:
+    """Dynamicky odvodí klidovou výšku pánve nad podlahou z `kin` a `template.default_height`."""
+    k = kin if kin is not None else Kin(device="cpu")
+    h_val = float(height) if (height is not None and height > 0.0) else float(getattr(k.t, "default_height", 1.70))
+    dev = k.rom_lo.device
+    with torch.no_grad():
+        eye1 = torch.eye(3, dtype=torch.float32, device=dev)[None]
+        z1 = torch.zeros((1, 3), dtype=torch.float32, device=dev)
+        q0 = torch.zeros((1, k.ndof), dtype=torch.float32, device=dev)
+        h1 = torch.tensor([h_val], dtype=torch.float32, device=dev)
+        rw, pw, sf = k.fk(eye1, z1, q0, h1)
+        kp = k.keypoints(rw, pw, sf, h1)
+        return float((pw[0, 0, 1] - kp[0, :, 1].min()).item())
+
 
 def _encode_controls(controls: torch.Tensor) -> torch.Tensor:
     """`(..., 5)` [walk_speed, turn_rate, arm_l, arm_r, phase] -> `(..., 6)` s periodickým sin/cos fáze."""
@@ -50,10 +68,11 @@ def _encode_controls(controls: torch.Tensor) -> torch.Tensor:
 class MotionControlNet(nn.Module):
     """Lehký periodicko-fázový generátor 40-DOF póz, výšky pánve a kontaktů chodidel."""
 
-    def __init__(self, n_dof: int = FN.N_DOF, hidden: int = 128):
+    def __init__(self, n_dof: int = FN.N_DOF, hidden: int = 128, base_y: float | None = None):
         super().__init__()
         self.n_dof = int(n_dof)
         self.hidden = int(hidden)
+        self.base_y = float(_baseline_pelvis_height()) if base_y is None else float(base_y)
         self.enc = nn.Sequential(
             nn.Linear(6, hidden),
             nn.SiLU(),
@@ -74,6 +93,7 @@ class MotionControlNet(nn.Module):
         controls: torch.Tensor,
         rom_lo: torch.Tensor | None = None,
         rom_hi: torch.Tensor | None = None,
+        base_y: float | None = None,
     ) -> dict[str, torch.Tensor]:
         """`controls`: `(B, T, 5)` -> dict `q (B,T,40)`, `root_y (B,T)`, `contact_logits (B,T,2)`."""
         x = _encode_controls(controls)
@@ -87,7 +107,8 @@ class MotionControlNet(nn.Module):
             q = mid + half * torch.tanh(q_raw)
         else:
             q = q_raw
-        root_y = 0.94 + 0.15 * torch.tanh(self.head_y(h).squeeze(-1))
+        y0 = self.base_y if base_y is None else float(base_y)
+        root_y = y0 + 0.15 * torch.tanh(self.head_y(h).squeeze(-1))
         c_logits = self.head_contact(h)
         return {"q": q, "root_y": root_y, "contact_logits": c_logits}
 
@@ -166,26 +187,34 @@ def extract_controls_from_clip(clip: MotionClip, kin: Kin) -> np.ndarray:
     return np.stack([walk_speed, turn_rate, arm_l.astype(np.float32), arm_r.astype(np.float32), phase], axis=-1)
 
 
-def _load_clip_for_gen(item) -> MotionClip | None:
+def _load_clip_for_gen(item, default_height: float = 1.70) -> MotionClip | None:
     if isinstance(item, MotionClip):
         return item
     p = pathlib.Path(item)
     if not p.is_file():
         return None
-    z = np.load(p, allow_pickle=False)
-    q_key = "q_fit" if "q_fit" in z.files else ("q" if "q" in z.files else None)
-    if q_key is None:
-        return None
-    q = np.asarray(z[q_key], dtype=np.float32)
-    if q.ndim != 2 or len(q) < 6 or not np.isfinite(q).all():
-        return None
-    T = len(q)
-    rp = np.asarray(z["root_pos_fit"] if "root_pos_fit" in z.files else z.get("root_pos", np.zeros((T, 3))), np.float32)
-    rr = np.asarray(z["root_rot_fit"] if "root_rot_fit" in z.files else z.get("root_rot", np.zeros((T, 3))), np.float32)
-    fr = np.asarray(z["frame"], int) if "frame" in z.files else np.arange(T, dtype=int)
-    fps = float(z["fps"]) if "fps" in z.files else 30.0
-    cf = np.asarray(z["contact_feet"], np.uint8) if "contact_feet" in z.files else None
-    return MotionClip(frames=fr, fps=fps, q=q, root_pos=rp, root_rot=rr, contact_feet=cf, solver="spacetime/1")
+    with np.load(p, allow_pickle=False) as z:
+        files = set(z.files)
+        q_key = "q_fit" if "q_fit" in files else ("q" if "q" in files else None)
+        if q_key is None:
+            return None
+        q = np.asarray(z[q_key], dtype=np.float32)
+        if q.ndim != 2 or len(q) < 6 or not np.isfinite(q).all():
+            return None
+        T = len(q)
+        rp = np.asarray(
+            z["root_pos_fit"] if "root_pos_fit" in files else (z["root_pos"] if "root_pos" in files else np.zeros((T, 3))),
+            np.float32,
+        )
+        rr = np.asarray(
+            z["root_rot_fit"] if "root_rot_fit" in files else (z["root_rot"] if "root_rot" in files else np.zeros((T, 3))),
+            np.float32,
+        )
+        fr = np.asarray(z["frame"], int) if "frame" in files else np.arange(T, dtype=int)
+        fps = float(z["fps"]) if "fps" in files else 30.0
+        h_clip = float(np.asarray(z["height"]).reshape(-1)[0]) if "height" in files else float(default_height)
+        cf = np.asarray(z["contact_feet"], np.uint8) if "contact_feet" in files else None
+    return MotionClip(frames=fr, fps=fps, q=q, root_pos=rp, root_rot=rr, height=h_clip, contact_feet=cf, solver="spacetime/1")
 
 
 def train_motion_control_net(
@@ -219,8 +248,9 @@ def train_motion_control_net(
     valid_ids: list[str] = []
     from avatar_one.sdk.nn.train import mirror_motion_clip, reverse_motion_clip
     rw = max(0.05, float(reverse_weight))
+    def_h = float(getattr(kin.t, "default_height", 1.70))
     for idx_i, item in enumerate(clips):
-        mc_orig = _load_clip_for_gen(item)
+        mc_orig = _load_clip_for_gen(item, default_height=def_h)
         if mc_orig is None:
             continue
         mc_variants: list[tuple[MotionClip, float]] = [(mc_orig, 1.0)]
@@ -265,7 +295,7 @@ def train_motion_control_net(
     probs /= probs.sum()
 
     n_dof = int(kin.rom_lo.shape[0])
-    net = MotionControlNet(n_dof=n_dof, hidden=hidden).to(dev)
+    net = MotionControlNet(n_dof=n_dof, hidden=hidden, base_y=_baseline_pelvis_height(kin)).to(dev)
     prev_cum: dict = {}
     resumed_from = ""
     if ckpt_in is not None and pathlib.Path(ckpt_in).is_file():
@@ -273,14 +303,21 @@ def train_motion_control_net(
             ck = torch.load(ckpt_in, map_location=dev, weights_only=False)
             if int(ck.get("n_dof", n_dof)) == n_dof and int(ck.get("hidden", hidden)) == hidden:
                 net.load_state_dict(ck["state"])
+                if "base_y" in ck:
+                    net.base_y = float(ck["base_y"])
                 prev_cum = ck.get("cumulative") if isinstance(ck.get("cumulative"), dict) else {
                     "total_steps": int(ck.get("steps", 0)),
                     "runs": 1,
                     "trained_clip_ids": [],
                 }
                 resumed_from = str(pathlib.Path(ckpt_in).resolve())
-        except Exception:
-            pass
+            else:
+                _LOG.warning(
+                    "MotionControlNet checkpoint %s shape mismatch (got n_dof=%s, hidden=%s; expected %s, %s); training from scratch.",
+                    ckpt_in, ck.get("n_dof"), ck.get("hidden"), n_dof, hidden,
+                )
+        except Exception as exc:
+            _LOG.warning("Failed to load MotionControlNet checkpoint %s: %s", ckpt_in, exc)
 
     opt = torch.optim.Adam(net.parameters(), lr=float(lr))
     bce = nn.BCEWithLogitsLoss()
@@ -306,7 +343,7 @@ def train_motion_control_net(
         cf_gt = sample["cf"][sl]
         t_len = q_gt.shape[0]
 
-        out = net(ctrl_b, kin.rom_lo, kin.rom_hi)
+        out = net(ctrl_b, kin.rom_lo, kin.rom_hi, base_y=_baseline_pelvis_height(kin, sample["H"]))
         q_pred = out["q"][0]
         y_pred = out["root_y"][0]
         c_log = out["contact_logits"][0]
@@ -358,6 +395,7 @@ def train_motion_control_net(
             "format": "ithaca-motion-gen/1",
             "n_dof": net.n_dof,
             "hidden": net.hidden,
+            "base_y": round(float(net.base_y), 5),
             "state": {k: v.detach().cpu() for k, v in net.state_dict().items()},
             "n_clips": len(dataset),
             "steps": int(steps),
@@ -389,7 +427,11 @@ def train_motion_control_net(
 def load_motion_control_net(ckpt_path: str | os.PathLike, device: str = "cpu") -> MotionControlNet:
     """Načte uložený checkpoint `ithaca-motion-gen/1`."""
     ck = torch.load(ckpt_path, weights_only=False, map_location=device)
-    net = MotionControlNet(n_dof=int(ck.get("n_dof", FN.N_DOF)), hidden=int(ck.get("hidden", 128))).to(device)
+    net = MotionControlNet(
+        n_dof=int(ck.get("n_dof", FN.N_DOF)),
+        hidden=int(ck.get("hidden", 128)),
+        base_y=float(ck["base_y"]) if "base_y" in ck else None,
+    ).to(device)
     net.load_state_dict(ck["state"])
     return net.eval()
 
@@ -488,7 +530,7 @@ def generate_controlled_clip(
     turn_rate: float = 0.0,
     arm_l: float = 0.0,
     arm_r: float = 0.0,
-    height: float = 1.70,
+    height: float | None = None,
     polish_steps: int = 15,
     device: str = "cpu",
 ) -> MotionClip:
@@ -498,6 +540,7 @@ def generate_controlled_clip(
     (fázově zamčeným na `walk_speed`), aby avatar při chůzi vždy reálně vykračoval a neklouzal.
     """
     kin = kin or Kin(device=device)
+    height = float(height) if (height is not None and float(height) > 0.0) else float(getattr(kin.t, "default_height", 1.70))
     dev = torch.device(device)
     T = max(6, int(n_frames))
     dt = 1.0 / max(float(fps), 1.0)
@@ -524,7 +567,12 @@ def generate_controlled_clip(
 
     model.eval()
     with torch.no_grad():
-        out = model(torch.as_tensor(ctrl[None], device=dev), kin.rom_lo, kin.rom_hi)
+        out = model(
+            torch.as_tensor(ctrl[None], device=dev),
+            kin.rom_lo,
+            kin.rom_hi,
+            base_y=_baseline_pelvis_height(kin, height),
+        )
         q_nn = out["q"][0].clone()
         y_nn = out["root_y"][0].clone()
         c_nn = torch.sigmoid(out["contact_logits"][0]).clone()

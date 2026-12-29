@@ -31,11 +31,13 @@ def pairs(t: Template) -> list[tuple[int, int]]:
                     out.append((idx[f"{a}_{s}"], idx[b]))
             for b in ("thigh",):
                 for s2 in ("l", "r"):
-                    if a != "upperarm":
-                        out.append((idx[f"{a}_{s}"], idx[f"{b}_{s2}"]))
+                    pa, pb = f"{a}_{s}", f"{b}_{s2}"
+                    if a != "upperarm" and pa in idx and pb in idx:
+                        out.append((idx[pa], idx[pb]))
     for a in ("forearm", "hand"):
-        if f"{a}_l" in idx:
-            out.append((idx[f"{a}_l"], idx[f"{a}_r"]))
+        pa, pb = f"{a}_l", f"{a}_r"
+        if pa in idx and pb in idx:
+            out.append((idx[pa], idx[pb]))
     return out
 
 
@@ -118,6 +120,8 @@ class Collider:
         return float(self.penetrations(pose).sum())
 
     def worst(self, pose: Pose) -> tuple[str, float]:
+        if not self.P:
+            return "", 0.0
         p = self.penetrations(pose)
         k = int(np.argmax(p))
         i, j = self.P[k]

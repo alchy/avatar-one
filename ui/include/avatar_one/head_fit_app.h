@@ -69,6 +69,7 @@ public:
     ~HeadFitEditorApp() override;
 
     void draw(ithaca::view::Ui& ui) override;
+    void onShutdown() override;
 
 private:
     static constexpr int kMandrelSegs = 36;
@@ -90,6 +91,7 @@ private:
     void loadFittedParamsForSelected();
     void triggerRebuild(bool save_fitted);
     ithaca::view::ImageId loadOpaqueTexture(const std::string& path);
+    void releaseTextures();
     void loadMeshesAndMetrics();
     void applyRenderMode();
 
@@ -166,6 +168,7 @@ private:
 
     HeadFitMetrics metrics_;
     std::atomic<bool> busy_{false};
+    std::atomic<bool> cancel_{false};
     std::atomic<bool> reload_pending_{false};
     std::thread worker_;
     std::mutex status_mtx_;

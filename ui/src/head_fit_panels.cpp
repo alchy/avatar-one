@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -232,12 +233,16 @@ void HeadFitEditorApp::drawRightViewport(Ui& ui, Box box) {
 
 int main(int argc, char** argv) {
     std::string repo_root = AVATAR_ONE_REPO_ROOT;
-    std::string python_exe = repo_root + "/.venv/bin/python";
-    if (const char* py = std::getenv("AVATAR_ONE_PYTHON"); py != nullptr && py[0] != '\0') {
-        python_exe = py;
-    }
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) == "--repo-root") repo_root = argv[i + 1];
+    }
+    std::string python_exe;
+    if (const char* py = std::getenv("AVATAR_ONE_PYTHON"); py != nullptr && py[0] != '\0') {
+        python_exe = py;
+    } else {
+        const auto venv_py = std::filesystem::path(repo_root) / ".venv" / "bin" / "python";
+        std::error_code ec;
+        python_exe = std::filesystem::exists(venv_py, ec) ? venv_py.string() : std::string("python3");
     }
 
     ithaca::gui::AppSpec spec;

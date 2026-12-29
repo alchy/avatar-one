@@ -110,7 +110,7 @@ def test_yaw_only_view_matrix_keeps_vertical_axis():
 
 def test_extract_video_segment_and_scan_clips_downstream(tmp_path: pathlib.Path):
     import cv2
-    from avatar_one.sdk.extract.video import extract_video_segment
+    from avatar_one.sdk.perception.video import extract_video_segment
     from avatar_one.sdk.runtime.preview import scan_available_clips
     from avatar_one.sdk.workflow.cli_helpers import _load_clip_from_arrays_npz
 

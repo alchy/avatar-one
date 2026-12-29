@@ -69,21 +69,44 @@ class EditorController:
         except Exception:
             return None
 
+    def _pick_clip_ids(self) -> tuple[str, str]:
+        """Zvolí 2 platné klipy z `clips_index.json` (s bezpečným fallbackem na výchozí ID)."""
+        primary_default = "101-shortclip-pose-mode/0-105"
+        secondary_default = "001-walk/0-89"
+        for idx_p in (self.ctl_path.parent / "clips_index.json", DERIVED_DIR / "editor" / "clips_index.json"):
+            if not idx_p.is_file():
+                continue
+            try:
+                clips = json.loads(idx_p.read_text(encoding="utf-8")).get("clips") or []
+                ids = [str(c.get("id")) for c in clips if isinstance(c, dict) and c.get("id")]
+                if not ids:
+                    continue
+                first = primary_default if primary_default in ids else ids[0]
+                second = (
+                    secondary_default
+                    if secondary_default in ids and secondary_default != first
+                    else next((cid for cid in ids if cid != first), first)
+                )
+                return first, second
+            except Exception:
+                continue
+        return primary_default, secondary_default
+
     def run_demo_tour(self, pause_s: float = 2.0) -> list[dict]:
-        """Provede živou automatickou demonstraci všech funkcí editoru `avatar-one-gui`."""
+        """Provede živou automatickou demonstraci všech 6 záložek editoru `avatar-one-gui`."""
+        clip_a, clip_b = self._pick_clip_ids()
         steps: list[dict] = []
         plan = [
-            ("1. Import & analýza klipů", lambda: self.tab(0)),
-            ("Výběr reálného videa 101-shortclip-pose-mode", lambda: self.select_clip("101-shortclip-pose-mode/0-105")),
-            ("2. Body & Motion Fit — režim Rag-doll", lambda: (self.tab(1), self.view_mode("ragdoll"), self.set(play=True, cam_yaw=18.0))[-1]),
-            ("Srovnání s reálným videem — režim Outline / Video Compare", lambda: self.view_mode("video_compare")),
-            ("Čistá kontura pohybu — režim Outline", lambda: self.view_mode("outline")),
-            ("3D model s texturou — režim Textured 3D", lambda: self.view_mode("textured")),
-            ("3. Head & Mimic Fit", lambda: self.tab(2)),
-            ("4. Train NN (výběr klipů pro FitNet)", lambda: self.tab(3)),
-            ("5. 3D Avatar Studio — Nekonečný pás + mřížka + ukotvení nohou", lambda: (self.tab(4), self.view_mode("ragdoll"), self.set(treadmill=True, play=True, walk_speed=1.1, cam_yaw=28.0))[-1]),
-            ("Ovládání rukou a mimiky slidery + gesto nod", lambda: (self.set(arm_l_lift=0.55, arm_r_lift=0.35, smile=0.75), self.gesture("nod"))[-1]),
-            ("Plynulý přechod do chůze z jiného videa", lambda: self.select_clip("001-walk/0-80")),
+            ("1. Video — výběr klipu z katalogu", lambda: (self.tab(0), self.select_clip(clip_a))[-1]),
+            ("2. Contours — srovnání obrysu s reálným videem", lambda: (self.tab(1), self.view_mode("contour"))[-1]),
+            ("3. Motion Fit — režim Wireframe & přehrávání", lambda: (self.tab(2), self.view_mode("wireframe"), self.set(play=True, cam_yaw=18.0))[-1]),
+            ("3. Motion Fit — 3D model s texturou (Textured Avatar)", lambda: self.view_mode("textured")),
+            ("3. Motion Fit — čistý DQS mesh (Just Meshes)", lambda: self.view_mode("just_meshes")),
+            ("4. Head & UV — 3D hlava a UV textury", lambda: self.tab(3)),
+            ("5. Train & RL — FitNet, MotionControlNet a svalové RL", lambda: self.tab(4)),
+            ("6. 3D Studio — nekonečný pás + ukotvení nohou", lambda: (self.tab(5), self.view_mode("textured"), self.set(treadmill=True, play=True, walk_speed=1.1, cam_yaw=28.0))[-1]),
+            ("6. 3D Studio — ovládání rukou, mimiky a gesto nod", lambda: (self.set(arm_l_lift=0.55, arm_r_lift=0.35, smile=0.75), self.gesture("nod"))[-1]),
+            ("Plynulý přechod do druhého klipu", lambda: self.select_clip(clip_b)),
         ]
         for label, fn in plan:
             ev = fn()

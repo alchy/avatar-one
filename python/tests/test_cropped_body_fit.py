@@ -7,13 +7,13 @@ import numpy as np
 import pytest
 import torch
 
-from avatar_one.sdk.fit.contour_slices import (
+from avatar_one.sdk.body.kin import Kin
+from avatar_one.sdk.body.mesh import Mesh
+from avatar_one.sdk.nn.infer import _find_coarse_rig
+from avatar_one.sdk.physics.contour_slices import (
     compute_signed_distance_field,
     part_and_slice_contour_loss_torch,
 )
-from avatar_one.sdk.nn.infer import _find_coarse_rig
-from avatar_one.sdk.nn.kin import Kin
-from avatar_one.sdk.nn.mesh import Mesh
 from avatar_one.sdk.nn.refine import (
     _estimate_full_hpx,
     _lower_body_visibility,

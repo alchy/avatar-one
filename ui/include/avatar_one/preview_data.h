@@ -60,6 +60,7 @@ struct Capsule3D {
 };
 
 struct PreviewFrame {
+    int source_frame = 0;                          // original video/clip frame index ("frame" in ithaca-preview/1)
     float t_s = 0.0f;
     std::vector<std::array<float, 3>> joints;      // meters, +Y up, +Z forward
     std::vector<Capsule3D> capsules;               // volumetric 3D body capsules

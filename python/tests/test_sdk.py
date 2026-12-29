@@ -21,7 +21,11 @@ TPL = load_template(REPO / "templates" / "species" / "human-ragdoll.json")
 
 
 def test_version_and_template():
-    assert VERSION == "1.0.0"
+    import tomllib
+
+    assert VERSION == "1.1.0"
+    pyproj = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproj["project"]["version"] == VERSION
     assert len(TPL.dofs) == 40
     assert len(TPL.keypoints) == 25
 

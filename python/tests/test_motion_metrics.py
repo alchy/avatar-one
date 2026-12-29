@@ -278,16 +278,16 @@ def test_floor_gate_camera_pitch_invariance(tmp_path: pathlib.Path):
 
 
 def test_mask_cache_ver_auto_rebuild_and_flow_hygiene(tmp_path: pathlib.Path, monkeypatch):
-    from avatar_one.sdk.fit.physics_flow import compute_dis_flow_at_joints
     from avatar_one.sdk.nn import Kin, prepare_clip_inputs
-    from avatar_one.sdk.nn import masks as masks_mod
-    from avatar_one.sdk.nn.masks import (
+    from avatar_one.sdk.perception import masks as masks_mod
+    from avatar_one.sdk.perception.masks import (
         MASK_CACHE_VER,
         extract_foreground_masks,
         filter_disconnected_by_pose,
         mask_cache_is_fresh,
         mask_cache_version,
     )
+    from avatar_one.sdk.physics.flow import compute_dis_flow_at_joints
 
     # Vynutit deterministický OpenCV studio segmenter pro syntetický obdélník bez načítání U2Net ONNX
     monkeypatch.setattr(masks_mod, "find_u2net_onnx", lambda *_: None)

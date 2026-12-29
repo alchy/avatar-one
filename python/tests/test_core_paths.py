@@ -149,8 +149,10 @@ def test_avatar_banks_and_head_template_candidates(
     assert head_obj in cands
 
 
-def test_body_assets_remains_strictly_local_only() -> None:
-    assert body_assets.REPO_ROOT == paths.REPO_ROOT
-    assert body_assets.BASE_DIR == paths.BASE_DIR
+def test_body_assets_remains_strictly_local_only(tmp_path: pathlib.Path) -> None:
+    assert body_assets._base_dir() == paths.BASE_DIR
     for cand in body_assets.base_rig_candidates() + body_assets.body_rig_candidates():
         assert cand.is_relative_to(paths.REPO_ROOT)
+    fake_repo = tmp_path / "isolated_repo"
+    for cand in body_assets.base_rig_candidates(fake_repo) + body_assets.body_rig_candidates(fake_repo):
+        assert cand.is_relative_to(fake_repo)

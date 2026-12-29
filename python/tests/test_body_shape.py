@@ -6,7 +6,9 @@ import pathlib
 
 import cv2
 import numpy as np
+import pytest
 
+from avatar_one.sdk.body.mesh import Mesh
 from avatar_one.sdk.core.camera import Camera
 from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.fit.body_shape import (
@@ -14,7 +16,6 @@ from avatar_one.sdk.fit.body_shape import (
     extract_clean_silhouette,
     fit_dqs_body_shape,
 )
-from avatar_one.sdk.nn.mesh import Mesh
 from avatar_one.sdk.runtime.preview import _find_base_rig
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -55,7 +56,7 @@ def test_body_shape_result_serialization():
 def test_fit_dqs_body_shape_improves_or_keeps_iou():
     rig_p = _find_base_rig()
     if rig_p is None:
-        return  # V prostředí bez base_rig.npz přeskočit
+        pytest.skip("base_rig.npz není v prostředí k dispozici")
     mesh = Mesh.from_rig(rig_p, coarse=True, device="cpu")
     T = 4
     q = np.zeros((T, 40), dtype=np.float32)
@@ -124,7 +125,7 @@ def test_tricolor_vertical_slices_and_exponential_frame_penalty():
 def test_exp_frame_aggregate_and_part_slice_contour_losses():
     """Verify exp_frame_aggregate spikes/jumps, 6-part casti_exp, and 32-horiz + 16-vert rezy_exp."""
     import torch
-    from avatar_one.sdk.fit.contour_slices import (
+    from avatar_one.sdk.physics.contour_slices import (
         PART_NAMES,
         exp_frame_aggregate,
         part_and_slice_contour_loss_torch,

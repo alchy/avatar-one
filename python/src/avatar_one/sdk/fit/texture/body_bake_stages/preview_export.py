@@ -10,12 +10,14 @@ import warnings
 import cv2
 import numpy as np
 import torch
-from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from avatar_one.sdk.core.motion import MotionClip
+from avatar_one.sdk.core.paths import DERIVED_DIR
 from avatar_one.sdk.fit.body_shape import sanitize_body_shape as _default_sanitize_body_shape
+from avatar_one.sdk.fit.texture.preview_layers import write_head_expression_bin
 from avatar_one.sdk.head.ithm import (
+    compute_smooth_vertex_normals,
     match_head_skin_to_body as _default_match_skin,
     write_ithm_v1 as _default_write_ithm,
 )
@@ -28,33 +30,8 @@ _LOG = logging.getLogger(__name__)
 
 def _compute_seam_welded_normals(V_seq: np.ndarray, T_all: np.ndarray, n_body: int) -> tuple[np.ndarray, np.ndarray]:
     """Spočte hladké normály `(T, n_body, 3)` a `(T, N - n_body, 3)` svařené přes shodné vrcholy švu krku (`< 0.5 mm`)."""
-    n_tot = V_seq.shape[1]
-    weld_id = np.arange(n_tot, dtype=np.int32)
-    seam_h: np.ndarray | None = None
-    seam_b: np.ndarray | None = None
-    if len(V_seq) > 0 and 0 < n_body < n_tot:
-        dists, idx_b = cKDTree(V_seq[0, :n_body]).query(V_seq[0, n_body:], k=1)
-        sm = dists < 5e-4
-        if np.any(sm):
-            seam_h = n_body + np.flatnonzero(sm)
-            seam_b = idx_b[sm]
-            weld_id[seam_h] = seam_b
-    T_w = weld_id[T_all]
-    wi0, wi1, wi2 = T_w[:, 0], T_w[:, 1], T_w[:, 2]
-    N_all = np.zeros_like(V_seq, dtype=np.float32)
-    for ti in range(len(V_seq)):
-        Vt = V_seq[ti]
-        fn = np.cross(Vt[wi1] - Vt[wi0], Vt[wi2] - Vt[wi0])
-        fn /= np.maximum(np.linalg.norm(fn, axis=-1, keepdims=True), 1e-8)
-        nt = np.zeros_like(Vt, dtype=np.float32)
-        np.add.at(nt, wi0, fn)
-        np.add.at(nt, wi1, fn)
-        np.add.at(nt, wi2, fn)
-        nt /= np.maximum(np.linalg.norm(nt, axis=-1, keepdims=True), 1e-8)
-        if seam_h is not None and seam_b is not None:
-            nt[seam_h] = nt[seam_b]
-        N_all[ti] = nt
-    return N_all[:, :n_body], N_all[:, n_body:]
+    n_all = compute_smooth_vertex_normals(V_seq, T_all, weld_tol=5e-4)
+    return n_all[:, :n_body], n_all[:, n_body:]
 
 
 def _is_custom_head_request(head_bank_dir: pathlib.Path | str | None) -> bool:
@@ -193,6 +170,26 @@ def export_preview_mesh_bin(
             N_override=N_head_override,
         )
         extra_layer_meta["head_mesh_bin"] = str(head_bin.resolve())
+        try:
+            if "head" in mesh.seg_names and hasattr(mesh, "q_rest"):
+                h_seg = mesh.seg_names.index("head")
+                eye1 = torch.eye(3, dtype=torch.float32)[None]
+                z1 = torch.zeros((1, 3), dtype=torch.float32)
+                H1 = torch.tensor([float(clip.height)], dtype=torch.float32)
+                b1 = b_t[:1] if b_t is not None else None
+                g1 = g_t[:1] if g_t is not None else None
+                with torch.no_grad():
+                    vh_rest = mesh.vertices(eye1, z1, mesh.q_rest[None], H1, bone=b1, girth=g1)[0, n_bi:].cpu().numpy()
+                    r0_h = mesh.k.fk(eye1, z1, mesh.q_rest[None], H1, bone=b1)[0][0, h_seg].cpu().numpy()
+                r_head_view = np.einsum("ij,tjk,lk->til", M_view, Rp_np[:, h_seg].astype(np.float64), r0_h.astype(np.float64))
+            else:
+                vh_rest = V_all[0, n_bi:].astype(np.float64)
+                r_head_view = np.broadcast_to(np.asarray(M_view, dtype=np.float64)[None], (T, 3, 3))
+            expr_bin = ed_dir / "preview_head_expr.bin"
+            write_head_expression_bin(vh_rest, T_head_rig, T_uv_head_rig, r_head_view, expr_bin)
+            extra_layer_meta["head_expr_bin"] = str(expr_bin.resolve())
+        except Exception as exc:
+            _LOG.warning("Failed to export preview_head_expr.bin: %s", exc)
         extra_layer_meta["head_bank_id"] = bank_id
         extra_layer_meta["seam_open_edges"] = 0
     elif "head" in mesh.seg_names:
@@ -227,7 +224,7 @@ def export_preview_mesh_bin(
             if scale_override_use == 1.0 and neck_y_offset_use == 0.0:
                 nfp_path = ed_dir / "neck_fit_params.json"
                 if not nfp_path.is_file():
-                    nfp_path = pathlib.Path("data/derived/editor/neck_fit_params.json")
+                    nfp_path = DERIVED_DIR / "editor" / "neck_fit_params.json"
                 if nfp_path.is_file():
                     try:
                         nfd = json.loads(nfp_path.read_text(encoding="utf-8"))
@@ -326,19 +323,7 @@ def export_preview_mesh_bin(
                 T_uv_body = np.concatenate([st.body_uv_cut, st.band_uv], axis=0)
                 T_uv_head = st.head_uv_cut
 
-            T_welded = att.T.astype(np.int32)
-            N_welded = np.zeros_like(V_body_export, dtype=np.float32)
-            wi0, wi1, wi2 = T_welded[:, 0], T_welded[:, 1], T_welded[:, 2]
-            for ti in range(T):
-                Vt = V_body_export[ti]
-                fn = np.cross(Vt[wi1] - Vt[wi0], Vt[wi2] - Vt[wi0])
-                fn /= np.maximum(np.linalg.norm(fn, axis=-1, keepdims=True), 1e-8)
-                nt = np.zeros_like(Vt, dtype=np.float32)
-                np.add.at(nt, wi0, fn)
-                np.add.at(nt, wi1, fn)
-                np.add.at(nt, wi2, fn)
-                nt /= np.maximum(np.linalg.norm(nt, axis=-1, keepdims=True), 1e-8)
-                N_welded[ti] = nt
+            N_welded = compute_smooth_vertex_normals(V_body_export, att.T.astype(np.int32), weld_tol=0.0)
             N_body_override = N_welded
             N_head_override = N_welded
 
@@ -361,6 +346,14 @@ def export_preview_mesh_bin(
                 N_override=N_head_override,
             )
             extra_layer_meta["head_mesh_bin"] = str(head_bin.resolve())
+            if len(T_v_head) > 0:
+                used_hv, inv_hv = np.unique(T_v_head.reshape(-1), return_inverse=True)
+                fh_compact = inv_hv.reshape(-1, 3).astype(np.int32)
+                vh_rest_st = att.V[used_hv].astype(np.float64)
+                r_head_view_st = np.einsum("ij,tjk->tik", M_view, M_R[:, h_seg])
+                expr_bin = ed_dir / "preview_head_expr.bin"
+                write_head_expression_bin(vh_rest_st, fh_compact, T_uv_head, r_head_view_st, expr_bin)
+                extra_layer_meta["head_expr_bin"] = str(expr_bin.resolve())
             extra_layer_meta["head_bank_id"] = pack.info.id
             extra_layer_meta["head_scale"] = st.report.scale_applied
             extra_layer_meta["head_height_to_stature"] = st.report.head_height_to_stature

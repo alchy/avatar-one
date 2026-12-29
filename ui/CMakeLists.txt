@@ -81,7 +81,9 @@ target_compile_definitions(avatar-fit-head-editor PRIVATE
 if(AVATAR_ONE_UI_BUILD_TESTS)
     enable_testing()
     ithaca_add_executable(test_avatar_one_ui
-        SOURCES tests/test_avatar_one_ui.cpp
+        SOURCES
+            tests/test_avatar_one_ui.cpp
+            tests/test_avatar_one_ui_extra.cpp
         DEPS avatar_one_ui_core ithaca::3p_doctest
         OUTPUT_DIR "${CMAKE_BINARY_DIR}")
     target_compile_definitions(test_avatar_one_ui PRIVATE

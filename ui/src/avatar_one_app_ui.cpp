@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 #include <filesystem>
 
 namespace avatar_one::ui {
@@ -172,10 +171,7 @@ void AvatarOneApp::drawHeaderAndStepper(Ui& ui, Box hdr, Box tab_row, const Work
                 cur_fit_id.c_str(), playback_.frame_index, std::max(0, preview_clip_.frameCount() - 1),
                 preview_clip_.mean_iou_pct, preview_clip_.mean_kp_err_px);
         }
-        if (FILE* pf = popen("pbcopy", "w")) {
-            std::fwrite(clip_txt, 1, std::strlen(clip_txt), pf);
-            pclose(pf);
-        }
+        services_.setClipboardText(clip_txt);
         copy_id_flash_ = 90;
     }
     ui.place({hdr.x + hdr.w - 108.f, hdr.y + 4.f, 108.f, 26.f});

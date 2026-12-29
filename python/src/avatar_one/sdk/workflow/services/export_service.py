@@ -220,7 +220,7 @@ def run_export_glb(cfg: ExportGlbConfig | None = None, /, **overrides: Any) -> S
 
 def run_export_video(cfg: ExportVideoConfig | None = None, /, **overrides: Any) -> ServiceResult:
     """Vyrenderuje a uloží MP4 sekvenci otexturovaného 3D DQS avatara (`studio` nebo `split`)."""
-    import shutil
+    import tempfile
     import cv2
     import numpy as np
     from avatar_one.sdk.fit.texture.body_bake import render_textured_dqs_sequence
@@ -228,8 +228,9 @@ def run_export_video(cfg: ExportVideoConfig | None = None, /, **overrides: Any) 
 
     c = dataclasses.replace(cfg or ExportVideoConfig(), **overrides) if overrides else (cfg or ExportVideoConfig())
     repo = pathlib.Path(c.repo)
-    tpl = _default_template()
+    tpl = _default_template(repo)
     ed_dir = repo / "data" / "derived" / "editor"
+    ed_dir.mkdir(parents=True, exist_ok=True)
     npz_path = _opt_path(c.arrays)
     mode, yaw, av = str(c.mode or "studio"), float(c.yaw or 0.0), str(c.avatar or "")
 
@@ -237,89 +238,91 @@ def run_export_video(cfg: ExportVideoConfig | None = None, /, **overrides: Any) 
     if av:
         av_p = pathlib.Path(av)
         if not av_p.is_file():
-            cand = ed_dir / "avatars" / (av if av.endswith(".png") else f"{av}.png")
-            if cand.is_file():
-                av_p = cand
+            for nm in (av if av.endswith(".png") else f"{av}.png", f"avatar_{av}.png"):
+                cand = ed_dir / "avatars" / nm
+                if cand.is_file():
+                    av_p = cand
+                    break
         if av_p.is_file():
             tex_path = av_p
 
     emit_event("video.init", "running", 0.1, f"exportuji MP4 ({mode}, avatar={tex_path.stem}, yaw={yaw:.0f}°)")
     clip = _load_clip_from_arrays_npz(npz_path) if (npz_path and npz_path.is_file()) else _make_demo_clip(tpl, n_frames=24)
     rig_p = _find_body_rig()
-    tmp_dir = ed_dir / "_export_tmp"
-    if tmp_dir.exists():
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-    tmp_dir.mkdir(parents=True, exist_ok=True)
 
     tex_bgr = cv2.imread(str(tex_path), cv2.IMREAD_COLOR) if tex_path.is_file() else None
     if tex_bgr is None:
         tex_bgr = np.full((256, 256, 3), (125, 160, 205), dtype=np.uint8)
 
-    studio_paths: list[str] = []
-    if rig_p is not None:
-        from scipy.spatial.transform import Rotation as _Rot
-        M_view = _yaw_only_view_matrix(None)
-        if npz_path and npz_path.is_file():
-            with np.load(npz_path, allow_pickle=True) as d:
-                files = set(d.files)
-                if {"head_rot_world", "head_rot_cam"} <= files:
-                    R_hw = _Rot.from_rotvec(np.asarray(d["head_rot_world"], float)[0]).as_matrix()
-                    R_hc = _Rot.from_rotvec(np.asarray(d["head_rot_cam"], float)[0]).as_matrix()
-                    M_view = _yaw_only_view_matrix(R_hc @ R_hw.T)
-                elif "R_cw" in files:
-                    M_view = _yaw_only_view_matrix(np.asarray(d["R_cw"], float)[0])
-        studio_paths = render_textured_dqs_sequence(
-            rig_p, tex_bgr, clip, out_dir=tmp_dir / "studio", cam_yaw_deg=yaw, M_view=M_view,
-            label=f"{npz_path.stem if npz_path else 'demo'} | {tex_path.stem}",
+    with tempfile.TemporaryDirectory(dir=ed_dir, prefix="_export_tmp_") as tmp_raw:
+        tmp_dir = pathlib.Path(tmp_raw)
+        studio_paths: list[str] = []
+        if rig_p is not None:
+            from scipy.spatial.transform import Rotation as _Rot
+            M_view = _yaw_only_view_matrix(None)
+            if npz_path and npz_path.is_file():
+                with np.load(npz_path, allow_pickle=True) as d:
+                    files = set(d.files)
+                    if {"head_rot_world", "head_rot_cam"} <= files:
+                        R_hw = _Rot.from_rotvec(np.asarray(d["head_rot_world"], float)[0]).as_matrix()
+                        R_hc = _Rot.from_rotvec(np.asarray(d["head_rot_cam"], float)[0]).as_matrix()
+                        M_view = _yaw_only_view_matrix(R_hc @ R_hw.T)
+                    elif "R_cw" in files:
+                        r_cw = np.asarray(d["R_cw"], float)
+                        M_view = _yaw_only_view_matrix(r_cw[0] if r_cw.ndim == 3 else r_cw)
+            studio_paths = render_textured_dqs_sequence(
+                rig_p, tex_bgr, clip, out_dir=tmp_dir / "studio", cam_yaw_deg=yaw, M_view=M_view,
+                label=f"{npz_path.stem if npz_path else 'demo'} | {tex_path.stem}",
+            )
+
+        overlay_paths: list[str] = []
+        if mode == "split" and npz_path and npz_path.is_file():
+            pl = export_clip_preview(tpl, clip, tmp_dir / "prev.json", label=npz_path.stem, arrays_npz=npz_path)
+            overlay_paths = [f.get("overlay_image", "") for f in pl.get("frames", [])]
+
+        first_img = cv2.imread(studio_paths[0]) if studio_paths else None
+        if not studio_paths or first_img is None:
+            msg = "nelze vyrenderovat 3D UV snímky (chybí rig těla default_body_rig.npz / base_rig.npz)"
+            emit_event("video.error", "error", 1.0, msg)
+            return ServiceResult(exit_code=1, stage="video.error", detail=msg)
+
+        H_s, W_s = first_img.shape[:2]
+        use_split = (
+            mode == "split" and len(overlay_paths) == len(studio_paths)
+            and bool(overlay_paths[0]) and pathlib.Path(overlay_paths[0]).is_file()
         )
+        out_W, out_H = (W_s * 2 if use_split else W_s), H_s
+        stem = (npz_path.parent.parent.name + "_" + npz_path.stem) if (npz_path and npz_path.parent.name == "segments") else (npz_path.stem if npz_path else "demo")
+        explicit_out = _opt_path(c.out)
+        out_p = explicit_out if explicit_out is not None else (ed_dir / "exports" / f"{stem}_{tex_path.stem}_{mode}.mp4")
+        out_p.parent.mkdir(parents=True, exist_ok=True)
 
-    overlay_paths: list[str] = []
-    if mode == "split" and npz_path and npz_path.is_file():
-        pl = export_clip_preview(tpl, clip, tmp_dir / "prev.json", label=npz_path.stem, arrays_npz=npz_path)
-        overlay_paths = [f.get("overlay_image", "") for f in pl.get("frames", [])]
-
-    if not studio_paths:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        msg = "nelze vyrenderovat 3D UV snímky (chybí base_rig.npz)"
-        emit_event("video.error", "error", 1.0, msg)
-        return ServiceResult(exit_code=1, stage="video.error", detail=msg)
-
-    H_s, W_s = cv2.imread(studio_paths[0]).shape[:2]
-    use_split = mode == "split" and len(overlay_paths) == len(studio_paths) and bool(overlay_paths[0]) and pathlib.Path(overlay_paths[0]).is_file()
-    out_W, out_H = (W_s * 2 if use_split else W_s), H_s
-
-    stem = (npz_path.parent.parent.name + "_" + npz_path.stem) if (npz_path and npz_path.parent.name == "segments") else (npz_path.stem if npz_path else "demo")
-    explicit_out = _opt_path(c.out)
-    out_p = explicit_out if explicit_out is not None else (ed_dir / "exports" / f"{stem}_{tex_path.stem}_{mode}.mp4")
-    out_p.parent.mkdir(parents=True, exist_ok=True)
-
-    fps = float(clip.fps) if clip.fps > 1.0 else 30.0
-    vw = cv2.VideoWriter(str(out_p), cv2.VideoWriter_fourcc(*"mp4v"), fps, (out_W, out_H))
-    written = 0
-    for i, sp in enumerate(studio_paths):
-        im_s = cv2.imread(sp)
-        if im_s is None:
-            continue
-        if im_s.shape[:2] != (H_s, W_s):
-            im_s = cv2.resize(im_s, (W_s, H_s), interpolation=cv2.INTER_AREA)
-        if use_split:
-            im_o = cv2.imread(overlay_paths[i])
-            if im_o is not None:
-                ho, wo = im_o.shape[:2]
-                sc = min(W_s / max(wo, 1), H_s / max(ho, 1))
-                nw, nh = max(1, int(round(wo * sc))), max(1, int(round(ho * sc)))
-                left = np.full((H_s, W_s, 3), (26, 20, 16), dtype=np.uint8)
-                ox, oy = (W_s - nw) // 2, (H_s - nh) // 2
-                left[oy:oy + nh, ox:ox + nw] = cv2.resize(im_o, (nw, nh), interpolation=cv2.INTER_AREA)
-                frame = np.hstack([left, im_s])
+        fps = float(clip.fps) if clip.fps > 1.0 else 30.0
+        vw = cv2.VideoWriter(str(out_p), cv2.VideoWriter_fourcc(*"mp4v"), fps, (out_W, out_H))
+        written = 0
+        for i, sp in enumerate(studio_paths):
+            im_s = cv2.imread(sp)
+            if im_s is None:
+                continue
+            if im_s.shape[:2] != (H_s, W_s):
+                im_s = cv2.resize(im_s, (W_s, H_s), interpolation=cv2.INTER_AREA)
+            if use_split:
+                im_o = cv2.imread(overlay_paths[i])
+                if im_o is not None:
+                    ho, wo = im_o.shape[:2]
+                    sc = min(W_s / max(wo, 1), H_s / max(ho, 1))
+                    nw, nh = max(1, int(round(wo * sc))), max(1, int(round(ho * sc)))
+                    left = np.full((H_s, W_s, 3), (26, 20, 16), dtype=np.uint8)
+                    ox, oy = (W_s - nw) // 2, (H_s - nh) // 2
+                    left[oy:oy + nh, ox:ox + nw] = cv2.resize(im_o, (nw, nh), interpolation=cv2.INTER_AREA)
+                    frame = np.hstack([left, im_s])
+                else:
+                    frame = np.hstack([im_s, im_s])
             else:
-                frame = np.hstack([im_s, im_s])
-        else:
-            frame = im_s
-        vw.write(frame)
-        written += 1
-    vw.release()
-    shutil.rmtree(tmp_dir, ignore_errors=True)
+                frame = im_s
+            vw.write(frame)
+            written += 1
+        vw.release()
 
     size_kb = round(out_p.stat().st_size / 1024.0, 1) if out_p.is_file() else 0.0
     detail = f"uloženo MP4 ({written} snímků, {out_W}x{out_H}, {size_kb:.0f} KB) -> {out_p.name}"

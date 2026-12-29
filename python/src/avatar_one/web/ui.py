@@ -1,6 +1,8 @@
-"""Single-page dark Studio UI for avatar-one (modeled on avatar-4 Lab :8775)."""
+"""Single-page dark Studio UI for avatar-one."""
 
 from __future__ import annotations
+
+import html
 
 from avatar_one.web.ui_scripts import STUDIO_JS
 from avatar_one.web.ui_styles import STUDIO_CSS
@@ -25,8 +27,6 @@ STUDIO_BODY_HTML = """<div class="app">
     </nav>
 
     <div class="top-right">
-      <a class="pill pill-link" id="link-a4" href="http://127.0.0.1:8775/" target="_blank">avatar-4 Lab :8775</a>
-      <a class="pill pill-link" id="link-a3" href="http://127.0.0.1:8765/" target="_blank">Legacy :8765</a>
       <span class="pill" id="git-pill"><span class="dot"></span>main</span>
     </div>
   </header>
@@ -40,6 +40,8 @@ STUDIO_BODY_HTML = """<div class="app">
           <button class="btn primary" onclick="runAction('export-glb', {avatar:'101', graft_head:true})">Export GLB (101 + přišitá hlava)</button>
           <button class="btn" onclick="runAction('export-glb', {avatar:'100', graft_head:true})">Export GLB (100)</button>
           <button class="btn" onclick="runAction('export-glb', {avatar:'102', graft_head:true})">Export GLB (102)</button>
+          <button class="btn" onclick="runAction('infer-nn', {avatar:'101', refine:10})">FitNet 3D náhled (infer-nn)</button>
+          <button class="btn" onclick="runAction('motion-metrics', {refine_steps:10})">Metriky pohybu &amp; IoU (motion-metrics)</button>
           <button class="btn" onclick="refreshAll()">Obnovit přehled</button>
         </div>
       </div>
@@ -72,6 +74,8 @@ STUDIO_BODY_HTML = """<div class="app">
           <div class="step-grid" id="wf-steps">
             <label class="step-card" id="sc-extract"><input type="checkbox" value="extract" checked> <span>1. Extrakce 2D+kamera</span></label>
             <label class="step-card" id="sc-fit-motion"><input type="checkbox" value="fit-motion" checked> <span>2. Fit pohybu (spacetime)</span></label>
+            <label class="step-card" id="sc-infer-nn"><input type="checkbox" value="infer-nn"> <span>2b. FitNet infer-nn</span></label>
+            <label class="step-card" id="sc-motion-metrics"><input type="checkbox" value="motion-metrics"> <span>2c. Metriky &amp; IoU</span></label>
             <label class="step-card" id="sc-fit-body"><input type="checkbox" value="fit-body" checked> <span>3. Fit 3D tvaru těla</span></label>
             <label class="step-card" id="sc-bake-body"><input type="checkbox" value="bake-body" checked> <span>4. Bake 3D UV těla</span></label>
             <label class="step-card" id="sc-fit-head"><input type="checkbox" value="fit-head" checked> <span>5. Fit 3D hlavy + UV</span></label>
@@ -81,6 +85,8 @@ STUDIO_BODY_HTML = """<div class="app">
             <button class="btn primary" id="btn-run-wf" onclick="startWorkflow()">Spustit vybraný workflow</button>
             <button class="btn" onclick="startSingleStep('extract')">Jen extrakce</button>
             <button class="btn" onclick="startSingleStep('fit-motion')">Jen fit pohybu</button>
+            <button class="btn" onclick="startSingleStep('infer-nn')">Jen infer-nn</button>
+            <button class="btn" onclick="startSingleStep('motion-metrics')">Jen metriky</button>
             <button class="btn" onclick="startSingleStep('fit-head')">Jen fit hlavy</button>
             <button class="btn" onclick="startSingleStep('export-glb')">Jen GLB</button>
             <button class="btn" style="border-color:rgba(255,107,107,0.5);color:var(--red)" onclick="cancelWorkflow()">Zrušit</button>
@@ -132,12 +138,14 @@ STUDIO_BODY_HTML = """<div class="app">
 
   <footer class="statusbar">
     <span id="status-left">Avatar One Studio · načítám…</span>
-    <span id="status-right">127.0.0.1:8766</span>
+    <span id="status-right">__HOST_LABEL__</span>
   </footer>
 </div>"""
 
 
-def render_studio_html() -> str:
+def render_studio_html(host_label: str = "") -> str:
+    safe_host = html.escape(host_label.strip() or "local")
+    body = STUDIO_BODY_HTML.replace("__HOST_LABEL__", safe_host)
     return (
         "<!doctype html>\n"
         '<html lang="cs">\n'
@@ -150,7 +158,7 @@ def render_studio_html() -> str:
         "</style>\n"
         "</head>\n"
         "<body>\n"
-        f"{STUDIO_BODY_HTML}\n"
+        f"{body}\n"
         "\n"
         "<script>\n"
         f"{STUDIO_JS}\n"

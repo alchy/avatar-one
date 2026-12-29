@@ -11,9 +11,32 @@
 
 namespace avatar_one::ui {
 
+namespace {
+
+std::filesystem::path readEnvBankDir(const char* name) {
+    const char* raw = std::getenv(name);
+    if (raw == nullptr) return {};
+    std::string s(raw);
+    const auto a = s.find_first_not_of(" \t\r\n");
+    if (a == std::string::npos) return {};
+    const auto b = s.find_last_not_of(" \t\r\n");
+    s = s.substr(a, b - a + 1);
+    if (s == "~" || s.rfind("~/", 0) == 0) {
+        if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+            return s.size() <= 2 ? std::filesystem::path(home) : (std::filesystem::path(home) / s.substr(2));
+        }
+    }
+    return std::filesystem::path(s);
+}
+
+}  // namespace
+
 std::filesystem::path HeadBankRegistry::resolveAvatarBanksRoot() {
-    if (const char* env_dir = std::getenv("AVATAR_BANKS_DIR"); env_dir != nullptr && env_dir[0] != '\0') {
-        return std::filesystem::path(env_dir);
+    if (auto p = readEnvBankDir("AVATAR_ONE_HEAD_BANKS_DIR"); !p.empty()) {
+        return p;
+    }
+    if (auto p = readEnvBankDir("AVATAR_BANKS_DIR"); !p.empty()) {
+        return p;
     }
     if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
         return std::filesystem::path(home) / "AvatarBanks";

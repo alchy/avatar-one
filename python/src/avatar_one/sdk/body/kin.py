@@ -142,15 +142,25 @@ class Kin:
 
 
 def rotvec_to_R(rv):
-    """Rotační vektor (...,3) → (...,3,3)."""
-    ang = rv.norm(dim=-1, keepdim=True).clamp(min=1e-9)
-    k = rv / ang
+    """Rotační vektor (...,3) → (...,3,3) s konečným exaktním gradientem i pro rv == 0."""
+    th2 = (rv * rv).sum(dim=-1, keepdim=True)
+    small = th2 < 1e-6
+    th_safe = torch.sqrt(torch.where(small, torch.ones_like(th2), th2))
+    c1 = torch.where(
+        small,
+        1.0 - th2 / 6.0 + (th2 * th2) / 120.0,
+        torch.sin(th_safe) / th_safe,
+    )[..., None]
+    c2 = torch.where(
+        small,
+        0.5 - th2 / 24.0 + (th2 * th2) / 720.0,
+        (1.0 - torch.cos(th_safe)) / (th_safe * th_safe),
+    )[..., None]
     K = torch.zeros(rv.shape[:-1] + (3, 3), device=rv.device, dtype=rv.dtype)
-    K[..., 0, 1], K[..., 0, 2] = -k[..., 2], k[..., 1]
-    K[..., 1, 0], K[..., 1, 2] = k[..., 2], -k[..., 0]
-    K[..., 2, 0], K[..., 2, 1] = -k[..., 1], k[..., 0]
-    s, c = torch.sin(ang)[..., None], torch.cos(ang)[..., None]
-    return torch.eye(3, device=rv.device, dtype=rv.dtype) + s * K + (1.0 - c) * (K @ K)
+    K[..., 0, 1], K[..., 0, 2] = -rv[..., 2], rv[..., 1]
+    K[..., 1, 0], K[..., 1, 2] = rv[..., 2], -rv[..., 0]
+    K[..., 2, 0], K[..., 2, 1] = -rv[..., 1], rv[..., 0]
+    return torch.eye(3, device=rv.device, dtype=rv.dtype) + c1 * K + c2 * (K @ K)
 
 
 def rot6d_to_R(x):

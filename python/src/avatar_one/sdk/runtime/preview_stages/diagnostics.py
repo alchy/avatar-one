@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import pathlib
 
 import numpy as np
+
+_LOG = logging.getLogger(__name__)
 
 from avatar_one.sdk.core.motion import MotionClip
 from avatar_one.sdk.core.species import Template
@@ -175,7 +178,8 @@ def _compute_adaptive_joint_splines(
                 "vel_change": [0.0] * len(com_v),
                 "points": [[round(float(x), 4), round(float(y), 4), round(float(z), 4)] for x, y, z in com_v],
             })
-    except Exception:
+    except Exception as exc:
+        _LOG.warning("Adaptive joint spline computation failed: %s", exc)
         return [], None
     return joint_splines_out, w_still_fl_diag
 
@@ -249,5 +253,5 @@ def _register_fit_in_index(
         tmp_idx = idx_p.with_suffix(".json.tmp")
         tmp_idx.write_text(json.dumps(reg, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp_idx.replace(idx_p)
-    except Exception:
-        pass
+    except Exception as exc:
+        _LOG.warning("Failed to register fit in fits_index.json: %s", exc)

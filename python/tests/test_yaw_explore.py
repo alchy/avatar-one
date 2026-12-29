@@ -7,7 +7,7 @@ import math
 import numpy as np
 import torch
 
-from avatar_one.sdk.nn.kin import Kin
+from avatar_one.sdk.body.kin import Kin
 from avatar_one.sdk.nn.refine import refine_segment, solve_root_ls
 from avatar_one.sdk.nn.yaw_explore import (
     YawExploreConfig,

@@ -53,7 +53,7 @@ def run_fit_body(cfg: FitBodyConfig | None = None, /, **overrides: Any) -> Servi
     c = dataclasses.replace(cfg or FitBodyConfig(), **overrides) if overrides else (cfg or FitBodyConfig())
     nonuniform = allow_nonuniform_body_shape()
     repo = pathlib.Path(c.repo)
-    tpl = _default_template()
+    tpl = _default_template(repo)
     npz_path = _opt_path(c.arrays)
     clip = _load_clip_from_arrays_npz(npz_path) if (npz_path and npz_path.is_file()) else _make_demo_clip(tpl, n_frames=24)
 
@@ -198,7 +198,7 @@ def run_bake_body(cfg: BakeBodyConfig | None = None, /, **overrides: Any) -> Ser
 
     c = dataclasses.replace(cfg or BakeBodyConfig(), **overrides) if overrides else (cfg or BakeBodyConfig())
     repo = pathlib.Path(c.repo)
-    tpl = _default_template()
+    tpl = _default_template(repo)
     rig = _find_body_rig()
     if rig is None:
         msg = "nenalezen rig těla (default_body_rig.npz / base_rig.npz)"

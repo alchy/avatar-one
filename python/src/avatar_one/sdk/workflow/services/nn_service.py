@@ -50,6 +50,8 @@ class InferNnConfig:
     body_shape: pathlib.Path | str | None = None
     ckpt: pathlib.Path | str | None = None
     refine: int = 35
+    avatar: str = ""
+    head_bank: pathlib.Path | str | None = None
     out: pathlib.Path | str | None = None
     progress_every: int = 2
     live_preview: bool = True
@@ -64,7 +66,7 @@ def run_train_nn(cfg: TrainNnConfig | None = None, /, **overrides: Any) -> Servi
 
     c = dataclasses.replace(cfg or TrainNnConfig(), **overrides) if overrides else (cfg or TrainNnConfig())
     repo = pathlib.Path(c.repo)
-    tpl = _default_template()
+    tpl = _default_template(repo)
     kin = Kin(tpl)
     explicit_paths = [pathlib.Path(p) for p in (c.arrays or ()) if p and pathlib.Path(p).is_file()]
     idx_file = repo / "data" / "derived" / "editor" / "clips_index.json"
@@ -148,6 +150,7 @@ def run_train_nn(cfg: TrainNnConfig | None = None, /, **overrides: Any) -> Servi
 
 def run_infer_nn(cfg: InferNnConfig | None = None, /, **overrides: Any) -> ServiceResult:
     """Spustí `FitNet` inferenci (+ volitelný refine) a vyexportuje `ithaca-preview/1` JSON."""
+    import shutil
     import numpy as np
     from avatar_one.sdk.nn import find_default_checkpoint, infer_on_arrays
     from avatar_one.sdk.runtime.behavior import extract_gestures_from_clip
@@ -155,7 +158,7 @@ def run_infer_nn(cfg: InferNnConfig | None = None, /, **overrides: Any) -> Servi
 
     c = dataclasses.replace(cfg or InferNnConfig(), **overrides) if overrides else (cfg or InferNnConfig())
     repo = pathlib.Path(c.repo)
-    tpl = _default_template()
+    tpl = _default_template(repo)
     npz_path = _opt_path(c.arrays)
     explicit_ckpt = _opt_path(c.ckpt)
     ckpt_path = find_default_checkpoint(str(explicit_ckpt) if explicit_ckpt is not None else None)
@@ -225,11 +228,27 @@ def run_infer_nn(cfg: InferNnConfig | None = None, /, **overrides: Any) -> Servi
     else:
         bone_shape, girth_shape, bs_src = None, None, "uniform_1"
 
+    av = (c.avatar or "").strip()
+    if av:
+        av_p = pathlib.Path(av)
+        if not av_p.is_file():
+            for nm in (av if av.endswith(".png") else f"{av}.png", f"avatar_{av}.png"):
+                cand = repo / "data" / "derived" / "editor" / "avatars" / nm
+                if cand.is_file():
+                    av_p = cand
+                    break
+        if av_p.is_file():
+            dst_tex = out_p.parent / "body_texture_uv.png"
+            if av_p.resolve() != dst_tex.resolve():
+                shutil.copy2(av_p, dst_tex)
+
+    explicit_hb = _opt_path(c.head_bank)
     emit_event("nn.infer", "running", 0.96, f"Export 3D mesh & video overlay ({live_label})...")
     payload = export_clip_preview(
         tpl, clip, out_p, gestures=gestures, label=label, arrays_npz=npz_path,
         video_path=str(explicit_video) if explicit_video is not None else None,
         bone_shape=bone_shape, girth_shape=girth_shape,
+        head_bank_dir=str(explicit_hb) if explicit_hb is not None else None,
     )
     detail = f"FitNet 3D náhled ({clip.T} snímků, {len(gestures)} gest, {clip.solver}, shape={bs_src}) -> {out_p.name}"
     metrics = {

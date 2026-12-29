@@ -27,11 +27,21 @@ start_srv() {
   if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
     echo "už běží (PID $(cat "$PIDF")): http://127.0.0.1:$PORT/"
   else
-    PYTHONPATH="$ROOT/python/src" ITHACA_THREADS=4 nohup "$PY" -m avatar_one.web --port "$PORT" >"$LOGF" 2>&1 &
+    PYTHONPATH="$ROOT/python/src" \
+    ITHACA_THREADS="${ITHACA_THREADS:-4}" \
+    OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}" \
+      nohup "$PY" -m avatar_one.web --port "$PORT" >"$LOGF" 2>&1 &
     pid=$!
     echo "$pid" >"$PIDF"
     sleep 0.6
-    echo "běží (PID $pid): http://127.0.0.1:$PORT/  (log $LOGF)"
+    if kill -0 "$pid" 2>/dev/null; then
+      echo "běží (PID $pid): http://127.0.0.1:$PORT/  (log $LOGF)"
+    else
+      rm -f "$PIDF"
+      echo "chyba při startu serveru (PID $pid skončil) — výpis logu $LOGF:" >&2
+      tail -n 20 "$LOGF" >&2 || true
+      exit 1
+    fi
   fi
   if [ "$open_flag" = "--open" ]; then
     open "http://127.0.0.1:$PORT/" 2>/dev/null || true

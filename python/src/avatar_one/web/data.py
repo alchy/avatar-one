@@ -5,28 +5,41 @@ from __future__ import annotations
 import json
 import pathlib
 import subprocess
+import threading
 import time
 
 from avatar_one.sdk import VERSION
 
+_GIT_TTL_SECONDS = 30.0
+_GIT_CACHE_LOCK = threading.Lock()
+_GIT_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
 
-def _git_short_info(repo_root: pathlib.Path) -> dict:
+
+def _git_short_info(repo_root: pathlib.Path) -> dict[str, str]:
+    key = str(repo_root.resolve())
+    now = time.monotonic()
+    with _GIT_CACHE_LOCK:
+        cached = _GIT_CACHE.get(key)
+        if cached is not None and (now - cached[0]) < _GIT_TTL_SECONDS:
+            return dict(cached[1])
     try:
-        sha = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "log", "-1", "--format=%h%n%D%n%s"],
             capture_output=True, text=True, timeout=3,
-        ).stdout.strip()
+        )
         branch = subprocess.run(
             ["git", "-C", str(repo_root), "rev-parse", "--abbrev-ref", "HEAD"],
             capture_output=True, text=True, timeout=3,
         ).stdout.strip()
-        msg = subprocess.run(
-            ["git", "-C", str(repo_root), "log", "-1", "--pretty=%s"],
-            capture_output=True, text=True, timeout=3,
-        ).stdout.strip()
-        return {"sha": sha or "unknown", "branch": branch or "main", "subject": msg}
+        lines = proc.stdout.splitlines()
+        sha = lines[0].strip() if len(lines) >= 1 else ""
+        msg = lines[2].strip() if len(lines) >= 3 else ""
+        info = {"sha": sha or "unknown", "branch": branch or "main", "subject": msg}
     except Exception:
-        return {"sha": "unknown", "branch": "main", "subject": ""}
+        info = {"sha": "unknown", "branch": "main", "subject": ""}
+    with _GIT_CACHE_LOCK:
+        _GIT_CACHE[key] = (now, info)
+    return dict(info)
 
 
 def _read_json(path: pathlib.Path) -> dict:
@@ -58,9 +71,9 @@ def collect_status(repo_root: pathlib.Path) -> dict:
     ed = repo_root / "data" / "derived" / "editor"
     pf = _read_json(ed / "preview_frames.json")
     hf = _read_json(ed / "head_fit_summary.json")
+    mm = _read_json(ed / "motion_metrics.json")
     clips_info = collect_clips(repo_root)
 
-    # Curated media items if present on disk
     media_specs = [
         ("studio_gl", "OpenGL 3D UV Studio", "shot_live_studio_gl.png", "studio"),
         ("studio_compare", "1:1 Srovnání s videem", "shot_live_compare.png", "motion"),
@@ -112,24 +125,23 @@ def collect_status(repo_root: pathlib.Path) -> dict:
                     "mtime": int(st.st_mtime),
                 })
 
+    mm_vals = mm.get("metrics") if isinstance(mm.get("metrics"), dict) else {}
     return {
         "schema": "avatar-one-web-status/1",
         "ts": int(time.time()),
         "version": VERSION,
         "git": _git_short_info(repo_root),
-        "peers": {
-            "avatar4_url": "http://127.0.0.1:8775/",
-            "legacy_a3_url": "http://127.0.0.1:8765/",
-        },
         "motion": {
-            "label": pf.get("label") or "—",
-            "solver": pf.get("solver") or "spacetime/1",
-            "n_frames": int(pf.get("n_frames") or 0),
-            "iou_pct": pf.get("iou_pct"),
+            "label": pf.get("label") or mm.get("clip") or "—",
+            "solver": pf.get("solver") or mm.get("solver") or "spacetime/1",
+            "n_frames": int(pf.get("n_frames") or mm_vals.get("n_frames") or 0),
+            "iou_pct": pf.get("iou_pct") if pf.get("iou_pct") is not None else (round(100.0 * float(mm_vals["iou"]), 1) if "iou" in mm_vals else None),
             "kp_err_px": pf.get("kp_err_px"),
             "collision_mm": pf.get("collision_mm"),
             "footprint_err_mm": pf.get("footprint_err_mm"),
             "foot_slip_mm": pf.get("foot_slip_mm"),
+            "kroky_n": mm_vals.get("kroky_n"),
+            "ryv_ms3": mm_vals.get("ryv_ms3"),
         },
         "head": {
             "subject": hf.get("subject") or "—",

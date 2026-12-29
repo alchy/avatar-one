@@ -53,7 +53,7 @@ def run_fit_motion(cfg: FitMotionConfig | None = None, /, **overrides: Any) -> S
 
     c = dataclasses.replace(cfg or FitMotionConfig(), **overrides) if overrides else (cfg or FitMotionConfig())
     repo = pathlib.Path(c.repo)
-    tpl = _default_template()
+    tpl = _default_template(repo)
     npz_path = _opt_path(c.arrays)
     clip = _load_clip_from_arrays_npz(npz_path) if (npz_path and npz_path.is_file()) else _make_demo_clip(tpl, n_frames=16)
 

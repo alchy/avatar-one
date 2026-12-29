@@ -121,18 +121,31 @@ std::vector<EditorCommand> EditorCtl::pollCommands() {
     }
     if (fsize == read_offset_) return cmds;
 
+    const std::streamoff to_read = fsize - read_offset_;
+    if (to_read <= 0) return cmds;
+
     std::ifstream ifs(ctl_path_, std::ios::binary);
     if (!ifs) return cmds;
     ifs.seekg(read_offset_);
-    std::string line;
-    while (std::getline(ifs, line)) {
-        if (!ifs.good() && !ifs.eof()) break;
+    std::string chunk(static_cast<size_t>(to_read), '\0');
+    ifs.read(chunk.data(), to_read);
+    const auto got = ifs.gcount();
+    if (got <= 0) return cmds;
+    chunk.resize(static_cast<size_t>(got));
+
+    size_t pos = 0;
+    while (true) {
+        const size_t nl = chunk.find('\n', pos);
+        if (nl == std::string::npos) {
+            break;  // incomplete trailing line without '\n': keep read_offset_ at line start
+        }
         EditorCommand c;
-        if (parseCommandLine(line, c)) {
+        if (parseCommandLine(chunk.substr(pos, nl - pos), c)) {
             cmds.push_back(std::move(c));
         }
+        pos = nl + 1;
     }
-    read_offset_ = fsize;
+    read_offset_ += static_cast<std::streamoff>(pos);
     return cmds;
 }
 

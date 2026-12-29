@@ -8,7 +8,7 @@ import numpy as np
 import torch
 
 from avatar_one.sdk.core import Pose, keypoint_positions, load_template
-from avatar_one.sdk.fit.physics_losses import (
+from avatar_one.sdk.physics.losses import (
     capsule_self_collision_np,
     capsule_self_collision_torch,
     extract_footprints_and_loss_np,
@@ -100,7 +100,7 @@ def test_footprint_map_loss_separates_clean_walk_from_chaotic_walk():
 
 def test_refine_clip_physics_eliminates_arm_torso_collision():
     from avatar_one.sdk.core import MotionClip
-    from avatar_one.sdk.fit.physics_losses import refine_clip_physics
+    from avatar_one.sdk.fit.physics_refine import refine_clip_physics
 
     T = 8
     q = np.zeros((T, len(TPL.dofs)), dtype=float)

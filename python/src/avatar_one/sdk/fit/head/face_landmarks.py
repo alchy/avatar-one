@@ -7,10 +7,13 @@ checkpoints in `~/.cache/rtmlib/hub/checkpoints/`.
 
 from __future__ import annotations
 
+import logging
 import pathlib
 from typing import Sequence
 
 import numpy as np
+
+_LOG = logging.getLogger(__name__)
 
 # COCO-WholeBody 133-keypoint slice for iBUG 68-point facial landmarks
 WHOLEBODY_FACE_START = 23
@@ -40,11 +43,20 @@ _CACHED_POSE_CANDIDATES: tuple[tuple[str, tuple[int, int]], ...] = (
 )
 
 
+def _rtmlib_cache_root() -> pathlib.Path:
+    """Return user-local rtmlib cache directory (`~/.cache/rtmlib`)."""
+    return pathlib.Path.home() / ".cache" / "rtmlib"
+
+
 def _find_cached_wholebody_onnx(
     cache_dir: pathlib.Path | None = None,
 ) -> tuple[pathlib.Path, tuple[int, int], pathlib.Path, tuple[int, int]] | None:
     """Locate cached YOLOX detector and RTMW WholeBody pose ONNX files on disk."""
-    root = cache_dir if cache_dir is not None else (pathlib.Path.home() / ".cache" / "rtmlib" / "hub" / "checkpoints")
+    if cache_dir is not None:
+        sub = cache_dir / "hub" / "checkpoints"
+        root = sub if sub.is_dir() else cache_dir
+    else:
+        root = _rtmlib_cache_root() / "hub" / "checkpoints"
     if not root.is_dir():
         return None
 
@@ -84,7 +96,8 @@ class FaceLandmarkDetector:
 
         try:
             import rtmlib  # type: ignore[import-untyped]
-        except Exception:
+        except Exception as exc:
+            _LOG.debug("rtmlib is not available: %s", exc)
             return
 
         cdir = pathlib.Path(cache_dir) if cache_dir is not None else None
@@ -108,7 +121,8 @@ class FaceLandmarkDetector:
                     backend=backend,
                     device=device,
                 )
-        except Exception:
+        except Exception as exc:
+            _LOG.debug("Failed to initialize rtmlib.Wholebody: %s", exc)
             self._model = None
 
     @property
@@ -137,7 +151,8 @@ class FaceLandmarkDetector:
 
         try:
             keypoints, scores = self._model(bgr)
-        except Exception:
+        except Exception as exc:
+            _LOG.debug("rtmlib.Wholebody inference failed: %s", exc)
             return None
 
         if keypoints is None or scores is None:
@@ -229,7 +244,8 @@ def detect_face_landmarks_68(
     try:
         det = detector if detector is not None else _get_default_detector()
         return det.detect(bgr, head_bbox_xyxy=head_bbox_xyxy)
-    except Exception:
+    except Exception as exc:
+        _LOG.debug("detect_face_landmarks_68 failed: %s", exc)
         return None
 
 
