@@ -7,6 +7,8 @@ import sys
 import cv2
 import numpy as np
 
+from ..delight import synthesize_multiscale_detail_maps
+
 
 def _resolve_facade_attr(name: str, default):
     """Dynamicky načte atribut z veřejné fasády `body_bake` (plná kompatibilita s `monkeypatch.setattr`)."""
@@ -50,17 +52,13 @@ def _pull_push_fill(img_f32: np.ndarray, valid_mask: np.ndarray) -> np.ndarray:
 
 
 def generate_body_bump_map(texture_bgr: np.ndarray) -> np.ndarray:
-    """Vygeneruje čistou 8-bitovou výškovou/bump mapu (kůže + struktura látky) z UV albeda pro OpenGL relief."""
-    gray = cv2.cvtColor(texture_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-    low = cv2.GaussianBlur(gray, (0, 0), 3.0)
-    high = gray - low
-    rng = np.random.default_rng(42)
-    h, w = gray.shape[:2]
-    micro = rng.normal(0.0, 0.018, size=(max(h // 2, 1), max(w // 2, 1))).astype(np.float32)
-    micro = cv2.resize(micro, (w, h), interpolation=cv2.INTER_LINEAR)
-    micro = cv2.GaussianBlur(micro, (3, 3), 0.7)
-    bump = 0.5 + np.clip(high * 1.65 + micro, -0.45, 0.45)
-    return np.clip(np.round(bump * 255.0), 0, 255).astype(np.uint8)
+    """Vygeneruje čistou 8-bitovou víceúrovňovou výškovou/bump mapu (kůže + struktura látky) z UV albeda."""
+    return synthesize_multiscale_detail_maps(texture_bgr)["bump_u8"]
+
+
+def generate_body_normal_map(texture_bgr: np.ndarray) -> np.ndarray:
+    """Vygeneruje 8-bitovou tangent-space OpenGL normálovou mapu (BGR, plochá normála = (255, 128, 128))."""
+    return synthesize_multiscale_detail_maps(texture_bgr)["normal_bgr"]
 
 
 def _delight_bgr_sh1(

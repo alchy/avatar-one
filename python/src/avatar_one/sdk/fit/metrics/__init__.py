@@ -19,6 +19,7 @@ from avatar_one.sdk.core.paths import DEFAULT_SPECIES_TEMPLATE, REPO_ROOT as _RE
 from avatar_one.sdk.core.species import Template, load_template, template_sha8
 
 from .motion_quality import (
+    HEAD_KP_NAMES,
     KEYS,
     MOT_J,
     RYV_MOCAP_REF_MS3,
@@ -125,11 +126,20 @@ def evaluate_motion_clip(
     kp3d = keypoints_batch(tpl, X, clip.height)
 
     kp2d_proj: np.ndarray | None = None
+    img_size: tuple[float, float] | np.ndarray | None = None
+    if isinstance(cameras, Camera):
+        img_size = (float(cameras.width), float(cameras.height))
+    elif cam_seq:
+        img_size = np.array(
+            [(float(cam_seq[min(t, len(cam_seq) - 1)].width), float(cam_seq[min(t, len(cam_seq) - 1)].height)) for t in range(clip.T)],
+            dtype=np.float64,
+        )
     if kp2d_det is not None and cameras is not None:
         kp2d_proj = np.empty((clip.T, len(kp_names), 2), dtype=np.float64)
         for t in range(clip.T):
             cam = cameras if isinstance(cameras, Camera) else cameras[min(t, len(cameras) - 1)]
-            kp2d_proj[t], _ = cam.project(kp3d[t])
+            uv_t, z_t = cam.project(kp3d[t])
+            kp2d_proj[t] = np.where(z_t[:, None] > 1e-3, uv_t, np.nan)
 
     mq = quality(kp3d, clip.frames, kp_names, fps=clip.fps, ref=ref_kp3d, floor_n=eff_floor_n)
     kc = kinematics_and_contact_metrics(
@@ -142,6 +152,7 @@ def evaluate_motion_clip(
         kp2d_proj=kp2d_proj,
         kp2d_det=kp2d_det,
         kp2d_score=kp2d_score,
+        img_size=img_size,
     )
 
     out: dict[str, float | int] = {
@@ -168,6 +179,10 @@ def evaluate_motion_clip(
     }
     if ref_kp3d is not None and np.isfinite(mq.get("smer_chyba_pct", np.nan)):
         out["smer_chyba_pct"] = _clean_num(mq["smer_chyba_pct"])
+    if kp2d_proj is not None and kp2d_det is not None:
+        for k_kp in ("kp2d_med_px", "kp2d_p90_px", "kp_pct", "head_kp_pct"):
+            if np.isfinite(kc.get(k_kp, np.nan)):
+                out[k_kp] = _clean_num(kc[k_kp])
 
     if masks is not None:
         p_masks = proj_masks
@@ -192,6 +207,7 @@ def evaluate_motion_clip(
 
 
 __all__ = [
+    "HEAD_KP_NAMES",
     "KEYS",
     "MOT_J",
     "RYV_MOCAP_REF_MS3",

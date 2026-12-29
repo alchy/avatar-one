@@ -46,47 +46,19 @@ def _load_cached_gt_masks_for_clip(
     frames,
     kp2d_det,
     kp2d_score,
+    *,
+    src_size: tuple[float, float] | None = None,
 ) -> tuple[dict[int, Any] | None, float]:
     """Načte předpočítané masky ze stávající keše pouze pro čtení (bez zápisu do `data/`)."""
-    import numpy as np
-    from avatar_one.sdk.perception.masks import filter_disconnected_by_pose, find_mask_cache
+    from avatar_one.sdk.perception.masks import load_cached_clip_masks
 
-    mp = find_mask_cache(video_stem)
-    if mp is None or not mp.is_file():
-        return None, 1.0
-    try:
-        with np.load(mp, allow_pickle=False) as mz:
-            fr_m = mz["frame"].astype(int) if "frame" in mz.files else np.arange(len(mz["mask"]), dtype=int)
-            m_arr = mz["mask"]
-            sc = float(mz["scale"]) if "scale" in mz.files else 1.0
-            op = mp.with_name("outline.npz")
-            if op.is_file():
-                with np.load(op, allow_pickle=True) as oz:
-                    om = oz["mask"]
-                    if len(om) >= len(m_arr):
-                        om_sub = om[: len(m_arr)]
-                        rm_cov = float(m_arr.mean())
-                        om_cov = float(om_sub.mean())
-                        mode = str(oz["mode"].item()) if "mode" in oz.files else ""
-                        lo_r = 0.20 if mode in ("temporal", "stabilized", "repair") else 0.50
-                        hi_r = 1.65 if mode == "repair" else 1.50
-                        if 0.008 <= om_cov < 0.45 and (rm_cov <= 1e-6 or lo_r * rm_cov <= om_cov <= hi_r * rm_cov):
-                            m_arr = om_sub
-            ix_m = {int(f): i for i, f in enumerate(fr_m)}
-            out: dict[int, np.ndarray] = {}
-            for ti, fi in enumerate(frames):
-                fi_i = int(fi)
-                if fi_i not in ix_m:
-                    continue
-                mf = np.asarray(m_arr[ix_m[fi_i]]) > 0
-                if kp2d_det is not None and ti < len(kp2d_det):
-                    sc_t = kp2d_score[ti] if (kp2d_score is not None and ti < len(kp2d_score)) else None
-                    mf = filter_disconnected_by_pose(mf, kp2d_det[ti], scale=sc, score=sc_t)
-                out[fi_i] = mf
-            return (out, sc) if out else (None, 1.0)
-    except Exception as exc:
-        _LOG.warning("Failed to load cached GT masks for %s: %s", video_stem, exc)
-        return None, 1.0
+    return load_cached_clip_masks(
+        video_stem,
+        frames,
+        kp2d_det=kp2d_det,
+        kp2d_score=kp2d_score,
+        src_size=src_size,
+    )
 
 
 def _compute_dqs_vertices_for_clip(clip, template=None) -> tuple[Any | None, Any | None, str]:
@@ -274,7 +246,10 @@ def run_motion_metrics(cfg: MotionMetricsConfig | None = None, /, **overrides: A
     verts, faces = None, None
     rig_used = ""
     if video_stem and not bool(c.no_masks):
-        gt_masks, mask_scale = _load_cached_gt_masks_for_clip(video_stem, clip_eval.frames, kp2d_det, kp2d_score)
+        src_sz = (float(cams[0].width), float(cams[0].height)) if cams else None
+        gt_masks, mask_scale = _load_cached_gt_masks_for_clip(
+            video_stem, clip_eval.frames, kp2d_det, kp2d_score, src_size=src_sz
+        )
         if gt_masks:
             verts, faces, rig_used = _compute_dqs_vertices_for_clip(clip_eval, template=tpl)
 

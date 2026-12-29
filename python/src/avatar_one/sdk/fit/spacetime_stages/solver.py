@@ -19,6 +19,30 @@ from .residuals import ResidualContext, assemble_normal_equations
 from .viterbi import PROP_GROUPS, optimize_clip_proportions, viterbi_disambiguate
 
 
+_KP_WEIGHT_MULT: dict[str, float] = {
+    "eye_l": 2.4,
+    "eye_r": 2.4,
+    "nose": 1.65,
+    "ear_l": 1.45,
+    "ear_r": 1.45,
+    "head_top": 0.50,
+    "shoulder_l": 0.85,
+    "shoulder_r": 0.85,
+    "wrist_l": 1.85,
+    "wrist_r": 1.85,
+    "elbow_l": 1.50,
+    "elbow_r": 1.50,
+    "hand_tip_l": 1.40,
+    "hand_tip_r": 1.40,
+    "ankle_l": 1.55,
+    "ankle_r": 1.55,
+    "knee_l": 1.35,
+    "knee_r": 1.35,
+    "hip_l": 1.20,
+    "hip_r": 1.20,
+}
+
+
 def build_sparse_H(
     H_diag: np.ndarray,
     H_off1: np.ndarray,
@@ -117,10 +141,12 @@ def solve_spacetime(
         )
 
     # Předpočítat 2D detekce do pevných polí (T, n_kp, 2) a vah (T, n_kp) + výšky postavy v obraze
-    head_kp_set = {"nose", "eye_l", "eye_r", "ear_l", "ear_r", "head_top"}
     kp_target = np.zeros((T, km.n_kp, 2), float)
     kp_weight = np.zeros((T, km.n_kp), float)
     person_h = np.full(T, 200.0, float)
+    i_nk = km.kp_idx.get("neck")
+    i_sl = km.kp_idx.get("shoulder_l")
+    i_sr = km.kp_idx.get("shoulder_r")
     for t in range(T):
         kd = kp_used[t] or {}
         ys = [v[1] for v in kd.values()]
@@ -130,8 +156,19 @@ def solve_spacetime(
             if name in km.kp_idx and sc > 0.25:
                 ki = km.kp_idx[name]
                 kp_target[t, ki] = (u, v)
-                mult = cfg.head_kp_boost if name in head_kp_set else (0.5 if name == "neck" else 1.0)
-                kp_weight[t, ki] = float(sc) * mult
+                kp_weight[t, ki] = float(sc) * _KP_WEIGHT_MULT.get(name, 1.0)
+        # Potlačení COCO shoulder-midpoint `neck` (leží na spojnici ramen ~6.5 cm pod C7)
+        if (
+            i_nk is not None
+            and i_sl is not None
+            and i_sr is not None
+            and kp_weight[t, i_nk] > 0.0
+            and kp_weight[t, i_sl] > 0.0
+            and kp_weight[t, i_sr] > 0.0
+        ):
+            v_sh_mid = 0.5 * (kp_target[t, i_sl, 1] + kp_target[t, i_sr, 1])
+            if abs(kp_target[t, i_nk, 1] - v_sh_mid) < 0.028 * person_h[t]:
+                kp_weight[t, i_nk] *= 0.15
 
     head_dof_names = ("cervical_flexion", "cervical_bend", "cervical_twist", "atlanto_nod")
     all_dof_names = [d.name for d in km.t.dofs]

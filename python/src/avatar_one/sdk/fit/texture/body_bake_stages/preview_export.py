@@ -62,6 +62,7 @@ def export_preview_mesh_bin(
     head_bank_dir: pathlib.Path | str | None = None,
     target_head_to_stature: float | None = None,
     arrays_path: pathlib.Path | str | None = None,
+    include_normals: bool = True,
 ) -> dict:
     """Vyexportuje 3D animovaný UV mesh v binárním formátu `ITHM` v1 pro přímý real-time OpenGL render v C++ editoru.
 
@@ -141,7 +142,9 @@ def export_preview_mesh_bin(
     N_body_override: np.ndarray | None = None
 
     if has_embedded_head and not _is_custom_head_request(head_bank_dir):
-        N_body_override, N_head_override = _compute_seam_welded_normals(V_v, T_v, n_bi)
+        N_body_override, N_head_override = (
+            _compute_seam_welded_normals(V_v, T_v, n_bi) if include_normals else (None, None)
+        )
         head_tex_use = None
         head_bump_use = None
         bank_id = "default_head"
@@ -168,6 +171,7 @@ def export_preview_mesh_bin(
             texture_path=head_tex_use,
             bump_path=head_bump_use,
             N_override=N_head_override,
+            include_normals=include_normals,
         )
         extra_layer_meta["head_mesh_bin"] = str(head_bin.resolve())
         try:
@@ -323,7 +327,10 @@ def export_preview_mesh_bin(
                 T_uv_body = np.concatenate([st.body_uv_cut, st.band_uv], axis=0)
                 T_uv_head = st.head_uv_cut
 
-            N_welded = compute_smooth_vertex_normals(V_body_export, att.T.astype(np.int32), weld_tol=0.0)
+            N_welded = (
+                compute_smooth_vertex_normals(V_body_export, att.T.astype(np.int32), weld_tol=0.0)
+                if include_normals else None
+            )
             N_body_override = N_welded
             N_head_override = N_welded
 
@@ -344,6 +351,7 @@ def export_preview_mesh_bin(
                 texture_path=head_tex_use,
                 bump_path=head_bump_use,
                 N_override=N_head_override,
+                include_normals=include_normals,
             )
             extra_layer_meta["head_mesh_bin"] = str(head_bin.resolve())
             if len(T_v_head) > 0:
@@ -395,4 +403,5 @@ def export_preview_mesh_bin(
         bump_path=bump_resolved,
         extra_meta=extra_layer_meta,
         N_override=N_body_override,
+        include_normals=include_normals,
     )

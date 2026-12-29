@@ -18,8 +18,10 @@ CAPSULE_SPECS: tuple[tuple[str, str | tuple[str, str], str | tuple[str, str], fl
     ("head", "neck", "head_top", 0.056),
     ("upper_arm_l", "shoulder_l", "elbow_l", 0.029),
     ("forearm_l", "elbow_l", "wrist_l", 0.024),
+    ("hand_l", "wrist_l", "hand_tip_l", 0.018),
     ("upper_arm_r", "shoulder_r", "elbow_r", 0.029),
     ("forearm_r", "elbow_r", "wrist_r", 0.024),
+    ("hand_r", "wrist_r", "hand_tip_r", 0.018),
     ("thigh_l", "hip_l", "knee_l", 0.044),
     ("shin_l", "knee_l", "ankle_l", 0.032),
     ("thigh_r", "hip_r", "knee_r", 0.044),
@@ -51,6 +53,14 @@ COLLISION_PAIRS: tuple[tuple[str, str], ...] = (
     ("upper_arm_r", "torso"),
     ("upper_arm_r", "thigh_l"),
     ("upper_arm_r", "thigh_r"),
+    # Ruce vs trup/pánev, stehna a druhá ruka
+    ("hand_l", "torso"),
+    ("hand_r", "torso"),
+    ("hand_l", "thigh_l"),
+    ("hand_l", "thigh_r"),
+    ("hand_r", "thigh_l"),
+    ("hand_r", "thigh_r"),
+    ("hand_l", "hand_r"),
     # Nohy mezi sebou (protínání stehen a bérců při chůzi z profilu!)
     ("thigh_l", "thigh_r"),
     ("thigh_l", "shin_r"),
@@ -66,6 +76,10 @@ _PAIR_TOLERANCE_M: dict[tuple[str, str], float] = {
     ("forearm_r", "torso"): 0.015,
     ("forearm_l", "thigh_l"): 0.023,
     ("forearm_r", "thigh_r"): 0.023,
+    ("hand_l", "torso"): 0.015,
+    ("hand_r", "torso"): 0.015,
+    ("hand_l", "thigh_l"): 0.024,
+    ("hand_r", "thigh_r"): 0.024,
     ("thigh_l", "thigh_r"): 0.018,
 }
 
@@ -366,6 +380,10 @@ def arm_torso_lateral_repulsion_torch(
             "forearm_r<->torso",
             "forearm_l<->thigh_l",
             "forearm_r<->thigh_r",
+            "hand_l<->torso",
+            "hand_r<->torso",
+            "hand_l<->thigh_l",
+            "hand_r<->thigh_r",
         )
     ]
     if not arm_pairs:

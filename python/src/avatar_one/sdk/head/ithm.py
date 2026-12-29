@@ -80,8 +80,15 @@ def write_ithm_v1(
     bump_path: pathlib.Path | str | None = None,
     extra_meta: dict | None = None,
     N_override: np.ndarray | None = None,
+    include_normals: bool = False,
 ) -> dict:
-    """Write `(T, N_orig, 3)` + `(Nt, 3)` + `(Nt, 3, 2)` into binary `ITHM` v1 + `.json` metadata."""
+    """Write `(T, N_orig, 3)` + `(Nt, 3)` + `(Nt, 3, 2)` into binary `ITHM` v1 + `.json` metadata.
+
+    When `include_normals=False` and `N_override is None` (lean default), trailing `N_gl` normals
+    are omitted (saving ~50% disk space and skipping per-frame normal computation) and `"has_normals": False`
+    is recorded in the `.json` metadata. Passing `include_normals=True` or `N_override` writes trailing
+    `N_gl` and records `"has_normals": True`.
+    """
     T = int(V_seq.shape[0])
     V_seq = np.asarray(V_seq, dtype=np.float32)
     T_v = np.asarray(T_v, dtype=np.int32)
@@ -89,11 +96,14 @@ def write_ithm_v1(
     if T_uv.ndim == 2:
         T_uv = T_uv[T_v]  # (Nt, 3, 2)
 
-    # Smooth vertex normals across original topology (seamless across UV cuts and stitched seams)
-    if N_override is not None:
-        N_orig = np.asarray(N_override, dtype=np.float32)
-    else:
-        N_orig = compute_smooth_vertex_normals(V_seq, T_v, weld_tol=0.0)
+    write_normals = bool(include_normals) or (N_override is not None)
+    N_orig: np.ndarray | None = None
+    if write_normals:
+        # Smooth vertex normals across original topology (seamless across UV cuts and stitched seams)
+        if N_override is not None:
+            N_orig = np.asarray(N_override, dtype=np.float32)
+        else:
+            N_orig = compute_smooth_vertex_normals(V_seq, T_v, weld_tol=0.0)
 
     flat_v = T_v.reshape(-1).astype(np.int64)
     flat_uv = np.clip(T_uv.reshape(-1, 2), 0.0, 1.0).astype(np.float32)
@@ -106,7 +116,7 @@ def write_ithm_v1(
     UV_gl = np.ascontiguousarray(flat_uv[first_idx], dtype=np.float32)
     F_gl = np.ascontiguousarray(inv.reshape(-1, 3), dtype=np.uint32)
     V_gl = np.ascontiguousarray(V_seq[:, orig_v_map, :], dtype=np.float32)
-    N_gl = np.ascontiguousarray(N_orig[:, orig_v_map, :], dtype=np.float32)
+    N_gl = np.ascontiguousarray(N_orig[:, orig_v_map, :], dtype=np.float32) if N_orig is not None else None
 
     Nv = int(UV_gl.shape[0])
     Nt = int(F_gl.shape[0])
@@ -119,7 +129,8 @@ def write_ithm_v1(
         F_gl.tofile(f)
         UV_gl.tofile(f)
         V_gl.tofile(f)
-        N_gl.tofile(f)
+        if N_gl is not None:
+            N_gl.tofile(f)
     tmp_bin.replace(bin_p)
 
     tex_str = str(pathlib.Path(texture_path).resolve()) if (texture_path and pathlib.Path(texture_path).is_file()) else ""
@@ -134,6 +145,7 @@ def write_ithm_v1(
         "n_verts": Nv,
         "n_tris": Nt,
         "fps": float(fps),
+        "has_normals": write_normals,
         "uv_origin": "bottom_left",
         "coord_frame": "+X anatomical-left, +Y up, +Z forward, floor Y=0",
     }

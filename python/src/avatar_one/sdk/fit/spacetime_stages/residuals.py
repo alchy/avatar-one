@@ -18,6 +18,7 @@ from .priors import (
     SpaceTimeConfig,
     _anatomy_residuals_and_jac,
     _huber_weights,
+    _neck_clavicle_residuals_and_jac,
     _sample_flow,
     _seg_closest_points,
     capsule_rim_points,
@@ -383,9 +384,13 @@ def assemble_normal_equations(
         W_a = np.diag(w_a_vec)
         add_triple(t, r_a, W_a, -2.0 * W_a, W_a, sc)
 
-    # 7) Anatomie + ROM + torze trupu + mocap prior (čistě v prostoru q)
+    # 7) Anatomie + ochrana krku/klíčních kostí + ROM + torze trupu + mocap prior (čistě v prostoru q)
     if cfg.w_anat > 0:
         r_an, J_an_q = _anatomy_residuals_and_jac(anat, q_)
+        r_nc, J_nc_q = _neck_clavicle_residuals_and_jac(km, q_)
+        if r_nc.shape[1] > 0:
+            r_an = np.concatenate([r_an, r_nc], axis=1)
+            J_an_q = np.concatenate([J_an_q, J_nc_q], axis=1)
         for t in range(T):
             J_full = np.zeros((r_an.shape[1], D), float)
             J_full[:, 6:] = J_an_q[t]

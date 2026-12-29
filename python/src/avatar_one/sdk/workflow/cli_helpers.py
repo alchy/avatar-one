@@ -136,40 +136,36 @@ def _load_clip_from_arrays_npz(path: pathlib.Path):
 def _infer_source_dimensions(npz_path: pathlib.Path, kp2d, sc) -> tuple[float, float]:
     """Infer source video `(width, height)` from `video.json`, `masks.npz`, or 2D detections."""
     import numpy as np
+    from avatar_one.sdk.core.camera import extract_video_meta_dimensions, reconcile_source_dimensions
 
     meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
+    w_cand, h_cand = 0.0, 0.0
     vid_json = meta_dir / "video.json"
     if vid_json.is_file():
         try:
-            src = (json.loads(vid_json.read_text(encoding="utf-8")).get("source") or {})
-            w_j, h_j = float(src.get("width") or 0.0), float(src.get("height") or 0.0)
-            if w_j > 0.0 and h_j > 0.0:
-                return w_j, h_j
+            w_cand, h_cand = extract_video_meta_dimensions(json.loads(vid_json.read_text(encoding="utf-8")))
         except Exception:
             pass
-    try:
-        from avatar_one.sdk.perception.masks import find_mask_cache
+    if w_cand <= 0.0 or h_cand <= 0.0:
+        try:
+            from avatar_one.sdk.perception.masks import find_mask_cache
 
-        mp = find_mask_cache(meta_dir.name)
-        if mp is not None and mp.is_file():
-            with np.load(mp, allow_pickle=False) as mz:
-                if "W" in mz.files and "H" in mz.files:
-                    w_m, h_m = float(mz["W"]), float(mz["H"])
-                    if w_m > 0.0 and h_m > 0.0:
-                        return w_m, h_m
-                if "mask" in mz.files and len(mz["mask"]) > 0:
-                    sc_m = float(mz["scale"]) if "scale" in mz.files else 1.0
-                    return float(mz["mask"].shape[2]) / max(sc_m, 1e-3), float(mz["mask"].shape[1]) / max(sc_m, 1e-3)
-    except Exception:
-        pass
-    if kp2d is not None and sc is not None:
-        fin = np.isfinite(kp2d).all(axis=-1) & (sc > 0.1)
-        if fin.any():
-            pts = kp2d[fin]
-            return (
-                max(64.0, float(np.percentile(pts[:, 0], 99)) * 1.15),
-                max(64.0, float(np.percentile(pts[:, 1], 99)) * 1.15),
-            )
+            mp = find_mask_cache(meta_dir.name)
+            if mp is not None and mp.is_file():
+                with np.load(mp, allow_pickle=False) as mz:
+                    if "W" in mz.files and "H" in mz.files:
+                        w_m, h_m = float(mz["W"]), float(mz["H"])
+                        if w_m > 0.0 and h_m > 0.0:
+                            w_cand, h_cand = w_m, h_m
+                    if (w_cand <= 0.0 or h_cand <= 0.0) and "mask" in mz.files and len(mz["mask"]) > 0:
+                        sc_m = float(mz["scale"]) if "scale" in mz.files else 1.0
+                        w_cand = float(mz["mask"].shape[2]) / max(sc_m, 1e-3)
+                        h_cand = float(mz["mask"].shape[1]) / max(sc_m, 1e-3)
+        except Exception:
+            pass
+    w_rec, h_rec = reconcile_source_dimensions(w_cand, h_cand, kp2d=kp2d, score=sc)
+    if w_rec > 0.0 and h_rec > 0.0:
+        return w_rec, h_rec
     return 1920.0, 1080.0
 
 
@@ -228,8 +224,36 @@ def _build_cameras_and_kp2d(tpl, clip, npz_path: pathlib.Path | None):
                 elif "cam_fy" in files:
                     fx = _broadcast_1d(d["cam_fy"], T)
                 else:
-                    fx = 0.85 * np.maximum(w_arr, h_arr)
+                    from avatar_one.sdk.core.camera import extract_video_meta_focal_px
+
+                    f_m = 0.0
+                    meta_dir = npz_path.parent.parent if npz_path.parent.name == "segments" else npz_path.parent
+                    vj = meta_dir / "video.json"
+                    if vj.is_file():
+                        try:
+                            f_m = extract_video_meta_focal_px(
+                                json.loads(vj.read_text(encoding="utf-8")),
+                                target_size=(float(np.median(w_arr)), float(np.median(h_arr))),
+                            )
+                        except Exception:
+                            f_m = 0.0
+                    fx = np.full(T, f_m, dtype=float) if f_m > 10.0 else (0.85 * np.maximum(w_arr, h_arr))
                 fy = _broadcast_1d(d["cam_fy"], T) if "cam_fy" in files else fx.copy()
+
+                if {"cam_cx", "cam_cy"} <= files and kp2d is not None:
+                    from avatar_one.sdk.core.camera import reconcile_source_dimensions
+
+                    w0, h0 = float(np.median(w_arr)), float(np.median(h_arr))
+                    rw, rh = reconcile_source_dimensions(w0, h0, kp2d=kp2d, score=sc)
+                    if rw > 1.15 * w0 and rh > 1.15 * h0:
+                        wi, hi = _infer_source_dimensions(npz_path, kp2d, sc)
+                        wt, ht = (wi, hi) if (wi > 1.15 * w0 and hi > 1.15 * h0) else (rw, rh)
+                        sx, sy = wt / max(w0, 1.0), ht / max(h0, 1.0)
+                        if abs(sx - sy) / max(sx, sy) < 0.05:
+                            s_up = 0.5 * (sx + sy)
+                            cx, cy, fx, fy = cx * s_up, cy * s_up, fx * s_up, fy * s_up
+                            w_arr = np.full(T, max(round(wt), 64.0), dtype=float)
+                            h_arr = np.full(T, max(round(ht), 64.0), dtype=float)
 
                 R_cw_seq, t_cw_seq = None, None
                 if {"head_pos_world", "head_rot_world", "head_pos_cam", "head_rot_cam"} <= files:

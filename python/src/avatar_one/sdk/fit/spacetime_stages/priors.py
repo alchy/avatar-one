@@ -271,6 +271,96 @@ def _anatomy_residuals_and_jac(anat: anat_mod.Anatomy, q: np.ndarray) -> tuple[n
     return r0, J
 
 
+def _neck_clavicle_residuals_and_jac(km: KinematicModel, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Analytická rezidua `(T, M)` a exaktní Jacobián `(T, M, n_dof)` pro ochranu krku a klíčních kostí.
+
+    1) Anti-S-prohnutí krku (`0.50 * cervical_flexion - atlanto_nod`) a deadzone `|q| > 8°`.
+    2) Ochrana klíčních kostí proti krčení/hrbení s povoleným zdvihem při paži nad 55°.
+    """
+    q_arr = np.asarray(q, dtype=float)
+    T, n_dof = q_arr.shape
+    dix = {d.name: i for i, d in enumerate(km.t.dofs)}
+    r_cols: list[np.ndarray] = []
+    j_rows: list[np.ndarray] = []
+
+    icf = dix.get("cervical_flexion")
+    ian = dix.get("atlanto_nod")
+    if icf is not None and ian is not None:
+        w_sc = 0.9
+        r_cols.append(w_sc * (0.50 * q_arr[:, icf] - q_arr[:, ian]))
+        J_sc = np.zeros((T, n_dof), float)
+        J_sc[:, icf] = 0.50 * w_sc
+        J_sc[:, ian] = -w_sc
+        j_rows.append(J_sc)
+
+    lim_neck = float(np.radians(8.0))
+    for idx_n, w_n in ((icf, 0.9), (ian, 0.8)):
+        if idx_n is not None:
+            qn = q_arr[:, idx_n]
+            act = np.abs(qn) > lim_neck
+            r_cols.append(np.where(act, w_n * (np.abs(qn) - lim_neck) * np.sign(qn), 0.0))
+            J_n = np.zeros((T, n_dof), float)
+            J_n[act, idx_n] = w_n
+            j_rows.append(J_n)
+
+    lim_elev0 = float(np.radians(4.0))
+    lim_arm = float(np.radians(55.0))
+    lim_drop = float(np.radians(6.0))
+    lim_pro = float(np.radians(5.5))
+    for s in ("l", "r"):
+        iel = dix.get(f"sternoclavicular_elevation_{s}")
+        ipr = dix.get(f"sternoclavicular_protraction_{s}")
+        isf = dix.get(f"shoulder_flexion_{s}")
+        isa = dix.get(f"shoulder_abduction_{s}")
+        if iel is not None:
+            if isf is not None and isa is not None:
+                use_sf = q_arr[:, isf] >= q_arr[:, isa]
+                arm_up = np.where(use_sf, q_arr[:, isf], q_arr[:, isa])
+            elif isf is not None:
+                use_sf = np.ones(T, dtype=bool)
+                arm_up = q_arr[:, isf]
+            elif isa is not None:
+                use_sf = np.zeros(T, dtype=bool)
+                arm_up = q_arr[:, isa]
+            else:
+                use_sf = np.zeros(T, dtype=bool)
+                arm_up = np.zeros(T, float)
+            lift_on = arm_up > lim_arm
+            allow = lim_elev0 + 0.22 * np.maximum(arm_up - lim_arm, 0.0)
+
+            q_el = q_arr[:, iel]
+            w_up = 1.5
+            act_up = q_el > allow
+            r_cols.append(np.where(act_up, w_up * (q_el - allow), 0.0))
+            J_up = np.zeros((T, n_dof), float)
+            J_up[act_up, iel] = w_up
+            if isf is not None:
+                J_up[act_up & lift_on & use_sf, isf] = -0.22 * w_up
+            if isa is not None:
+                J_up[act_up & lift_on & (~use_sf), isa] = -0.22 * w_up
+            j_rows.append(J_up)
+
+            w_dn = 1.0
+            act_dn = (-q_el) > lim_drop
+            r_cols.append(np.where(act_dn, w_dn * (-q_el - lim_drop), 0.0))
+            J_dn = np.zeros((T, n_dof), float)
+            J_dn[act_dn, iel] = -w_dn
+            j_rows.append(J_dn)
+
+        if ipr is not None:
+            q_pr = q_arr[:, ipr]
+            w_pr = 1.4
+            act_pr = np.abs(q_pr) > lim_pro
+            r_cols.append(np.where(act_pr, w_pr * (np.abs(q_pr) - lim_pro) * np.sign(q_pr), 0.0))
+            J_pr = np.zeros((T, n_dof), float)
+            J_pr[act_pr, ipr] = w_pr
+            j_rows.append(J_pr)
+
+    if not r_cols:
+        return np.zeros((T, 0), float), np.zeros((T, 0, n_dof), float)
+    return np.stack(r_cols, axis=1), np.stack(j_rows, axis=1)
+
+
 @dataclass
 class SpaceTimeConfig:
     """Váhy a parametry časoprostorového řešiče (všechny bezrozměrné / kalibrované vůči výšce postavy)."""

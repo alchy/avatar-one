@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import json
 import logging
 import os
@@ -28,8 +27,9 @@ def _load_clip_masks_from_cache(
     kp2d: np.ndarray,
     sc: np.ndarray,
     cache_dir: str | os.PathLike | None = None,
+    src_size: tuple[float, float] | None = None,
 ) -> tuple[dict[int, np.ndarray] | None, float]:
-    """Načte kešované masky klipu (přes `perception.masks.load_cached_clip_masks` pokud existuje, jinak fallback)."""
+    """Načte kešované masky klipu přes `sdk.perception.masks.load_cached_clip_masks` (s fallbackem pro stuby)."""
     try:
         from avatar_one.sdk.perception import masks as masks_mod
     except Exception as exc:
@@ -39,32 +39,10 @@ def _load_clip_masks_from_cache(
     helper = getattr(masks_mod, "load_cached_clip_masks", None)
     if callable(helper):
         try:
-            sig = inspect.signature(helper)
-            cand_kw = {
-                "video_stem": stem,
-                "stem": stem,
-                "frames": fr,
-                "kp2d_det": kp2d,
-                "kp2d_score": sc,
-                "kp2d": kp2d,
-                "score": sc,
-                "cache_dir": cache_dir,
-                "prefer_outline": True,
-            }
-            params = list(sig.parameters.values())
-            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
-            pos_args = []
-            kw_args = {}
-            for p_i, par in enumerate(params):
-                if p_i == 0 and par.name not in cand_kw and par.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
-                    pos_args.append(stem)
-                elif par.name in cand_kw and par.kind != inspect.Parameter.POSITIONAL_ONLY:
-                    kw_args[par.name] = cand_kw[par.name]
-                elif par.kind == inspect.Parameter.POSITIONAL_ONLY and par.name in cand_kw:
-                    pos_args.append(cand_kw[par.name])
-            if accepts_var_kw and "cache_dir" not in kw_args:
-                kw_args["cache_dir"] = cache_dir
-            res = helper(*pos_args, **kw_args)
+            try:
+                res = helper(stem, fr, kp2d_det=kp2d, kp2d_score=sc, cache_dir=cache_dir, src_size=src_size)
+            except TypeError:
+                res = helper(stem, fr, kp2d_det=kp2d, kp2d_score=sc, cache_dir=cache_dir)
             if res is not None:
                 if hasattr(res, "masks") and hasattr(res, "scale"):
                     return (res.masks or None), float(res.scale)
@@ -75,34 +53,27 @@ def _load_clip_masks_from_cache(
         except Exception as exc:
             _LOG.warning("load_cached_clip_masks fallback for %s: %s", stem, exc)
 
-    mp = masks_mod.find_mask_cache(stem, cache_dir=cache_dir)
+    find_cache = getattr(masks_mod, "find_mask_cache", None)
+    mp = find_cache(stem, cache_dir=cache_dir) if callable(find_cache) else None
     if mp is None:
         return None, 1.0
     try:
         with np.load(mp, allow_pickle=False) as mz:
-            fr_m = mz["frame"].astype(int) if "frame" in mz.files else np.arange(len(mz["mask"]), dtype=int)
+            if "mask" not in mz.files:
+                return None, 1.0
             m_arr = np.asarray(mz["mask"])
+            fr_m = mz["frame"].astype(int) if "frame" in mz.files else np.arange(len(m_arr), dtype=int)
             sil_scale = float(mz["scale"]) if "scale" in mz.files else 1.0
-        op = mp.with_name("outline.npz")
-        if op.is_file():
-            with np.load(op, allow_pickle=True) as oz:
-                om = np.asarray(oz["mask"])
-                mode = str(oz["mode"].item()) if "mode" in oz.files else ""
-            if len(om) >= len(m_arr):
-                om_sub = om[: len(m_arr)]
-                rm_cov = float(m_arr.mean())
-                om_cov = float(om_sub.mean())
-                lo_r = 0.20 if mode in ("temporal", "stabilized", "repair") else 0.50
-                hi_r = 1.65 if mode == "repair" else 1.50
-                if 0.008 <= om_cov < 0.45 and (rm_cov <= 1e-6 or lo_r * rm_cov <= om_cov <= hi_r * rm_cov):
-                    m_arr = om_sub
+        filt = getattr(masks_mod, "filter_disconnected_by_pose", None)
         ix_m = {int(f): i for i, f in enumerate(fr_m)}
         sil_masks: dict[int, np.ndarray] = {}
         for ti, fi in enumerate(fr):
-            if int(fi) in ix_m:
-                mf = np.asarray(m_arr[ix_m[int(fi)]]) > 0
-                mf = masks_mod.filter_disconnected_by_pose(mf, kp2d[ti], scale=sil_scale, score=sc[ti])
-                sil_masks[int(fi)] = mf
+            fi_i = int(fi)
+            if fi_i in ix_m:
+                mf = np.asarray(m_arr[ix_m[fi_i]]) > 0
+                if callable(filt):
+                    mf = filt(mf, kp2d[ti], scale=sil_scale, score=sc[ti])
+                sil_masks[fi_i] = mf
         return (sil_masks or None), sil_scale
     except Exception as exc:
         _LOG.warning("Failed to read cached masks from %s: %s", mp, exc)
@@ -477,8 +448,10 @@ def infer_on_arrays(
         else (p.parent.parent.name if p.parent.name == "segments" else p.parent.name)
     )
 
-    # Skutečné rozlišení a fps z video_path (fallback z masks.npz nebo rozsahu kp2d)
-    W_vid, H_vid, fps_vid = 0.0, 0.0, 0.0
+    # Skutečné rozlišení a fps z video_path, video.json, masks.npz nebo rozsahu kp2d
+    from avatar_one.sdk.core.camera import extract_video_meta_dimensions, reconcile_source_dimensions
+
+    W_vid, H_vid, fps_vid, f_meta = 0.0, 0.0, 0.0, 0.0
     if video_path and pathlib.Path(video_path).is_file():
         try:
             import cv2
@@ -490,6 +463,18 @@ def infer_on_arrays(
             cap.release()
         except Exception as exc:
             _LOG.warning("Failed to probe video %s: %s", video_path, exc)
+    meta_dir = p.parent.parent if p.parent.name == "segments" else p.parent
+    vid_json = meta_dir / "video.json"
+    if vid_json.is_file():
+        try:
+            vmeta = json.loads(vid_json.read_text(encoding="utf-8"))
+            if W_vid <= 0.0 or H_vid <= 0.0:
+                W_vid, H_vid = extract_video_meta_dimensions(vmeta)
+            if fps_vid <= 0.0:
+                fps_vid = float((vmeta.get("source") or {}).get("fps") or 0.0)
+            f_meta = float(((vmeta.get("camera") or {}).get("intrinsics") or {}).get("f_px") or 0.0)
+        except Exception as exc:
+            _LOG.warning("Failed to parse video.json %s: %s", vid_json, exc)
     if W_vid <= 0.0 or H_vid <= 0.0:
         try:
             from avatar_one.sdk.perception.masks import find_mask_cache
@@ -505,15 +490,11 @@ def infer_on_arrays(
                         W_vid = float(mz["mask"].shape[2]) / max(sc_m, 1e-3)
         except Exception as exc:
             _LOG.warning("Failed to probe mask cache dimensions for %s: %s", stem, exc)
-    W_cam, H_cam = W_vid, H_vid
+    W_cam, H_cam = reconcile_source_dimensions(W_vid, H_vid, kp2d=kp2d, score=sc)
     if W_cam <= 0.0 or H_cam <= 0.0:
-        fin = np.isfinite(kp2d).all(-1) & (sc > 0.1)
-        if fin.any():
-            pts_fin = kp2d[fin]
-            W_cam = max(64.0, float(np.percentile(pts_fin[:, 0], 99)) * 1.15)
-            H_cam = max(64.0, float(np.percentile(pts_fin[:, 1], 99)) * 1.15)
-        else:
-            W_cam, H_cam = 1920.0, 1080.0
+        W_cam, H_cam = 1920.0, 1080.0
+    if W_vid > 0.0 and W_cam > 1.15 * W_vid:
+        f_meta = 0.0
 
     if fps_in is not None:
         fps = fps_in
@@ -523,9 +504,17 @@ def infer_on_arrays(
         pos_d = pos_d[pos_d > 0]
         f_step = max(1, int(round(float(np.median(pos_d))))) if len(pos_d) else 1
         fps = raw_fps / float(f_step)
-    cx_t = cx_raw if cx_raw is not None else np.full(T, 0.5 * W_cam, np.float32)
-    cy_t = cy_raw if cy_raw is not None else np.full(T, 0.5 * H_cam, np.float32)
-    f_t = fx_raw if fx_raw is not None else np.full(T, 0.85 * max(W_cam, H_cam), np.float32)
+    cx_t = cx_raw.astype(np.float32) if cx_raw is not None else np.full(T, 0.5 * W_cam, np.float32)
+    cy_t = cy_raw.astype(np.float32) if cy_raw is not None else np.full(T, 0.5 * H_cam, np.float32)
+    f_def = f_meta if f_meta > 10.0 else 0.85 * max(W_cam, H_cam)
+    f_t = fx_raw.astype(np.float32) if fx_raw is not None else np.full(T, f_def, np.float32)
+    if cx_raw is not None and cy_raw is not None:
+        w0, h0 = 2.0 * float(np.median(cx_t)), 2.0 * float(np.median(cy_t))
+        if w0 >= 32.0 and h0 >= 32.0 and W_cam > 1.15 * w0 and H_cam > 1.15 * h0:
+            sx, sy = W_cam / w0, H_cam / h0
+            if abs(sx - sy) / max(sx, sy) < 0.05:
+                s_up = np.float32(0.5 * (sx + sy))
+                cx_t, cy_t, f_t = cx_t * s_up, cy_t * s_up, f_t * s_up
 
     resolved = find_default_checkpoint(ckpt_path) if auto_ckpt else (
         pathlib.Path(ckpt_path) if ckpt_path and pathlib.Path(ckpt_path).is_file() else None
@@ -538,10 +527,14 @@ def infer_on_arrays(
 
     kin = Kin(template=template, device=device)
     if W_vid > 0.0 and H_vid > 0.0:
-        est_w, est_h = max(64.0, W_vid), max(64.0, H_vid)
+        est_w, est_h = max(64.0, W_cam), max(64.0, H_cam)
     else:
-        est_w = max(64.0, float(np.median(cx_t)) * 2.0)
-        est_h = max(64.0, float(np.median(cy_t)) * 2.0)
+        est_w, est_h = reconcile_source_dimensions(
+            max(64.0, float(np.median(cx_t)) * 2.0),
+            max(64.0, float(np.median(cy_t)) * 2.0),
+            kp2d=kp2d,
+            score=sc,
+        )
 
     is_cnn_model = str(getattr(model, "variant", {}).get("img", "vec")) == "cnn"
     want_sil_refine = refine_steps > 0 and silhouette_steps > 0
@@ -549,7 +542,9 @@ def infer_on_arrays(
     sil_scale = 1.0
     sil_mesh = None
     if want_sil_refine or is_cnn_model:
-        sil_masks, sil_scale = _load_clip_masks_from_cache(stem, fr, kp2d, sc, cache_dir=cache_dir)
+        sil_masks, sil_scale = _load_clip_masks_from_cache(
+            stem, fr, kp2d, sc, cache_dir=cache_dir, src_size=(est_w, est_h)
+        )
     if want_sil_refine:
         try:
             from avatar_one.sdk.body.mesh import Mesh

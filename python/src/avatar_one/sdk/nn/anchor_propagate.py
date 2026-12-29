@@ -595,17 +595,27 @@ def silhouette_pose_accept_gate(
             if ib_list and ia_list:
                 iou_b = float(np.mean(ib_list))
                 iou_a = float(np.mean(ia_list))
-                if iou_a < iou_b - 0.010 and crown_gain < 0.012:
+                if iou_a < iou_b - 0.006 and crown_gain < 0.010:
                     return _reject()
                 if crown_gain < -0.018 and iou_a < iou_b + 0.025:
                     return _reject()
 
+    iou_gain = (iou_a - iou_b) if (iou_a is not None and iou_b is not None) else 0.0
     err_b, err_a = None, None
     if uv_obs is not None and w_obs is not None:
+        from avatar_one.sdk.nn.refine_stages.head_eye_seating import apply_silhouette_face_weights
+
         uv_s = np.asarray(uv_obs[idx], dtype=np.float64)
-        w_s = np.asarray(w_obs[idx], dtype=np.float64)
-        w_sum = max(float(w_s.sum()), 1e-6)
         hpx_s = np.maximum(np.asarray(h_px_list, dtype=np.float64) / max(float(mask_scale), 1e-6), 50.0)[:, None]
+        ix_k = {nm: i for i, nm in enumerate(kin.kp_names)}
+        w_eff_t = apply_silhouette_face_weights(
+            torch.as_tensor(np.asarray(w_obs[idx], dtype=np.float32)),
+            torch.as_tensor(uv_s.astype(np.float32)),
+            torch.as_tensor(hpx_s.astype(np.float32)),
+            ix_k,
+        )
+        w_s = w_eff_t.cpu().numpy().astype(np.float64)
+        w_sum = max(float(w_s.sum()), 1e-6)
         fa = np.asarray(f_t[idx], dtype=np.float64)[:, None]
         ca = np.asarray(cx_t[idx], dtype=np.float64)[:, None]
         da = np.asarray(cy_t[idx], dtype=np.float64)[:, None]
@@ -617,24 +627,12 @@ def silhouette_pose_accept_gate(
 
         err_b = _kp_err(kp_before_np)
         err_a = _kp_err(kp_after_np)
-        iou_gain = (iou_a - iou_b) if (iou_a is not None and iou_b is not None) else 0.0
-        if err_a > err_b * 1.18 and (err_a - err_b) > 0.004 and iou_gain < 0.03:
+        if err_a > err_b + 0.0035 and iou_gain < 0.015:
             return _reject()
 
     _, st_b = capsule_self_collision_np(kp_before_np, kin.kp_names, height=float(H))
     _, st_a = capsule_self_collision_np(kp_after_np, kin.kp_names, height=float(H))
     coll_inc_mm = float(st_a["max_pen_mm"]) - float(st_b["max_pen_mm"])
-    if coll_inc_mm > 25.0:
-        iou_gain = (iou_a - iou_b) if (iou_a is not None and iou_b is not None) else 0.0
-        small_sil_gain = (
-            (iou_gain < 0.02)
-            and (
-                sil_loss_before is None
-                or sil_loss_after is None
-                or sil_loss_after > 0.85 * sil_loss_before
-            )
-        )
-        small_kp_gain = err_b is None or err_a is None or err_a >= 0.85 * err_b
-        if small_sil_gain and small_kp_gain:
-            return _reject()
+    if coll_inc_mm > 15.0 and iou_gain < 0.015:
+        return _reject()
     return True

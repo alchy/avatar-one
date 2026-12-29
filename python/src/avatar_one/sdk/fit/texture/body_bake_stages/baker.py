@@ -16,6 +16,7 @@ from avatar_one.sdk.fit.body_shape import sanitize_body_shape as _default_saniti
 from avatar_one.sdk.fit.texture.bake_masks import bake_foreground_mask as _default_bake_fg_mask
 from avatar_one.sdk.head.rig_uv import load_full_rig_and_uv as _default_load_rig_uv
 
+from ..delight import delight_baked_albedo
 from .uv_atlas import (
     _delight_bgr_sh1,
     _pull_push_fill,
@@ -44,6 +45,8 @@ def bake_body_texture(
     girth: np.ndarray | None = None,
     resolution: int = 1024,
     n_views: int = 12,
+    delight: bool = True,
+    delight_strength: float = 0.45,
 ) -> BodyBakeResult:
     """Zapeče 1024×1024 (nebo 2048×2048) fotorealistickou UV texturu celého 3D těla z více pohledů videa.
 
@@ -189,7 +192,8 @@ def bake_body_texture(
         )
         w = (f_ramp ** 3.2) * edge_w
 
-        col = delight_fn(col, n_tri[tids[idx_vis]], w, strength=0.55)
+        if delight and float(delight_strength) > 1e-4:
+            col = delight_fn(col, n_tri[tids[idx_vis]], w, strength=float(np.clip(delight_strength, 0.0, 1.0)))
 
         samples_col[k_i, idx_vis] = np.clip(np.round(col), 0, 255).astype(np.uint8)
         samples_w[k_i, idx_vis] = w.astype(np.float32)
@@ -255,6 +259,28 @@ def bake_body_texture(
     atlas_mask = np.zeros((resolution, resolution), dtype=bool)
     atlas_mask[ys, xs] = True
     cov_pct = 100.0 * float(cov.sum()) / max(float(atlas_mask.sum()), 1.0)
+
+    # 2b) Atlas-wide L1 SH delighting & specular despike before Voronoi/pull-push hole filling
+    if delight and float(delight_strength) > 1e-4 and cov.any() and len(V_all) > 0:
+        v_loc = (V_all[0] - rp_s[0].cpu().numpy()[None, :]) @ rr_s[0].cpu().numpy()
+        vb0, vb1, vb2 = v_loc[T_v_body[:, 0]], v_loc[T_v_body[:, 1]], v_loc[T_v_body[:, 2]]
+        fn_loc = np.cross(vb1 - vb0, vb2 - vb0)
+        v_norm_loc = np.zeros_like(v_loc, dtype=np.float32)
+        np.add.at(v_norm_loc, T_v_body[:, 0], fn_loc)
+        np.add.at(v_norm_loc, T_v_body[:, 1], fn_loc)
+        np.add.at(v_norm_loc, T_v_body[:, 2], fn_loc)
+        v_norm_loc /= np.maximum(np.linalg.norm(v_norm_loc, axis=-1, keepdims=True), 1e-8)
+        n_tex_loc = (
+            bary[filled, 0:1] * v_norm_loc[tv_tex[filled, 0]]
+            + bary[filled, 1:2] * v_norm_loc[tv_tex[filled, 1]]
+            + bary[filled, 2:3] * v_norm_loc[tv_tex[filled, 2]]
+        )
+        n_tex_loc /= np.maximum(np.linalg.norm(n_tex_loc, axis=-1, keepdims=True), 1e-8)
+        uv_normals = np.zeros((resolution, resolution, 3), dtype=np.float32)
+        uv_normals[ys[filled], xs[filled]] = n_tex_loc
+        tex_u8 = np.clip(np.round(tex_f), 0.0, 255.0).astype(np.uint8)
+        tex_delit = delight_baked_albedo(tex_u8, cov, uv_normals=uv_normals, strength=float(delight_strength))
+        tex_f[cov] = tex_delit[cov].astype(np.float32)
 
     # 3) Multi-scale pull-push doplnění děr + mip-safe dilatace za okraje UV ostrovů
     if cov.any():

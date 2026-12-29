@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -13,6 +14,10 @@ KP_PARENT: tuple[int, ...] = (
     6, 0, 0, 1, 2, 6, 6, 6, 6, 7, 8, 9, 10, 11, 12,
     6, 6, 15, 16, 17, 18, 19, 20, 19, 20,
 )
+_SEG_C: np.ndarray = np.array([j for j, p in enumerate(KP_PARENT) if j != p], dtype=np.int64)
+_SEG_P: np.ndarray = np.array([p for j, p in enumerate(KP_PARENT) if j != p], dtype=np.int64)
+_INTERP_CACHE: dict[tuple[int, int, int], torch.Tensor] = {}
+_FLOW_GRID_CACHE: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
 LIVE_IMG_CH: tuple[int, ...] = (0, 2, 3)  # 0=obrys, 2=tok_u, 3=tok_v
 IMG_WEIGHT_DEFAULT: float = 2.0 / 3.0
 
@@ -270,6 +275,33 @@ def build_sttr_model(
     return STJointFitNet()
 
 
+def _interp_mat(n_in: int, n_out: int, transpose: bool = False) -> torch.Tensor:
+    """Bilineární 1D převzorkovací matice `(n_out, n_in)` (`align_corners=True`) pro rychlý separabilní upsample."""
+    mat = _INTERP_CACHE.get((n_in, n_out, int(transpose)))
+    if mat is None:
+        pos = torch.linspace(0.0, float(max(0, n_in - 1)), n_out, dtype=torch.float32) if n_out > 1 else torch.zeros(1)
+        i0 = pos.floor().long().clamp(max=max(0, n_in - 1))
+        w1 = pos - i0.float()
+        m0 = torch.zeros(n_out, n_in, dtype=torch.float32)
+        ar = torch.arange(n_out)
+        m0[ar, i0] += 1.0 - w1
+        m0[ar, (i0 + 1).clamp(max=max(0, n_in - 1))] += w1
+        _INTERP_CACHE[(n_in, n_out, 0)] = m0
+        _INTERP_CACHE[(n_in, n_out, 1)] = m0.t().contiguous()
+        mat = _INTERP_CACHE[(n_in, n_out, int(transpose))]
+    return mat
+
+
+def _flow_grid(fh: int, fw: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Kešovaná 2D mřížka `[-1, 1]` pro vektorizovaný výpočet skeletového toku `(1, fh*fw, 1)`."""
+    pair = _FLOW_GRID_CACHE.get((fh, fw))
+    if pair is None:
+        qy_g, qx_g = torch.meshgrid(torch.linspace(-1.0, 1.0, fh), torch.linspace(-1.0, 1.0, fw), indexing="ij")
+        pair = (qx_g.reshape(1, -1, 1).contiguous(), qy_g.reshape(1, -1, 1).contiguous())
+        _FLOW_GRID_CACHE[(fh, fw)] = pair
+    return pair
+
+
 def build_cnn_mask_crops(
     frames: np.ndarray,
     rays: np.ndarray,
@@ -282,37 +314,104 @@ def build_cnn_mask_crops(
     crop_hw: tuple[int, int] = (128, 128),
     device: torch.device | str = "cpu",
 ) -> torch.Tensor:
-    """Sestaví `(1, T, 5, Hc, Wc)` výřez postavy z kešovaných siluet zarovnaný s `_crop_grid` (Ch 0 = obrys)."""
-    t_len = len(frames)
-    hc, wc = int(crop_hw[0]), int(crop_hw[1])
-    out = torch.zeros(1, t_len, 5, hc, wc, dtype=torch.float32, device=device)
-    if not masks:
-        return out
-    gy, gx = torch.meshgrid(
-        torch.linspace(-1.0, 1.0, hc, dtype=torch.float32),
-        torch.linspace(-1.0, 1.0, wc, dtype=torch.float32),
-        indexing="ij",
-    )
+    """Sestaví `(1, T, 5, Hc, Wc)` výřez postavy zarovnaný s `_crop_grid` (Ch 0=obrys, Ch 2=tok_u, Ch 3=tok_v)."""
+    t_len, hc, wc = len(frames), int(crop_hw[0]), int(crop_hw[1])
+    out = torch.zeros(1, t_len, 5, hc, wc, dtype=torch.float32)
+    if not masks or t_len == 0 or hc < 1 or wc < 1:
+        return out.to(device=device)
+
+    fr_i64 = np.asarray(frames, dtype=np.int64)
+    rays_f, wc_f = np.asarray(rays, dtype=np.float32), np.asarray(w_c, dtype=np.float32)
+    f_f, cx_f, cy_f = np.asarray(f_nn, dtype=np.float32), np.asarray(cx_t, dtype=np.float32), np.asarray(cy_t, dtype=np.float32)
     sc = max(float(mask_scale), 1e-4)
+
+    valid_kp = (wc_f > 0.05) & np.isfinite(rays_f).all(axis=-1)
+    has_v = valid_kp.any(axis=1)
+    r_min = np.where(valid_kp[..., None], rays_f, np.float32(1e4)).min(axis=1)
+    r_max = np.where(valid_kp[..., None], rays_f, np.float32(-1e4)).max(axis=1)
+    ctrs = 0.5 * (r_min + r_max)
+    sides = np.maximum((r_max - r_min).max(axis=1), np.float32(0.05)) * np.float32(1.30)
+
+    samp_np = out[0, :, 0].numpy()
+    has_mask = np.zeros(t_len, dtype=bool)
+    inv_wm, inv_hm = 1.0 / max(wc - 1, 1), 1.0 / max(hc - 1, 1)
+    m_buf: np.ndarray | None = None
+    m_aff = np.zeros((2, 3), dtype=np.float32)
     for ti in range(t_len):
-        m = masks.get(int(frames[ti]))
-        if m is None:
+        m = masks.get(int(fr_i64[ti])) if has_v[ti] else None
+        if m is None or m.ndim < 2 or m.shape[0] < 2 or m.shape[1] < 2:
             continue
-        valid = w_c[ti] > 0.05
-        if not np.any(valid):
-            continue
-        r_v = rays[ti, valid]
-        ctr = 0.5 * (r_v.min(axis=0) + r_v.max(axis=0))
-        side = max(float(np.max(r_v.max(axis=0) - r_v.min(axis=0))), 0.05) * 1.30
-        rx = float(ctr[0]) + gx * (0.5 * side)
-        ry = float(ctr[1]) + gy * (0.5 * side)
-        um = (rx * float(f_nn[ti]) + float(cx_t[ti])) * sc
-        vm = (ry * float(f_nn[ti]) + float(cy_t[ti])) * sc
-        hm, wm = m.shape[:2]
-        if hm < 2 or wm < 2:
-            continue
-        grid = torch.stack([(um / (wm - 1.0)) * 2.0 - 1.0, (vm / (hm - 1.0)) * 2.0 - 1.0], dim=-1)[None]
-        m_t = torch.as_tensor(np.asarray(m > 0, dtype=np.float32))[None, None]
-        samp = F.grid_sample(m_t, grid, mode="bilinear", padding_mode="zeros", align_corners=True)[0, 0]
-        out[0, ti, 0] = samp.to(device=device)
-    return out
+        m2 = m if m.ndim == 2 else m[..., 0]
+        if m2.dtype == np.bool_:
+            if m_buf is None or m_buf.shape != m2.shape:
+                m_buf = np.empty(m2.shape, dtype=np.float32)
+            np.copyto(m_buf, m2.view(np.uint8), casting="unsafe")
+            src_f = m_buf
+        else:
+            src_f = np.asarray(m2 > 0, dtype=np.float32)
+        side_f, ft = float(sides[ti]), float(f_f[ti])
+        m_aff[0, 0], m_aff[1, 1] = side_f * ft * sc * inv_wm, side_f * ft * sc * inv_hm
+        m_aff[0, 2] = ((float(ctrs[ti, 0]) - 0.5 * side_f) * ft + float(cx_f[ti])) * sc
+        m_aff[1, 2] = ((float(ctrs[ti, 1]) - 0.5 * side_f) * ft + float(cy_f[ti])) * sc
+        cv2.warpAffine(
+            src_f, m_aff, (wc, hc), dst=samp_np[ti],
+            flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0,
+        )
+        has_mask[ti] = True
+
+    if t_len >= 2:
+        fr_diff = np.diff(fr_i64)
+        pos_d = fr_diff[fr_diff > 0]
+        med_step = max(1, int(round(float(np.median(pos_d))))) if len(pos_d) else 1
+        flow_idxs = np.nonzero(
+            (fr_diff > 0) & (fr_diff <= max(2, med_step))
+            & has_mask[:-1] & (samp_np[:-1].reshape(t_len - 1, -1).max(axis=1) > 0.1)
+        )[0]
+        n_kp = rays_f.shape[1]
+        keep_s = (_SEG_C < n_kp) & (_SEG_P < n_kp)
+        sc_idx, sp_idx = _SEG_C[keep_s], _SEG_P[keep_s]
+        if len(flow_idxs) > 0 and len(sc_idx) > 0:
+            vb = valid_kp[flow_idxs] & valid_kp[flow_idxs + 1]
+            r0_c = np.where(vb[..., None], rays_f[flow_idxs], np.float32(0.0))
+            r1_c = np.where(vb[..., None], rays_f[flow_idxs + 1], np.float32(0.0))
+            s_f, c_f = sides[flow_idxs], ctrs[flow_idxs]
+            g0 = (r0_c - c_f[:, None, :]) * (2.0 / s_f)[:, None, None]
+            # Jednotky STJointFitNet: (Δray / side) * 100.0 == (Δpx / sz_px) * 100.0 ∈ [-10, 10]
+            v_sc = np.clip((r1_c - r0_c) * (100.0 / s_f)[:, None, None], -10.0, 10.0)
+            pa, pb = g0[:, sp_idx, :].copy(), g0[:, sc_idx, :].copy()
+            va, v_ab = v_sc[:, sp_idx, :].copy(), (v_sc[:, sc_idx, :] - v_sc[:, sp_idx, :]).copy()
+            s_ok = vb[:, sp_idx] & vb[:, sc_idx]
+            for mi in np.nonzero((~s_ok.any(axis=1)) & vb.any(axis=1))[0]:
+                pts = np.nonzero(vb[mi])[0][: len(sc_idx)]
+                pa[mi, : len(pts)] = pb[mi, : len(pts)] = g0[mi, pts]
+                va[mi, : len(pts)], v_ab[mi, : len(pts)], s_ok[mi, : len(pts)] = v_sc[mi, pts], 0.0, True
+
+            fh, fw = min(hc, 24), min(wc, 24)
+            qx, qy = _flow_grid(fh, fw)
+            pax, pay = torch.from_numpy(pa[..., 0])[:, None, :], torch.from_numpy(pa[..., 1])[:, None, :]
+            abx, aby = torch.from_numpy(pb[..., 0] - pa[..., 0])[:, None, :], torch.from_numpy(pb[..., 1] - pa[..., 1])[:, None, :]
+            inv_ab2 = 1.0 / (abx * abx + aby * aby).clamp(min=1e-8)
+            qax, qay = qx - pax, qy - pay
+            s_par = (qax * (abx * inv_ab2)).addcmul_(qay, aby * inv_ab2).clamp_(0.0, 1.0)
+            qax.addcmul_(s_par, abx, value=-1.0)
+            qay.addcmul_(s_par, aby, value=-1.0)
+            # sigma = 0.08 * side v paprscích == 0.16 v normalizovaném výřezu [-1, 1]
+            d2 = qax.mul_(qax).addcmul_(qay, qay).mul_(-1.0 / (2.0 * 0.16 * 0.16))
+            s_ok_t = torch.from_numpy(s_ok)[:, None, :]
+            if not bool(s_ok_t.all()):
+                d2.masked_fill_(~s_ok_t, -1e9)
+            wts = torch.softmax(d2, dim=-1)
+            v_pix = torch.bmm(wts, torch.from_numpy(va))
+            wts.mul_(s_par)
+            v_pix.baddbmm_(wts, torch.from_numpy(v_ab))
+            v_pix.mul_(torch.from_numpy(s_ok.any(axis=1))[:, None, None].to(dtype=torch.float32)).clamp_(-10.0, 10.0)
+
+            v_lr = v_pix.transpose(1, 2).reshape(len(flow_idxs), 2, fh, fw)
+            v_hr = (
+                torch.matmul(torch.matmul(_interp_mat(fh, hc), v_lr), _interp_mat(fw, wc, transpose=True))
+                if (fh, fw) != (hc, wc) else v_lr
+            )
+            s_sub = out[0, flow_idxs, 0]
+            out[0, flow_idxs, 2:4] = v_hr.clamp_(-10.0, 10.0).mul_((s_sub * (s_sub > 0.25)).unsqueeze(1))
+
+    return out.to(device=device)

@@ -82,11 +82,7 @@ def neck_clavicle_preserve_loss(q: torch.Tensor, kin) -> torch.Tensor:
 
 
 def _suppress_coco_shoulder_neck(
-    w_eff: torch.Tensor,
-    w_raw: torch.Tensor,
-    uv_t: torch.Tensor,
-    hpx_col: torch.Tensor,
-    ix: dict[str, int],
+    w_eff: torch.Tensor, w_raw: torch.Tensor, uv_t: torch.Tensor, hpx_col: torch.Tensor, ix: dict[str, int],
 ) -> None:
     """Utlumí detekci `neck`, pokud detektor (COCO-18/Halpe) klade krk přímo na spojnici ramen (o ~6.5 cm pod C7)."""
     if all(k in ix for k in ("neck", "shoulder_l", "shoulder_r")):
@@ -98,46 +94,46 @@ def _suppress_coco_shoulder_neck(
             w_eff[:, i_nk] = torch.where(coco_neck, w_eff[:, i_nk] * 0.12, w_eff[:, i_nk])
 
 
-def apply_segment_face_weights(
-    w_t: torch.Tensor,
-    uv_t: torch.Tensor,
-    hpx_t: torch.Tensor,
-    ix: dict[str, int],
-    any_cropped: bool,
-    invis_lower_t: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Váhy 2D kloubů pro `refine_segment`: silné oči/nos/uši, utlumený syntetický `head_top` a COCO `neck`."""
-    w_eff = w_t.clone()
-    limb_boost = {
-        "wrist_l": 2.0, "wrist_r": 2.0, "elbow_l": 1.6, "elbow_r": 1.6,
-        "ankle_l": 1.6, "ankle_r": 1.6, "knee_l": 1.45, "knee_r": 1.45,
-        "eye_l": 2.4, "eye_r": 2.4, "nose": 1.65, "ear_l": 1.35, "ear_r": 1.35,
-        "head_top": 0.50, "shoulder_l": 1.35, "shoulder_r": 1.35,
-    }
-    for kname, mult in limb_boost.items():
+_FACE_BODY_WEIGHTS: dict[str, float] = {
+    "eye_l": 2.8, "eye_r": 2.8, "ear_l": 1.5, "ear_r": 1.5, "nose": 1.75, "head_top": 0.45,
+    "shoulder_l": 0.80, "shoulder_r": 0.80, "elbow_l": 1.65, "elbow_r": 1.65,
+    "wrist_l": 2.1, "wrist_r": 2.1, "hand_tip_l": 1.55, "hand_tip_r": 1.55,
+    "hip_l": 1.25, "hip_r": 1.25, "knee_l": 1.50, "knee_r": 1.50, "ankle_l": 1.65, "ankle_r": 1.65,
+}
+
+
+def _apply_face_body_weights(
+    w_raw: torch.Tensor, uv_t: torch.Tensor, hpx_col: torch.Tensor, ix: dict[str, int],
+) -> torch.Tensor:
+    """Sdílené 2D váhy: silné oči/uši/nos/končetiny, utlumená ramena (glenohumerální offset), `head_top` a COCO `neck`."""
+    w_eff = w_raw.clone()
+    for kname, mult in _FACE_BODY_WEIGHTS.items():
         if kname in ix:
             ia_ = ix[kname]
-            w_eff[:, ia_] = torch.where(w_t[:, ia_] > 0.35, w_eff[:, ia_] * float(mult), w_eff[:, ia_])
-    _suppress_coco_shoulder_neck(w_eff, w_t, uv_t, hpx_t[:, 0], ix)
+            thr = 0.0 if mult < 1.0 else 0.35
+            w_eff[:, ia_] = torch.where(w_raw[:, ia_] > thr, w_eff[:, ia_] * float(mult), w_eff[:, ia_])
+    _suppress_coco_shoulder_neck(w_eff, w_raw, uv_t, hpx_col, ix)
+    return w_eff
+
+
+def apply_segment_face_weights(
+    w_t: torch.Tensor, uv_t: torch.Tensor, hpx_t: torch.Tensor, ix: dict[str, int],
+    any_cropped: bool, invis_lower_t: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Váhy 2D kloubů pro `refine_segment`: silné oči/nos/uši, utlumená ramena/syntetický `head_top` a COCO `neck`."""
+    w_eff = _apply_face_body_weights(w_t, uv_t, hpx_t[:, 0], ix)
     if any_cropped:
-        for kname in ("eye_l", "eye_r", "nose", "ear_l", "ear_r", "shoulder_l", "shoulder_r"):
+        boost_c = 1.0 + 0.65 * invis_lower_t
+        for kname in ("eye_l", "eye_r", "nose", "ear_l", "ear_r"):
             if kname in ix:
                 ia_ = ix[kname]
-                boost_c = 1.0 + 0.65 * invis_lower_t
                 w_eff[:, ia_] = torch.where(w_t[:, ia_] > 0.35, w_eff[:, ia_] * boost_c, w_eff[:, ia_])
-    w_eye_pair = (
-        torch.minimum(w_t[:, ix["eye_l"]], w_t[:, ix["eye_r"]])
-        if ("eye_l" in ix and "eye_r" in ix) else None
-    )
+    w_eye_pair = torch.minimum(w_t[:, ix["eye_l"]], w_t[:, ix["eye_r"]]) if ("eye_l" in ix and "eye_r" in ix) else None
     return w_eff, w_eye_pair
 
 
 def eye_line_2d_loss(
-    uv: torch.Tensor,
-    uv_t: torch.Tensor,
-    hpx_t: torch.Tensor,
-    w_eye_pair: torch.Tensor | None,
-    ix: dict[str, int],
+    uv: torch.Tensor, uv_t: torch.Tensor, hpx_t: torch.Tensor, w_eye_pair: torch.Tensor | None, ix: dict[str, int],
 ) -> torch.Tensor:
     """Per-frame 2D ukotvení oční linie (sklon + IPD rozteč + svislá výška očí)."""
     if w_eye_pair is None or "eye_l" not in ix or "eye_r" not in ix:
@@ -154,12 +150,8 @@ def eye_line_2d_loss(
 
 
 def cropped_upper_spine_loss(
-    q: torch.Tensor,
-    invis_lower_t: torch.Tensor,
-    only_leg_idx: list[int],
-    lumbar_idx: list[int],
-    thoracic_ub_idx: list[int],
-    neck_ub_idx: list[int],
+    q: torch.Tensor, invis_lower_t: torch.Tensor, only_leg_idx: list[int],
+    lumbar_idx: list[int], thoracic_ub_idx: list[int], neck_ub_idx: list[int],
 ) -> torch.Tensor:
     """Zabraňuje skládání neviditelných nohou i umělému +25° předklonu hlavy do kamery u oříznutých záběrů."""
     loss = 2.0 * (invis_lower_t[:, None] * q[:, only_leg_idx].pow(2)).mean()
@@ -174,38 +166,53 @@ def cropped_upper_spine_loss(
     return loss
 
 
-def apply_silhouette_face_weights(
-    w_sub: torch.Tensor,
-    uv_sub: torch.Tensor,
-    hpx_sub: torch.Tensor,
-    ix: dict[str, int],
+def torso_axis_2d_loss(
+    uv: torch.Tensor, uv_t: torch.Tensor, w_t: torch.Tensor, hpx_t: torch.Tensor, ix: dict[str, int],
 ) -> torch.Tensor:
-    """Váhy klíčových bodů pro Kolo 2a/2b siluetového dotažení."""
-    w_eff = w_sub.clone()
-    boosts = (
-        ("wrist_l", 2.0), ("wrist_r", 2.0), ("elbow_l", 1.6), ("elbow_r", 1.6),
-        ("ankle_l", 1.5), ("ankle_r", 1.5),
-        ("eye_l", 2.5), ("eye_r", 2.5), ("nose", 1.7), ("ear_l", 1.35), ("ear_r", 1.35),
-        ("head_top", 0.45), ("shoulder_l", 1.30), ("shoulder_r", 1.30),
-    )
-    for kn_, m_ in boosts:
-        if kn_ in ix:
-            ki = ix[kn_]
-            w_eff[:, ki] = torch.where(w_sub[:, ki] > 0.35, w_eff[:, ki] * float(m_), w_eff[:, ki])
-    _suppress_coco_shoulder_neck(w_eff, w_sub, uv_sub, hpx_sub[:, 0], ix)
-    return w_eff
+    """Per-frame 2D vodorovný náklon trupu (střed kyčlí -> střed ramen), nezávislý na svislém offsetu ramen (Vada 7)."""
+    if not all(k in ix for k in ("hip_l", "hip_r", "shoulder_l", "shoulder_r")):
+        return uv.new_zeros(uv.shape[0])
+    ih_l, ih_r, is_l, is_r = ix["hip_l"], ix["hip_r"], ix["shoulder_l"], ix["shoulder_r"]
+    w_min = torch.minimum(torch.minimum(w_t[:, ih_l], w_t[:, ih_r]), torch.minimum(w_t[:, is_l], w_t[:, is_r]))
+    ok = (w_min > 0.35).to(dtype=uv.dtype)
+    if not bool((ok > 0).any()):
+        return uv.new_zeros(uv.shape[0])
+    hpx_col = (hpx_t[:, 0] if hpx_t.ndim == 2 else hpx_t).clamp(min=1.0)
+    dx_proj = (0.5 * (uv[:, is_l, 0] + uv[:, is_r, 0]) - 0.5 * (uv[:, ih_l, 0] + uv[:, ih_r, 0])) / hpx_col
+    dx_det = (0.5 * (uv_t[:, is_l, 0] + uv_t[:, is_r, 0]) - 0.5 * (uv_t[:, ih_l, 0] + uv_t[:, ih_r, 0])) / hpx_col
+    err = (dx_proj - dx_det).abs()
+    huber = torch.where(err < 0.015, 0.5 * err * err / 0.015, err - 0.0075)
+    return 0.45 * ok * w_min * huber
+
+
+def stationary_keypoint_stillness_loss(
+    uv: torch.Tensor, uv_t: torch.Tensor, w_t: torch.Tensor, hpx_t: torch.Tensor,
+) -> torch.Tensor:
+    """Tlumí nadbytečný 2D záchvěv avatara na klidných bodech videa (Vada 2)."""
+    if uv.shape[0] < 2:
+        return uv.new_zeros(())
+    hpx_1 = (hpx_t[1:, :1] if hpx_t.ndim == 2 else hpx_t[1:, None]).clamp(min=1.0)
+    w_pair = torch.minimum(w_t[1:], w_t[:-1])
+    d_det = ((uv_t[1:] - uv_t[:-1]).norm(dim=-1) / hpx_1).detach()
+    stat = (w_t[1:] > 0.45) & (w_t[:-1] > 0.45) & (d_det < 0.005)
+    if not bool(stat.any()):
+        return uv.new_zeros(())
+    d_proj = torch.sqrt((uv[1:] - uv[:-1]).pow(2).sum(dim=-1) + 1e-12) / hpx_1
+    excess = F.relu(d_proj - d_det - 0.004)
+    w_stat = torch.where(stat, w_pair, uv.new_zeros(()))
+    return (w_stat * excess.pow(2)).sum() / w_stat.sum().clamp(min=1.0)
+
+
+def apply_silhouette_face_weights(
+    w_sub: torch.Tensor, uv_sub: torch.Tensor, hpx_sub: torch.Tensor, ix: dict[str, int],
+) -> torch.Tensor:
+    """Váhy klíčových bodů pro Kolo 2a/2b siluetového dotažení a akceptační bránu."""
+    return _apply_face_body_weights(w_sub, uv_sub, hpx_sub[:, 0] if hpx_sub.ndim == 2 else hpx_sub, ix)
 
 
 def mesh_face_2d_loss(
-    Vt: torch.Tensor,
-    face_vids: dict[str, torch.Tensor],
-    fa: torch.Tensor,
-    ca: torch.Tensor,
-    da: torch.Tensor,
-    uv_sub: torch.Tensor | None,
-    w_sub_raw: torch.Tensor | None,
-    hpx_sub: torch.Tensor | None,
-    ix: dict[str, int],
+    Vt: torch.Tensor, face_vids: dict[str, torch.Tensor], fa: torch.Tensor, ca: torch.Tensor, da: torch.Tensor,
+    uv_sub: torch.Tensor | None, w_sub_raw: torch.Tensor | None, hpx_sub: torch.Tensor | None, ix: dict[str, int],
 ) -> torch.Tensor:
     """Přímé usazení skutečných 3D zornic (`IPD ~6.14 cm`) a špičky nosu DQS meshe (`Vt`) na 2D detekce."""
     if not face_vids or uv_sub is None or w_sub_raw is None or hpx_sub is None:
@@ -244,13 +251,8 @@ def mesh_face_2d_loss(
 
 
 def crown_top_seating_loss(
-    v_j: torch.Tensor,
-    z_j: torch.Tensor,
-    y_top_gt: float,
-    h_px_j: float,
-    top_cropped: bool,
-    upper_body_mask: torch.Tensor,
-    w_fr: torch.Tensor | None = None,
+    v_j: torch.Tensor, z_j: torch.Tensor, y_top_gt: float, h_px_j: float,
+    top_cropped: bool, upper_body_mask: torch.Tensor, w_fr: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Asymetrický strop temene a ramen: přísně brání přečnívání meshe NAD horní okraj siluety detektoru."""
     if top_cropped or y_top_gt <= 0.5:
@@ -274,36 +276,15 @@ def crown_top_seating_loss(
 
 
 def precompute_silhouette_targets(
-    idx: list[int],
-    frames: np.ndarray,
-    masks: dict[int, np.ndarray],
-    sc_m: float,
-    pel_out: np.ndarray,
-    f_t: np.ndarray,
-    H: float,
-    vis_lower_sil: np.ndarray,
-    hpx_sil_est: np.ndarray | None,
-    uv_obs: np.ndarray | None,
-    w_obs: np.ndarray | None,
-    ix_sil: dict[str, int],
-    dev: torch.device,
-) -> tuple[
-    list[torch.Tensor],
-    list[torch.Tensor | None],
-    list[float],
-    list[float],
-    list[float],
-    list[float],
-    list[tuple[bool, bool, bool, bool]],
-    list[bool],
-]:
+    idx: list[int], frames: np.ndarray, masks: dict[int, np.ndarray], sc_m: float,
+    pel_out: np.ndarray, f_t: np.ndarray, H: float, vis_lower_sil: np.ndarray,
+    hpx_sil_est: np.ndarray | None, uv_obs: np.ndarray | None, w_obs: np.ndarray | None,
+    ix_sil: dict[str, int], dev: torch.device,
+) -> tuple[list[torch.Tensor], list[torch.Tensor | None], list[float], list[float], list[float], list[float], list[tuple[bool, bool, bool, bool]], list[bool]]:
     """Předvýpočet SDF polí, vnitřních bodů, horního okraje siluety `y_top_gt` a příznaků ořezu pro vybrané snímky."""
     sdf_tensors: list[torch.Tensor] = []
     inner_pts: list[torch.Tensor | None] = []
-    h_px_list: list[float] = []
-    w_mask_list: list[float] = []
-    h_mask_list: list[float] = []
-    y_top_gt_list: list[float] = []
+    h_px_list, w_mask_list, h_mask_list, y_top_gt_list = [], [], [], []
     crop_borders_list: list[tuple[bool, bool, bool, bool]] = []
     is_cropped_list: list[bool] = []
     rng = np.random.default_rng(42)
@@ -362,13 +343,60 @@ def precompute_silhouette_targets(
         else:
             inner_pts.append(None)
 
-    return (
-        sdf_tensors,
-        inner_pts,
-        h_px_list,
-        w_mask_list,
-        h_mask_list,
-        y_top_gt_list,
-        crop_borders_list,
-        is_cropped_list,
-    )
+    return sdf_tensors, inner_pts, h_px_list, w_mask_list, h_mask_list, y_top_gt_list, crop_borders_list, is_cropped_list
+
+
+def stabilize_silhouette_masks(idx: list[int], frames: np.ndarray, masks: dict[int, np.ndarray]) -> dict[int, np.ndarray]:
+    """Časový 3snímkový většinový filtr masek pro vybrané `idx`: odstraní 1snímkové záblesky rembg."""
+    out: dict[int, np.ndarray] = {}
+    for i in idx:
+        fi = int(frames[i])
+        m0 = np.asarray(masks[fi]) > 0
+        if (fi - 1) in masks and (fi + 1) in masks:
+            mp, mn = np.asarray(masks[fi - 1]) > 0, np.asarray(masks[fi + 1]) > 0
+            if mp.shape == m0.shape and mn.shape == m0.shape:
+                stab = (mp.astype(np.uint8) + m0.astype(np.uint8) + mn.astype(np.uint8)) >= 2
+                if stab.any():
+                    m0 = stab
+        out[fi] = m0
+    return out
+
+
+def prepare_floor_antislip_state(
+    kp0_all: torch.Tensor, f_idx: torch.Tensor, fn_t: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Předvypočítá referenční výšku podlahy a masku stojných chodidel z před-siluetové pózy `(T, K, 3)`."""
+    F0 = kp0_all[:, f_idx].detach()
+    fh0 = (F0 * fn_t[None, None, :]).sum(dim=-1)
+    h_floor0 = torch.quantile(fh0.amin(dim=-1), 0.10)
+    F0_horiz = F0 - fh0.unsqueeze(-1) * fn_t[None, None, :]
+    on_fl = (fh0 - h_floor0) < 0.045
+    if F0.shape[0] >= 2:
+        d_h = (F0_horiz[1:] - F0_horiz[:-1]).norm(dim=-1)
+        stance_m = (on_fl[1:] & on_fl[:-1] & (d_h < 0.015)).to(dtype=F0.dtype)
+        stance_pos = torch.zeros_like(fh0)
+        stance_pos[1:] = torch.maximum(stance_pos[1:], stance_m)
+        stance_pos[:-1] = torch.maximum(stance_pos[:-1], stance_m)
+    else:
+        stance_m, stance_pos = None, on_fl.to(dtype=F0.dtype)
+    return h_floor0, F0_horiz, stance_m, stance_pos
+
+
+def floor_antislip_loss(
+    kp_all: torch.Tensor, f_idx: torch.Tensor, fn_t: torch.Tensor,
+    state: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor],
+) -> torch.Tensor:
+    """Celosekvenční podlahový + horizontální anti-slip loss pro Kolo 2b."""
+    h_floor0, F0_horiz, stance_m, stance_pos = state
+    Fc = kp_all[:, f_idx]
+    fh = (Fc * fn_t[None, None, :]).sum(dim=-1)
+    fh_min = fh.amin(dim=-1)
+    loss = 25.0 * (fh_min - h_floor0).pow(2).mean() + 35.0 * F.relu(h_floor0 - fh - 0.004).pow(2).mean()
+    F_horiz = Fc - fh.unsqueeze(-1) * fn_t[None, None, :]
+    if stance_m is not None and bool((stance_m > 0).any()):
+        v_h2 = ((F_horiz[1:] - F_horiz[:-1]) * 30.0).pow(2).sum(dim=-1)
+        loss = loss + 6.0 * (stance_m * v_h2).sum() / stance_m.sum().clamp(min=1.0)
+    if bool((stance_pos > 0).any()):
+        dp_h2 = (F_horiz - F0_horiz).pow(2).sum(dim=-1)
+        loss = loss + 8.0 * (stance_pos * dp_h2).sum() / stance_pos.sum().clamp(min=1.0)
+    return loss

@@ -6,6 +6,7 @@ import html
 
 from avatar_one.web.ui_scripts import STUDIO_JS
 from avatar_one.web.ui_styles import STUDIO_CSS
+from avatar_one.web.viewer3d import render_viewer3d_script, render_viewer3d_section
 
 STUDIO_BODY_HTML = """<div class="app">
   <header class="topbar">
@@ -45,6 +46,7 @@ STUDIO_BODY_HTML = """<div class="app">
           <button class="btn" onclick="refreshAll()">Obnovit přehled</button>
         </div>
       </div>
+__VIEWER_3D__
       <div class="grid-2" id="overview-gallery"></div>
     </section>
 
@@ -145,7 +147,7 @@ STUDIO_BODY_HTML = """<div class="app">
 
 def render_studio_html(host_label: str = "") -> str:
     safe_host = html.escape(host_label.strip() or "local")
-    body = STUDIO_BODY_HTML.replace("__HOST_LABEL__", safe_host)
+    body = STUDIO_BODY_HTML.replace("__HOST_LABEL__", safe_host).replace("__VIEWER_3D__", render_viewer3d_section())
     return (
         "<!doctype html>\n"
         '<html lang="cs">\n'
@@ -162,6 +164,7 @@ def render_studio_html(host_label: str = "") -> str:
         "\n"
         "<script>\n"
         f"{STUDIO_JS}\n"
+        f"{render_viewer3d_script()}\n"
         "</script>\n"
         "</body>\n"
         "</html>\n"

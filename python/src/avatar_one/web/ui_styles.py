@@ -164,4 +164,34 @@ STUDIO_CSS = """  :root {
     display: flex; align-items: center; justify-content: space-between;
     padding: 0 14px; background: var(--bg-elev); border-top: 1px solid var(--border);
     font-size: 11px; font-family: var(--mono); color: var(--muted);
-  }"""
+  }
+
+  .v3d-card { margin-bottom: 14px; }
+  .v3d-head-tools { display: flex; align-items: center; gap: 8px; text-transform: none; }
+  .v3d-fit-sel { min-width: 190px; padding: 3px 8px; font-size: 11px; }
+  .v3d-stage {
+    position: relative; width: 100%; height: 420px; margin-top: 8px;
+    border-radius: 9px; overflow: hidden; border: 1px solid var(--border);
+    background: #080b10; user-select: none; cursor: grab;
+  }
+  .v3d-stage:active { cursor: grabbing; }
+  .v3d-canvas { width: 100%; height: 100%; display: block; }
+  .v3d-hud-tl, .v3d-hud-tr, .v3d-hud-bl, .v3d-hud-br {
+    position: absolute; pointer-events: none; font-family: var(--mono); font-size: 11px;
+    background: rgba(12, 15, 20, 0.72); border: 1px solid rgba(51, 65, 87, 0.7);
+    border-radius: 6px; padding: 4px 8px; color: var(--text); backdrop-filter: blur(4px);
+  }
+  .v3d-hud-tl { top: 10px; left: 10px; max-width: 62%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .v3d-hud-tr { top: 10px; right: 10px; color: var(--accent); }
+  .v3d-hud-bl { bottom: 10px; left: 10px; display: flex; align-items: center; gap: 7px; }
+  .v3d-hud-br { bottom: 10px; right: 10px; color: var(--muted); font-size: 10px; }
+  .v3d-effort-lbl { color: var(--muted); }
+  .v3d-effort-bar { width: 78px; height: 6px; border-radius: 999px; background: #1a2230; overflow: hidden; }
+  .v3d-effort-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--amber)); transition: width 0.08s linear; }
+  .v3d-effort-val { min-width: 34px; text-align: right; color: var(--amber); }
+  .v3d-controls { display: flex; align-items: center; gap: 10px; margin-top: 10px; flex-wrap: wrap; }
+  .v3d-scrub { flex: 1; min-width: 140px; accent-color: var(--accent); cursor: pointer; }
+  .v3d-frame-lbl { font-family: var(--mono); font-size: 11px; color: var(--muted); min-width: 64px; text-align: right; }
+  .v3d-toggles { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--border); }
+  .v3d-chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text); cursor: pointer; }
+  .v3d-chk input { accent-color: var(--accent); cursor: pointer; }"""

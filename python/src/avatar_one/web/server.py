@@ -10,13 +10,14 @@ import pathlib
 import re
 import subprocess
 import sys
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 
 from avatar_one.sdk.core.paths import REPO_ROOT
 from avatar_one.web.data import collect_clips, collect_status
 from avatar_one.web.jobs import JobManager, VALID_STEPS
 from avatar_one.web.ui import render_studio_html
+from avatar_one.web.viewer3d import find_latest_glb, load_latest_preview_3d
 
 _ALLOWED_VIDEO_EXT = {".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi"}
 _MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB
@@ -105,6 +106,18 @@ def _make_handler(repo_root: pathlib.Path, job_mgr: JobManager):
                 return
             if path == "/api/jobs":
                 self._send_json(200, job_mgr.snapshot())
+                return
+            if path == "/api/preview-3d":
+                qs = parse_qs(parsed.query)
+                fit_id = (qs.get("fit_id") or [""])[0]
+                self._send_json(200, load_latest_preview_3d(repo_root, fit_id=fit_id))
+                return
+            if path == "/api/avatar.glb":
+                glb_p = find_latest_glb(repo_root)
+                if glb_p is None:
+                    self._send_json(404, {"error": "glb not found"})
+                    return
+                self._stream_file(glb_p, "model/gltf-binary")
                 return
             if path.startswith("/media/"):
                 rel = unquote(path[len("/media/"):]).lstrip("/")

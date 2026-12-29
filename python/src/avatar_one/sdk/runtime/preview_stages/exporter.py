@@ -246,6 +246,7 @@ def export_clip_preview(
                 head_bank_dir=head_bank_dir,
                 target_head_to_stature=target_head_ratio,
                 arrays_path=arrays_npz,
+                include_normals=False,
             )
             mesh_meta_file = str(mesh_bin_p.with_suffix(".json").resolve())
         except Exception as exc:

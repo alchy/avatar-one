@@ -22,6 +22,8 @@ from avatar_one.sdk.nn.refine_stages.head_eye_seating import (
     cropped_upper_spine_loss,
     eye_line_2d_loss,
     neck_clavicle_preserve_loss,
+    stationary_keypoint_stillness_loss,
+    torso_axis_2d_loss,
 )
 from avatar_one.sdk.nn.refine_stages.posture_priors import (
     _clamp_dpel, _posture_prior_losses, _torso_twist_loss, _vertical_balance_loss,
@@ -149,7 +151,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
     drot_ctrl = torch.zeros((B_lo.shape[1], 3), dtype=torch.float32, device=dev, requires_grad=True)
     ysp = YawSplit(Rt0, fn_t, B_lo.shape[1], ycfg, 0.025)  # B) yaw/tilt rozklad kotvy rotace
     z_med = float(np.median(pel_ls[:, 2])) if len(pel_ls) > 0 else 3.0
-    pel_sc = torch.tensor([1.0, 1.0, max(1.0, min(10.0, z_med / 3.0))], dtype=torch.float32, device=dev)
+    pel_sc = torch.tensor([1.0, 1.0, max(1.0, min(2.5, z_med / 3.0))], dtype=torch.float32, device=dev)
     pel_ls_t = torch.as_tensor(pel_ls, dtype=torch.float32, device=dev)
     pel_ctrl = _fit_ctrl(B_lo, pel_ls_t / pel_sc).detach().requires_grad_(True)
 
@@ -239,8 +241,13 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         d2 = (uv - uv_t).norm(dim=-1) / hpx_t
         h2 = torch.where(d2 < 0.015, 0.5 * d2 * d2 / 0.015, d2 - 0.0075)
         L_2d_frame = (w_t_eff * h2).sum(dim=-1) / w_t_eff.sum(dim=-1).clamp(min=1.0)
-        L_2d_frame = L_2d_frame + eye_line_2d_loss(uv, uv_t, hpx_t, w_eye_pair, ix)
+        L_2d_frame = (
+            L_2d_frame
+            + eye_line_2d_loss(uv, uv_t, hpx_t, w_eye_pair, ix)
+            + torso_axis_2d_loss(uv, uv_t, w_t, hpx_t, ix)
+        )
         L_2d = exp_frame_aggregate(L_2d_frame)
+        L_still = stationary_keypoint_stillness_loss(uv, uv_t, w_t, hpx_t)
         L_anc = (
             (w_q_anc_t * (q - qt0).pow(2)).mean()
             + (0.35 * anc_s) * ysp.anchor(d_rot)
@@ -270,7 +277,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
         if T > 2:
             qa = q[2:] - 2.0 * q[1:-1] + q[:-2]
             pa = pel[2:] - 2.0 * pel[1:-1] + pel[:-2]
-            L_sm = 1.2 * qa.pow(2).mean() + (18.0 * depth_scale) * pa.pow(2).mean()
+            L_sm = 1.2 * qa.pow(2).mean() + (18.0 * max(float(depth_scale), 0.45)) * pa.pow(2).mean()
 
         L_side = torch.tensor(0.0, device=dev)
         if side_mask.any():
@@ -309,7 +316,7 @@ def refine_segment(q_nn: np.ndarray, R_nn: np.ndarray, pel_nn: np.ndarray, bone:
             L_invis = cropped_upper_spine_loss(
                 q, invis_lower_t, only_leg_idx, lumbar_idx, thoracic_ub_idx, neck_ub_idx,
             )
-        loss = 22.0 * L_2d + L_anc + floor_w * L_foot + L_rot + L_sm + 1.5 * L_side + L_posture + L_neck + L_invis + 8.0 * L_coll + 6.0 * L_rom
+        loss = 22.0 * L_2d + 120.0 * L_still + L_anc + floor_w * L_foot + L_rot + L_sm + 1.5 * L_side + L_posture + L_neck + L_invis + 8.0 * L_coll + 6.0 * L_rom
         if not torch.isfinite(loss):
             break
         opt.zero_grad()
